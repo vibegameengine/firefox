@@ -52,6 +52,19 @@ void TraceCallbackFunc::Trace(JS::Heap<JSObject*>* aPtr, const char* aName,
 
 void TraceCallbackFunc::Trace(nsWrapperCache* aPtr, const char* aName,
                               void* aClosure) const {
+  if (mCallback == nsCycleCollectionParticipant::NoteJSChild &&
+      aPtr->WrapperIsAnchor()) {
+    auto* cb = static_cast<nsCycleCollectionTraversalCallback*>(aClosure);
+    if (!cb->WantAllTraces() &&
+        vge::jsapi::AnchorIsKnownLive(aPtr->WrapperAnchor())) {
+      return;
+    }
+    if (JSObject* obj = vge::jsapi::AnchorMaterializeCell(aPtr->WrapperAnchor(),
+                                                          "cc-gray-wrapper")) {
+      mCallback(JS::GCCellPtr(obj), aName, aClosure);
+    }
+    return;
+  }
   JSObject* obj = aPtr->GetWrapperPreserveColor();
   if (obj) {
     mCallback(JS::GCCellPtr(obj), aName, aClosure);

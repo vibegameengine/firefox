@@ -39,8 +39,11 @@ class HeadlessCompositorWidget : public CompositorWidget,
     return this;
   }
 
+  bool IsTextureTarget() const { return mTextureTarget; }
+
  private:
   HeadlessWidget* mWidget;
+  const bool mTextureTarget;
 
   // See GtkCompositorWidget for the justification for this mutex.
   DataMutex<LayoutDeviceIntSize> mClientSize;

@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>.c1 { color: red; } .c2 { margin: 1px; }</style>
+<div id="host"></div>
+<script>
+const host = document.getElementById("host");
+const keep = [];
+const count = 20000;
+let clicks = 0;
+for (let i = 0; i < count; i++) {
+  const element = document.createElement(i % 3 === 0 ? "div" : i % 3 === 1 ? "span" : "p");
+  element.className = "c" + (i % 10);
+  element.setAttribute("data-i", String(i));
+  element.textContent = "n" + i;
+  element.addEventListener("click", () => { clicks++; });
+  host.appendChild(element);
+  keep.push(element);
+}
+let colors = 0;
+for (const element of document.querySelectorAll("#host > *")) {
+  if (getComputedStyle(element).color === "rgb(255, 0, 0)") {
+    colors++;
+  }
+}
+const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+let texts = 0;
+while (walker.nextNode()) {
+  texts++;
+}
+for (let i = 0; i < count; i += 7) {
+  keep[i].dispatchEvent(new MouseEvent("click"));
+}
+console.log(`memcheck touch colors ${colors} texts ${texts} clicks ${clicks}`);
+setTimeout(() => {
+  if (typeof vgeMemoryReport === "function") {
+    vgeMemoryReport();
+  }
+  console.log("memcheck done");
+  window.close();
+}, 3000);
+</script>

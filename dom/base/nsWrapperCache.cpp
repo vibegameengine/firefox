@@ -25,7 +25,7 @@ void nsWrapperCache::HoldJSObjects(void* aScriptObjectHolder,
                                    nsScriptObjectTracer* aTracer,
                                    JS::Zone* aWrapperZone) {
   cyclecollector::HoldJSObjectsImpl(aScriptObjectHolder, aTracer, aWrapperZone);
-  if (mWrapper && !JS::ObjectIsTenured(mWrapper)) {
+  if (mWrapper && !WrapperIsAnchor() && !JS::ObjectIsTenured(mWrapper)) {
     JS::HeapObjectPostWriteBarrier(&mWrapper, nullptr, mWrapper);
   }
 }
@@ -35,17 +35,21 @@ static inline bool IsNurseryWrapper(JSObject* aWrapper) {
 }
 
 void nsWrapperCache::SetWrapperJSObject(JSObject* aNewWrapper) {
-  JSObject* oldWrapper = mWrapper;
-  mWrapper = aNewWrapper;
+  bool hadNursery = !WrapperIsAnchor() && IsNurseryWrapper(mWrapper);
+  void* anchor =
+      aNewWrapper ? vge::jsapi::ReflectorAnchorOf(aNewWrapper) : nullptr;
+  mWrapper = anchor ? reinterpret_cast<JSObject*>(uintptr_t(anchor) |
+                                                  kWrapperAnchorTag)
+                    : aNewWrapper;
   UnsetWrapperFlags(kWrapperFlagsMask);
 
-  if (IsNurseryWrapper(aNewWrapper) && !IsNurseryWrapper(oldWrapper)) {
+  if (IsNurseryWrapper(aNewWrapper) && !hadNursery) {
     CycleCollectedJSRuntime::Get()->NurseryWrapperAdded(this);
   }
 }
 
 void nsWrapperCache::ClearWrapperOnWrapFailure() {
-  if (IsNurseryWrapper(mWrapper)) {
+  if (!WrapperIsAnchor() && IsNurseryWrapper(mWrapper)) {
     CycleCollectedJSRuntime::Get()->NurseryWrapperRemovedSlow(this);
   }
   ClearWrapper();
@@ -70,7 +74,9 @@ void nsWrapperCache::ReleaseWrapperAndMaybeDropHolder(
     if (aScriptObjectHolderToDrop) {
       cyclecollector::DropJSObjectsImpl(aScriptObjectHolderToDrop);
     }
-    JS::HeapObjectPostWriteBarrier(&mWrapper, mWrapper, nullptr);
+    if (!WrapperIsAnchor()) {
+      JS::HeapObjectPostWriteBarrier(&mWrapper, mWrapper, nullptr);
+    }
   }
 }
 

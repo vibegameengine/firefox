@@ -24,6 +24,7 @@
 #include "nsIInterfaceRequestor.h"
 #include "nsIRequestObserver.h"
 #include "nsITimedChannel.h"
+#include "nsQueryObject.h"
 #include "nsString.h"
 #include "nsTArray.h"
 
@@ -50,6 +51,28 @@ static LazyLogModule gLoadGroupLog("LoadGroup");
 static void RescheduleRequest(nsIRequest* aRequest, int32_t delta) {
   nsCOMPtr<nsISupportsPriority> p = do_QueryInterface(aRequest);
   if (p) p->AdjustPriority(delta);
+}
+
+void nsLoadGroup::PublishMergedLoadFlags() {
+  if (mOffMainThreadFlags) {
+    mOffMainThreadFlags->Set(mDefaultLoadRequest
+                                 ? mLoadFlags | mDefaultLoadFlags
+                                 : mDefaultLoadFlags);
+  }
+}
+
+already_AddRefed<LoadGroupFlags> nsLoadGroup::GetOffMainThreadFlags() {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (!mOffMainThreadFlags) {
+    mOffMainThreadFlags = new LoadGroupFlags();
+    PublishMergedLoadFlags();
+  }
+  return do_AddRef(mOffMainThreadFlags);
+}
+
+already_AddRefed<LoadGroupFlags> LoadGroupFlags::For(nsILoadGroup* aGroup) {
+  RefPtr<nsLoadGroup> group = do_QueryObject(aGroup);
+  return group ? group->GetOffMainThreadFlags() : nullptr;
 }
 
 nsLoadGroup::nsLoadGroup() { LOG(("LOADGROUP [%p]: Created.\n", this)); }
@@ -87,8 +110,18 @@ nsLoadGroup::~nsLoadGroup() {
 ////////////////////////////////////////////////////////////////////////////////
 // nsISupports methods:
 
-NS_IMPL_ISUPPORTS(nsLoadGroup, nsILoadGroup, nsIRequest, nsISupportsPriority,
-                  nsISupportsWeakReference, nsIObserver)
+NS_IMPL_ADDREF(nsLoadGroup)
+NS_IMPL_RELEASE(nsLoadGroup)
+
+NS_INTERFACE_MAP_BEGIN(nsLoadGroup)
+  NS_INTERFACE_MAP_ENTRY(nsILoadGroup)
+  NS_INTERFACE_MAP_ENTRY(nsIRequest)
+  NS_INTERFACE_MAP_ENTRY(nsISupportsPriority)
+  NS_INTERFACE_MAP_ENTRY(nsISupportsWeakReference)
+  NS_INTERFACE_MAP_ENTRY(nsIObserver)
+  NS_INTERFACE_MAP_ENTRY_CONCRETE(nsLoadGroup)
+  NS_INTERFACE_MAP_ENTRY_AMBIGUOUS(nsISupports, nsILoadGroup)
+NS_INTERFACE_MAP_END
 
 ////////////////////////////////////////////////////////////////////////////////
 // nsIRequest methods:
@@ -311,6 +344,7 @@ NS_IMETHODIMP
 nsLoadGroup::SetLoadFlags(uint32_t aLoadFlags) {
   MOZ_ASSERT(!(aLoadFlags & ~kInheritedLoadFlags));
   mLoadFlags = aLoadFlags & kInheritedLoadFlags;
+  PublishMergedLoadFlags();
   return NS_OK;
 }
 
@@ -366,6 +400,7 @@ nsLoadGroup::SetDefaultLoadRequest(nsIRequest* aRequest) {
     }
   }
   // Else, do not change the group's load flags (see bug 95981)
+  PublishMergedLoadFlags();
   return NS_OK;
 }
 
@@ -752,6 +787,7 @@ nsLoadGroup::GetDefaultLoadFlags(uint32_t* aFlags) {
 NS_IMETHODIMP
 nsLoadGroup::SetDefaultLoadFlags(uint32_t aFlags) {
   mDefaultLoadFlags = aFlags;
+  PublishMergedLoadFlags();
   return NS_OK;
 }
 

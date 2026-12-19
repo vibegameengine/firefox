@@ -17,8 +17,10 @@
 #include "nsIToolkitProfile.h"
 
 #ifdef XP_WIN
+#  include <atomic>
 #  include <process.h>
 #  include <shobjidl.h>
+#  include "mozilla/Assertions.h"
 #  include "mozilla/ipc/WindowsMessageLoop.h"
 #  ifdef MOZ_SANDBOX
 #  endif
@@ -233,6 +235,109 @@ int GetDebugChildPauseTime() {
 
 }  // namespace
 
+#if defined(XP_WIN)
+namespace {
+char* gVgeCrashShmView = nullptr;
+std::atomic<bool> gVgeCrashWritten{false};
+LPTOP_LEVEL_EXCEPTION_FILTER gVgePrevExceptionFilter = nullptr;
+
+void FormatVgeCrashAddr(void* aAddr, char* aOut, size_t aCap) {
+  HMODULE mod = nullptr;
+  if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(aAddr), &mod) &&
+      mod) {
+    char path[MAX_PATH] = {};
+    DWORD len = ::GetModuleFileNameA(mod, path, MAX_PATH);
+    const char* base = path;
+    for (DWORD i = 0; i < len; ++i) {
+      if (path[i] == '\\' || path[i] == '/') {
+        base = path + i + 1;
+      }
+    }
+    uintptr_t rva =
+        reinterpret_cast<uintptr_t>(aAddr) - reinterpret_cast<uintptr_t>(mod);
+    snprintf(aOut, aCap, "%s+0x%llX", base,
+             static_cast<unsigned long long>(rva));
+  } else {
+    snprintf(aOut, aCap, "0x%llX",
+             static_cast<unsigned long long>(
+                 reinterpret_cast<uintptr_t>(aAddr)));
+  }
+}
+
+LONG WINAPI VgeUnhandledExceptionFilter(EXCEPTION_POINTERS* aInfo) {
+  if (gVgeCrashShmView && !gVgeCrashWritten.exchange(true)) {
+    DWORD code = aInfo && aInfo->ExceptionRecord
+                     ? aInfo->ExceptionRecord->ExceptionCode
+                     : 0;
+    void* addr = aInfo && aInfo->ExceptionRecord
+                     ? aInfo->ExceptionRecord->ExceptionAddress
+                     : nullptr;
+    char ripBuf[96] = {};
+    FormatVgeCrashAddr(addr, ripBuf, sizeof(ripBuf));
+    const char* reason = gMozCrashReason ? gMozCrashReason : "";
+    int pos = 0;
+    if (code == EXCEPTION_ACCESS_VIOLATION && aInfo->ExceptionRecord->NumberParameters >= 2) {
+      pos = snprintf(
+          gVgeCrashShmView, 4095,
+          "code=0x%08lX rip=%s av_op=%llu av_addr=0x%llX mozReason=\"%s\" stack=",
+          static_cast<unsigned long>(code), ripBuf,
+          static_cast<unsigned long long>(
+              aInfo->ExceptionRecord->ExceptionInformation[0]),
+          static_cast<unsigned long long>(
+              aInfo->ExceptionRecord->ExceptionInformation[1]),
+          reason);
+    } else {
+      pos = snprintf(gVgeCrashShmView, 4095,
+                     "code=0x%08lX rip=%s mozReason=\"%s\" stack=",
+                     static_cast<unsigned long>(code), ripBuf, reason);
+    }
+    if (pos < 0) {
+      pos = 0;
+    }
+    void* frames[20] = {};
+    USHORT count = ::RtlCaptureStackBackTrace(0, 20, frames, nullptr);
+    for (USHORT i = 0; i < count && pos < 3950; ++i) {
+      char fbuf[96] = {};
+      FormatVgeCrashAddr(frames[i], fbuf, sizeof(fbuf));
+      int added = snprintf(gVgeCrashShmView + pos, 4095 - pos, "%s%s",
+                           i ? " <- " : "", fbuf);
+      if (added <= 0) {
+        break;
+      }
+      pos += added;
+    }
+    gVgeCrashShmView[4095] = '\0';
+  }
+  if (gVgePrevExceptionFilter) {
+    return gVgePrevExceptionFilter(aInfo);
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void InstallVgeCrashShmHandler() {
+  wchar_t hexBuf[32] = {};
+  if (::GetEnvironmentVariableW(L"VGE_CRASH_SHM_HANDLE", hexBuf, 32) == 0) {
+    return;
+  }
+  unsigned long long raw = wcstoull(hexBuf, nullptr, 16);
+  if (!raw) {
+    return;
+  }
+  HANDLE hMap = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw));
+  char* view =
+      static_cast<char*>(::MapViewOfFile(hMap, FILE_MAP_WRITE, 0, 0, 4096));
+  if (view) {
+    gVgeCrashShmView = view;
+    gVgePrevExceptionFilter =
+        ::SetUnhandledExceptionFilter(VgeUnhandledExceptionFilter);
+    ::AddVectoredContinueHandler(1, VgeUnhandledExceptionFilter);
+  }
+}
+}
+#endif
+
 nsresult XRE_InitChildProcess(int aArgc, char* aArgv[],
                               const XREChildData* aChildData) {
   NS_ENSURE_ARG_MIN(aArgc, 2);
@@ -275,12 +380,7 @@ nsresult XRE_InitChildProcess(int aArgc, char* aArgv[],
 #endif
 
 #if defined(XP_WIN)
-  // From the --attach-console support in nsNativeAppSupportWin.cpp, but
-  // here we are a content child process, so we always attempt to attach
-  // to the parent's (ie, the browser's) console.
-  // Try to attach console to the parent process.
-  // It will succeed when the parent process is a command line,
-  // so that stdio will be displayed in it.
+  InstallVgeCrashShmHandler();
   UseParentConsole();
 #endif
 

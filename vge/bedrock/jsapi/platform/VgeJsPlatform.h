@@ -6,6 +6,7 @@
 namespace v8 {
 class Isolate;
 class Platform;
+class Task;
 }
 
 namespace vge::jsapi {
@@ -16,6 +17,9 @@ void AttachIsolateToCurrentThread(v8::Platform* aPlatform,
                                   v8::Isolate* aIsolate);
 
 void DetachIsolate(v8::Platform* aPlatform, v8::Isolate* aIsolate);
+
+bool PostToAttachedIsolate(v8::Platform* aPlatform, v8::Isolate* aIsolate,
+                           std::unique_ptr<v8::Task> aTask);
 
 void PumpHelperIsolate(v8::Platform* aPlatform, v8::Isolate* aIsolate);
 

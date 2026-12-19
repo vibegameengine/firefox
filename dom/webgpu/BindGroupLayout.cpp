@@ -5,6 +5,7 @@
 #include "BindGroupLayout.h"
 
 #include "Device.h"
+#include "dawn/webgpu.h"
 #include "ipc/WebGPUChild.h"
 #include "mozilla/dom/WebGPUBinding.h"
 
@@ -13,9 +14,9 @@ namespace mozilla::webgpu {
 GPU_IMPL_CYCLE_COLLECTION(BindGroupLayout, mParent)
 GPU_IMPL_JS_WRAP(BindGroupLayout)
 
-BindGroupLayout::BindGroupLayout(Device* const aParent, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId,
-                 ffi::wgpu_client_drop_bind_group_layout),
+BindGroupLayout::BindGroupLayout(Device* const aParent,
+                                 WGPUBindGroupLayout aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuBindGroupLayoutRelease),
       ChildOf(aParent) {}
 
 BindGroupLayout::~BindGroupLayout() = default;

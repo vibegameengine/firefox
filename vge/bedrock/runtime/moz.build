@@ -2,11 +2,30 @@ EXPORTS.vge.bedrock += [
     "VgeBedrockRuntime.h",
 ]
 
+FINAL_TARGET_FILES.defaults.pref += [
+    "MagmaDefaultPrefs.js",
+]
+
+FINAL_TARGET_FILES.modules += [
+    "VgeAutoCompleteChild.sys.mjs",
+    "VgeAutoCompleteParent.sys.mjs",
+    "VgeColorPickerParent.sys.mjs",
+    "VgeDateTimePickerParent.sys.mjs",
+    "VgeFormHistoryParent.sys.mjs",
+    "VgeFormValidationChild.sys.mjs",
+    "VgeFormValidationParent.sys.mjs",
+    "VgeSelectParent.sys.mjs",
+    "VgeToolkitChrome.sys.mjs",
+]
+
 SOURCES += [
     "VgeAllocTrace.cpp",
     "VgeBedrockRuntime.cpp",
+    "VgeCdpAgent.cpp",
     "VgeColdMemory.cpp",
     "VgeGpuTrace.cpp",
+    "VgePageLink.cpp",
+    "VgeWrapperStand.cpp",
 ]
 
 include("/ipc/chromium/chromium-config.mozbuild")
@@ -21,5 +40,12 @@ LOCAL_INCLUDES += [
     "/vge/bedrock/jsapi",
     "/xpcom/build",
 ]
+
+if CONFIG["MOZ_SANDBOX"] and CONFIG["OS_ARCH"] == "WINNT":
+    LOCAL_INCLUDES += [
+        "/security/sandbox/chromium",
+        "/security/sandbox/chromium-shim",
+        "/security/sandbox/win/src/sandboxbroker",
+    ]
 
 FINAL_LIBRARY = "xul"

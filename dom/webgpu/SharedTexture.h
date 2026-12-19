@@ -8,8 +8,11 @@
 #include "mozilla/gfx/Point.h"
 #include "mozilla/layers/LayersSurfaces.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
 #include "nsTArray.h"
+
+struct WGPUDeviceImpl;
+struct WGPUTextureImpl;
+struct WGPUTextureDescriptor;
 
 namespace mozilla {
 
@@ -24,41 +27,27 @@ class TextureHost;
 namespace webgpu {
 
 class SharedTextureD3D11;
-class SharedTextureDMABuf;
-class SharedTextureMacIOSurface;
-class WebGPUParent;
 
-// A texture is created and owned by Gecko but is shared with the WebGPU
-// implementation.
 class SharedTexture {
  public:
-  static UniquePtr<SharedTexture> Create(
-      WebGPUParent* aParent, const ffi::WGPUDeviceId aDeviceId,
-      const uint32_t aWidth, const uint32_t aHeight,
-      const struct ffi::WGPUTextureFormat aFormat,
-      const ffi::WGPUTextureUsages aUsage);
+  static UniquePtr<SharedTexture> Create(uint32_t aWidth, uint32_t aHeight,
+                                         uint32_t aFormat, uint32_t aUsage);
 
-  SharedTexture(const uint32_t aWidth, const uint32_t aHeight,
-                const struct ffi::WGPUTextureFormat aFormat,
-                const ffi::WGPUTextureUsages aUsage);
+  SharedTexture(uint32_t aWidth, uint32_t aHeight, uint32_t aFormat,
+                uint32_t aUsage);
   virtual ~SharedTexture();
 
   virtual Maybe<layers::SurfaceDescriptor> ToSurfaceDescriptor() = 0;
 
   virtual void GetSnapshot(const ipc::Shmem& aDestShmem, size_t aDestStride) {}
 
-  virtual SharedTextureDMABuf* AsSharedTextureDMABuf() { return nullptr; }
-
-  virtual SharedTextureMacIOSurface* AsSharedTextureMacIOSurface() {
-    return nullptr;
-  }
-
   virtual SharedTextureD3D11* AsSharedTextureD3D11() { return nullptr; }
 
-  gfx::IntSize GetSize() { return gfx::IntSize(mWidth, mHeight); }
+  virtual WGPUTextureImpl* BeginAccess(WGPUDeviceImpl* aDevice,
+                                       const ::WGPUTextureDescriptor& aDesc) = 0;
+  virtual bool EndAccess() = 0;
 
-  void SetSubmissionIndex(uint64_t aSubmissionIndex);
-  uint64_t GetSubmissionIndex() const { return mSubmissionIndex; }
+  gfx::IntSize GetSize() { return gfx::IntSize(mWidth, mHeight); }
 
   void SetOwnerId(const layers::RemoteTextureOwnerId aOwnerId) {
     mOwnerId = aOwnerId;
@@ -68,50 +57,23 @@ class SharedTexture {
     return mOwnerId;
   }
 
-  virtual void onBeforeQueueSubmit(
-      const ffi::WGPUGlobal* aContext, RawId aQueueId,
-      nsTArray<ffi::WGPUVkSemaphoreHandle>& aSignalSemaphores) {}
-
-  virtual void CleanForRecycling() { mSubmissionIndex = 0; }
-
-  virtual bool IsSubmitted() { return mSubmissionIndex > 0; }
-
   RefPtr<layers::TextureHost> GetTextureHost();
-
   void SetTextureHost(layers::TextureHost* aTextureHost);
-
   void ClearTextureHost();
+
+  virtual void CleanForRecycling() {}
 
   const uint32_t mWidth;
   const uint32_t mHeight;
-  const struct ffi::WGPUTextureFormat mFormat;
-  const ffi::WGPUTextureUsages mUsage;
+  const uint32_t mFormat;
+  const uint32_t mUsage;
 
  protected:
-  uint64_t mSubmissionIndex = 0;
   layers::RemoteTextureOwnerId mOwnerId;
   RefPtr<layers::TextureHost> mTextureHost;
-};
-
-// Dummy class
-class SharedTextureReadBackPresent final : public SharedTexture {
- public:
-  static UniquePtr<SharedTextureReadBackPresent> Create(
-      const uint32_t aWidth, const uint32_t aHeight,
-      const struct ffi::WGPUTextureFormat aFormat,
-      const ffi::WGPUTextureUsages aUsage);
-
-  SharedTextureReadBackPresent(const uint32_t aWidth, const uint32_t aHeight,
-                               const struct ffi::WGPUTextureFormat aFormat,
-                               const ffi::WGPUTextureUsages aUsage);
-  virtual ~SharedTextureReadBackPresent();
-
-  Maybe<layers::SurfaceDescriptor> ToSurfaceDescriptor() override {
-    return Nothing();
-  }
 };
 
 }  // namespace webgpu
 }  // namespace mozilla
 
-#endif  // GPU_SharedTexture_H_
+#endif  // SharedTexture_H_

@@ -1,0 +1,91 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="host"></div>
+<script>
+const out = [];
+function report(name, fn) {
+  try {
+    out.push(`${name} = ${JSON.stringify(fn())}`);
+  } catch (error) {
+    out.push(`${name} throws ${error.constructor.name}: ${error.message}`);
+  }
+}
+const host = document.getElementById("host");
+const element = document.createElement("div");
+host.appendChild(element);
+
+report("setAttribute-number", () => { element.setAttribute("tabindex", 0); return element.getAttribute("tabindex"); });
+report("setAttribute-object", () => { element.setAttribute("title", { toString() { return "custom"; } }); return element.title; });
+report("setAttribute-null", () => { element.setAttribute("data-x", null); return element.getAttribute("data-x"); });
+report("setAttribute-missing", () => element.setAttribute("only-one"));
+report("textContent-number", () => { element.textContent = 5; return element.textContent; });
+report("textContent-null", () => { element.textContent = null; return element.textContent; });
+report("id-boolean", () => { element.id = true; return element.id; });
+report("toggle-number", () => element.classList.toggle("x", 1));
+report("toggle-string", () => element.classList.toggle("x", ""));
+report("tabIndex-string", () => { element.tabIndex = "7"; return element.tabIndex; });
+report("tabIndex-float", () => { element.tabIndex = 3.9; return element.tabIndex; });
+report("tabIndex-big", () => { element.tabIndex = 4294967297; return element.tabIndex; });
+report("tabIndex-nan", () => { element.tabIndex = NaN; return element.tabIndex; });
+report("appendChild-wrong", () => host.appendChild({}));
+report("appendChild-null", () => host.appendChild(null));
+report("insertBefore-undefined-ref", () => host.insertBefore(document.createElement("span"), undefined).tagName);
+report("addEventListener-null", () => element.addEventListener("click", null));
+report("addEventListener-number", () => element.addEventListener("click", 5));
+report("createElement-number", () => document.createElement(5).tagName);
+report("getElementById-undefined", () => document.getElementById(undefined));
+report("canvas-width-string", () => { const c = document.createElement("canvas"); c.width = "12"; return c.width; });
+report("canvas-width-negative", () => { const c = document.createElement("canvas"); c.width = -1; return c.width; });
+report("scrollTo-strings", () => { window.scrollTo("0", "0"); return true; });
+report("dataset-number", () => { element.dataset.n = 42; return element.dataset.n; });
+report("enum-invalid-setter", () => { const i = document.createElement("input"); i.type = "bogus"; return i.type; });
+report("referrerPolicy-invalid", () => { const a = document.createElement("a"); a.referrerPolicy = "nope"; return a.referrerPolicy; });
+report("customState-forEach-wrong", () => { const set = new Set(); return document.createElement("div").classList.forEach(5); });
+report("urlsearch-forEach", () => { const r = []; new URLSearchParams("a=1&b=2").forEach((v, k) => r.push(k + v)); return r; });
+report("headers-forEach", () => { const r = []; new Headers({ a: "1" }).forEach((v, k) => r.push(k + v)); return r; });
+report("headers-forEach-wrong", () => new Headers().forEach(5));
+report("toJSON-rect", () => element.getBoundingClientRect().toJSON().constructor === Object);
+report("byteString-wrong", () => new Headers().append("a", "Ā"));
+
+const canvas = document.createElement("canvas");
+canvas.width = 8;
+canvas.height = 8;
+const context = canvas.getContext("2d");
+report("overload-createImageData-numbers", () => context.createImageData("2", 3).data.length);
+report("overload-createImageData-imagedata", () => context.createImageData(context.createImageData(1, 1)).width);
+report("overload-createImageData-wrong", () => context.createImageData({}));
+report("overload-drawImage-strings", () => { context.drawImage(canvas, "1", "1"); return true; });
+report("overload-drawImage-wrong", () => context.drawImage({}, 0, 0));
+report("overload-drawImage-argcount", () => context.drawImage(canvas, 0, 0, 1));
+report("overload-scrollTo-dict", () => { window.scrollTo({ top: 0 }); return true; });
+report("overload-postMessage-transfer-array", () => { window.postMessage("x", "*", []); return true; });
+report("overload-postMessage-options", () => { window.postMessage("x", { targetOrigin: "*" }); return true; });
+report("overload-setTimeout-string", () => typeof setTimeout("1", 1));
+report("overload-fillRect-strings", () => { context.fillRect("0", "0", "2", "2"); return true; });
+report("lenient-lineTo-nan", () => { context.beginPath(); context.lineTo(1, NaN); return true; });
+report("lenient-lineDashOffset-inf", () => { context.lineDashOffset = 2; context.lineDashOffset = Infinity; return context.lineDashOffset; });
+report("lenient-arc-nan", () => { context.arc(NaN, 0, 1, 0, 1); return true; });
+report("lenient-fillRect-inf", () => { context.fillRect(0, 0, Infinity, 1); return true; });
+report("strict-float-nan", () => { const m = new DOMMatrix(); m.a = NaN; return Number.isNaN(m.a); });
+report("strict-double-arg-nan", () => document.createElement("div").animate([], NaN) !== null);
+report("callback-listener-this", () => { let seen = null; const t = document.createElement("span"); t.addEventListener("x", function () { seen = this === t; }); t.dispatchEvent(new Event("x")); return seen; });
+report("callback-listener-args", () => { let type = null; const t = document.createElement("span"); t.addEventListener("x", (e) => { type = e.type; }); t.dispatchEvent(new Event("x")); return type; });
+report("callback-listener-object", () => { let seen = null; const t = document.createElement("span"); const h = { handleEvent(e) { seen = this === h && e.type; } }; t.addEventListener("x", h); t.dispatchEvent(new Event("x")); return seen; });
+report("callback-listener-throw-report", () => { let message = null; const onError = (e) => { message = e.message; e.preventDefault(); }; window.addEventListener("error", onError); const t = document.createElement("span"); t.addEventListener("x", () => { throw new RangeError("boom"); }); t.dispatchEvent(new Event("x")); window.removeEventListener("error", onError); return message; });
+report("callback-listener-throw-primitive", () => { let error = "unset"; const onError = (e) => { error = e.error; e.preventDefault(); }; window.addEventListener("error", onError); const t = document.createElement("span"); t.addEventListener("x", () => { throw 42; }); t.dispatchEvent(new Event("x")); window.removeEventListener("error", onError); return error; });
+report("callback-treewalker-throw-rethrow", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, () => { throw new TypeError("filter"); }); return w.nextNode(); });
+report("callback-treewalker-accept", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, (n) => n.tagName === "DIV" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP); const n = w.nextNode(); return n && n.tagName; });
+report("dictionary-chromeonly-member-ignored", () => { new MutationObserver(() => {}).observe(host, { animations: true }); return "no-throw"; });
+for (const [label, value] of [["number", 1], ["string", "s"], ["null", null], ["undefined", undefined], ["symbol", Symbol("s")], ["object-capture", { capture: true }], ["object-plain", {}]]) {
+  report(`union-options-${label}`, () => { let calls = 0; const t = document.createElement("i"); const f = () => calls++; t.addEventListener("x", f, value); t.removeEventListener("x", f, true); t.dispatchEvent(new Event("x")); return calls; });
+}
+report("constructor-mouseevent-view-window", () => { const e = new MouseEvent("x", { view: window, bubbles: true, clientX: 5 }); return [e.view === window, e.bubbles, e.clientX, Object.getPrototypeOf(e) === MouseEvent.prototype]; });
+report("constructor-without-new", () => MouseEvent("x"));
+report("constructor-subclass", () => { class Sub extends MouseEvent {} const e = new Sub("y"); return [e instanceof Sub, Object.getPrototypeOf(e) === Sub.prototype, e.type]; });
+report("callback-mutationobserver", () => { const mo = new MutationObserver(() => {}); mo.observe(host, { childList: true }); host.appendChild(document.createElement("i")); return mo.takeRecords().length; });
+
+for (const line of out) {
+  console.log(`cocheck ${line}`);
+}
+console.log("cocheck done");
+</script>

@@ -74,25 +74,27 @@ void OffscreenCanvasRenderingContext2D::Commit(ErrorResult& aRv) {
 }
 
 void OffscreenCanvasRenderingContext2D::AddZoneWaitingForGC() {
-  JSObject* wrapper = GetWrapperPreserveColor();
-  if (wrapper) {
-    CycleCollectedJSRuntime::Get()->AddZoneWaitingForGC(
-        JS::GetObjectZone(wrapper));
+  JS::Zone* zone = nullptr;
+  if (WrapperIsAnchor()) {
+    zone = vge::jsapi::AnchorPreserveZone(WrapperAnchor());
+  } else if (JSObject* wrapper = GetWrapperPreserveColor()) {
+    zone = JS::GetObjectZone(wrapper);
+  }
+  if (zone) {
+    CycleCollectedJSRuntime::Get()->AddZoneWaitingForGC(zone);
   }
 }
 
 void OffscreenCanvasRenderingContext2D::AddAssociatedMemory() {
-  JSObject* wrapper = GetWrapperMaybeDead();
-  if (wrapper) {
-    JS::AddAssociatedMemory(wrapper, BindingJSObjectMallocBytes(this),
+  if (HasWrapperMaybeDead()) {
+    JS::AddAssociatedMemory(nullptr, BindingJSObjectMallocBytes(this),
                             JS::MemoryUse::DOMBinding);
   }
 }
 
 void OffscreenCanvasRenderingContext2D::RemoveAssociatedMemory() {
-  JSObject* wrapper = GetWrapperMaybeDead();
-  if (wrapper) {
-    JS::RemoveAssociatedMemory(wrapper, BindingJSObjectMallocBytes(this),
+  if (HasWrapperMaybeDead()) {
+    JS::RemoveAssociatedMemory(nullptr, BindingJSObjectMallocBytes(this),
                                JS::MemoryUse::DOMBinding);
   }
 }

@@ -36,6 +36,8 @@ void EnsureIntrinsics(JSContext* aCx) {
   v8::Isolate* isolate = aCx->isolate;
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = v8::Context::New(isolate);
+  ctx->SetAlignedPointerInEmbedderData(kRealmEmbedderIndex, nullptr,
+                                       kRealmEmbedderTag);
   v8::Context::Scope contextScope(ctx);
   v8::Local<v8::Value> reflect =
       ctx->Global()
@@ -163,18 +165,21 @@ bool CallReflect(JSContext* aCx, ReflectOp aOp,
   v8::Isolate* isolate = aCx->isolate;
   RuntimeState& st = State();
   v8::Local<v8::Context> intrinsics = st.intrinsics.Get(isolate);
-  v8::Local<v8::Value> first = *aArgs.begin();
-  if (first->IsObject()) {
-    v8::Local<v8::Context> creation;
-    if (first.As<v8::Object>()->GetCreationContext().ToLocal(&creation)) {
-      intrinsics->SetSecurityToken(creation->GetSecurityToken());
-    }
+  v8::Local<v8::Context> callerCtx = CallingContext(aCx);
+  v8::Local<v8::Value> prevToken = intrinsics->GetSecurityToken();
+  if (!callerCtx.IsEmpty()) {
+    intrinsics->SetSecurityToken(callerCtx->GetSecurityToken());
   }
+  struct TokenGuard {
+    v8::Local<v8::Context> ctx;
+    v8::Local<v8::Value> token;
+    ~TokenGuard() { ctx->SetSecurityToken(token); }
+  } tokenGuard{intrinsics, prevToken};
   std::vector<v8::Local<v8::Value>> argv(aArgs);
   v8::Local<v8::Function> fn = st.reflect[aOp].Get(isolate);
   v8::TryCatch tryCatch(isolate);
   v8::MaybeLocal<v8::Value> result =
-      fn->Call(CallingContext(aCx), v8::Undefined(isolate), int(argv.size()),
+      fn->Call(callerCtx, v8::Undefined(isolate), int(argv.size()),
                argv.data());
   if (result.IsEmpty()) {
     if (tryCatch.HasCaught() && !tryCatch.HasTerminated()) {
@@ -380,7 +385,10 @@ bool DescriptorFromV8(
     return false;
   }
   if (r) {
-    JS::RootedValue value(aCx, ValueFromV8(aCx, v));
+    JS::RootedValue value(aCx);
+    if (!ValueFromV8(aCx, v, &value)) {
+      return false;
+    }
     desc.setValue(value);
   }
   if ((r = field("writable", &v)) < 0) {
@@ -588,8 +596,7 @@ bool GetProperty(JSContext* aCx, JS::HandleObject aObj,
                    &result)) {
     return false;
   }
-  aVp.set(ValueFromV8(aCx, result));
-  return true;
+  return ValueFromV8(aCx, result, aVp);
 }
 
 bool SetProperty(JSContext* aCx, JS::HandleObject aObj, JS::HandleId aId,
@@ -628,13 +635,21 @@ bool SetPropertyIgnoringNamedGetter(
     if (!GetPrototype(aCx, aObj, &proto)) {
       return false;
     }
+    JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> inherited(aCx);
     if (proto) {
-      return SetProperty(aCx, proto, aId, aValue, aReceiver, aResult);
+      JS::RootedObject holder(aCx);
+      if (!JS_GetPropertyDescriptorById(aCx, proto, aId, &inherited, &holder)) {
+        return false;
+      }
     }
-    ownDesc.set(JS::PropertyDescriptor::Data(
-        JS::UndefinedValue(),
-        {JS::PropertyAttribute::Configurable, JS::PropertyAttribute::Enumerable,
-         JS::PropertyAttribute::Writable}));
+    if (inherited.isSome()) {
+      ownDesc.set(*inherited);
+    } else {
+      ownDesc.set(JS::PropertyDescriptor::Data(
+          JS::UndefinedValue(),
+          {JS::PropertyAttribute::Configurable, JS::PropertyAttribute::Enumerable,
+           JS::PropertyAttribute::Writable}));
+    }
   } else {
     ownDesc.set(*aOwnDesc);
   }
@@ -696,7 +711,7 @@ bool GetPrototype(JSContext* aCx, JS::HandleObject aObj,
   }
   aProto.set(result->IsObject() ? ObjectFromV8(aCx, result.As<v8::Object>())
                                 : nullptr);
-  return true;
+  return WrapCrossOriginForCaller(aCx, aProto);
 }
 
 bool SetPrototype(JSContext* aCx, JS::HandleObject aObj, JS::HandleObject aProto,
@@ -809,8 +824,7 @@ bool CallValues(JSContext* aCx, JS::HandleValue aCallee, JS::HandleValue aThis,
     }
     return false;
   }
-  aRval.set(ValueFromV8(aCx, result.ToLocalChecked()));
-  return true;
+  return ValueFromV8(aCx, result.ToLocalChecked(), aRval);
 }
 
 bool ConstructValues(JSContext* aCx, JS::HandleValue aCallee, unsigned aArgc,
@@ -857,7 +871,7 @@ bool ConstructValues(JSContext* aCx, JS::HandleValue aCallee, unsigned aArgc,
     return false;
   }
   aResult.set(ObjectFromV8(aCx, result.As<v8::Object>()));
-  return true;
+  return WrapCrossOriginForCaller(aCx, aResult);
 }
 
 }

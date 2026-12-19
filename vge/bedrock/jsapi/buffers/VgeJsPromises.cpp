@@ -8,6 +8,7 @@
 #include "js/Proxy.h"
 #include "js/Wrapper.h"
 #include "mozilla/Maybe.h"
+#include "v8-gray-marking.h"
 #include "v8-promise.h"
 
 namespace vge::jsapi::buffers {
@@ -21,9 +22,6 @@ enum JobSlot : uint32_t {
   kJobFlowId = 3,
   kJobSlotCount = 4,
 };
-
-const JSClass kJobClass = {"VgeMicroTaskJob",
-                           JSCLASS_HAS_RESERVED_SLOTS(kJobSlotCount)};
 
 std::mutex gStatesLock;
 std::unordered_map<JSRuntime*, ContextState*> gStates;
@@ -94,25 +92,6 @@ mozilla::Maybe<JS::MicroTask> PopFront(ContextState* aState,
     aState->v8JobPending = false;
   }
   return mozilla::Some(task);
-}
-
-JSObject* GlobalForJob(JSContext* aCx, v8::Local<v8::Context> aJobContext) {
-  JS::Realm* realm = nullptr;
-  if (!aJobContext.IsEmpty()) {
-    realm = RealmOfV8Context(aCx, aJobContext);
-  }
-  if ((!realm || !realm->global) && aCx->realm()) {
-    realm = aCx->realm();
-  }
-  if (realm && realm->global) {
-    return realm->global;
-  }
-  for (JS::Realm* r : aCx->runtime->realms) {
-    if (r->global) {
-      return r->global;
-    }
-  }
-  return nullptr;
 }
 
 bool AlreadyResolved(v8::Local<v8::Context> aCtx,
@@ -281,45 +260,6 @@ void DeferredResolveCallback(
   }
 }
 
-void PropagateUserInput(v8::Local<v8::Context> aCtx,
-                        v8::Local<v8::Promise> aPromise,
-                        v8::Local<v8::Value> aParent) {
-  if (aParent.IsEmpty() || !aParent->IsPromise()) {
-    return;
-  }
-  v8::Local<v8::Private> key = PrivateKey(v8::Isolate::GetCurrent(), kUserInputKey);
-  v8::Local<v8::Value> state;
-  if (aParent.As<v8::Object>()->GetPrivate(aCtx, key).ToLocal(&state) &&
-      state->IsInt32() && state.As<v8::Int32>()->Value() != 0) {
-    aPromise->SetPrivate(aCtx, key, state).Check();
-  }
-}
-
-void PromiseHookCallback(v8::PromiseHookType aType,
-                         v8::Local<v8::Promise> aPromise,
-                         v8::Local<v8::Value> aParent) {
-  JSContext* cx = CurrentContext();
-  if (!cx) {
-    return;
-  }
-  if (aType != v8::PromiseHookType::kInit &&
-      aType != v8::PromiseHookType::kResolve) {
-    return;
-  }
-  v8::HandleScope scope(cx->isolate);
-  v8::Local<v8::Context> creation;
-  if (!aPromise->GetCreationContext().ToLocal(&creation)) {
-    creation = ContextOf(cx);
-  }
-  if (aType == v8::PromiseHookType::kInit) {
-    if (aParent.IsEmpty() || aParent->IsUndefined()) {
-      return;
-    }
-    PropagateUserInput(creation, aPromise, aParent);
-  }
-  NoteV8Job(cx, creation);
-}
-
 void PromiseRejectCallback(v8::PromiseRejectMessage aMessage) {
   JSContext* cx = CurrentContext();
   if (!cx) {
@@ -468,7 +408,13 @@ ContextState* StateForRuntime(JSRuntime* aRuntime) {
     state->debug.clear();
     state->saved.clear();
     state->v8JobPending = false;
+    state->drainV8BeforeRegular = false;
     state->draining = false;
+    state->drainCount = 0;
+    std::vector<NativeMicroTaskEntry*> stalePending;
+    stalePending.swap(state->pendingNativeTasks);
+    std::vector<NativeMicroTaskEntry*> staleRetired;
+    staleRetired.swap(state->retiredNativeTasks);
     state->hooksInstalled = false;
     state->rejectionTracker = nullptr;
     state->rejectionTrackerData = nullptr;
@@ -484,8 +430,61 @@ ContextState* StateForRuntime(JSRuntime* aRuntime) {
     state->runtime = aRuntime;
     state->cx = aRuntime->mainContext;
     aRuntime->blackRootTracers.emplace_back(TraceQueues, state);
+    for (NativeMicroTaskEntry* entry : stalePending) {
+      void (*cleanup)(void*) = entry->cleanup;
+      void* data = entry->data;
+      entry->state = nullptr;
+      entry->run = nullptr;
+      entry->cleanup = nullptr;
+      entry->data = nullptr;
+      if (cleanup) {
+        cleanup(data);
+      }
+      delete entry;
+    }
+    for (NativeMicroTaskEntry* entry : staleRetired) {
+      delete entry;
+    }
   }
   return state;
+}
+
+void ForgetPromiseRuntime(JSRuntime* aRuntime) {
+  ContextState* state = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(gStatesLock);
+    auto it = gStates.find(aRuntime);
+    if (it != gStates.end()) {
+      state = it->second;
+      gStates.erase(it);
+    }
+  }
+  if (!state) {
+    return;
+  }
+  if (tState == state) {
+    tState = nullptr;
+  }
+  std::vector<NativeMicroTaskEntry*> pending;
+  pending.swap(state->pendingNativeTasks);
+  for (NativeMicroTaskEntry* entry : pending) {
+    void (*cleanup)(void*) = entry->cleanup;
+    void* data = entry->data;
+    entry->state = nullptr;
+    entry->run = nullptr;
+    entry->cleanup = nullptr;
+    entry->data = nullptr;
+    if (cleanup) {
+      cleanup(data);
+    }
+    delete entry;
+  }
+  std::vector<NativeMicroTaskEntry*> retired;
+  retired.swap(state->retiredNativeTasks);
+  for (NativeMicroTaskEntry* entry : retired) {
+    delete entry;
+  }
+  delete state;
 }
 
 ContextState* StateFor(JSContext* aCx) {
@@ -498,6 +497,33 @@ ContextState* StateFor(JSContext* aCx) {
   return tState;
 }
 
+void DiagnosticForcePromiseHook(v8::PromiseHookType, v8::Local<v8::Promise>,
+                                v8::Local<v8::Value>) {}
+
+void RunNativeMicroTaskCallback(void* aData) {
+  auto* entry = static_cast<NativeMicroTaskEntry*>(aData);
+  if (!entry) {
+    return;
+  }
+  ContextState* state = entry->state;
+  if (state) {
+    auto& vec = entry->retired ? state->retiredNativeTasks
+                               : state->pendingNativeTasks;
+    if (entry->pendingIdx < vec.size() && vec[entry->pendingIdx] == entry) {
+      NativeMicroTaskEntry* last = vec.back();
+      vec[entry->pendingIdx] = last;
+      last->pendingIdx = entry->pendingIdx;
+      vec.pop_back();
+    }
+  }
+  void (*run)(void*) = entry->run;
+  void* data = entry->data;
+  delete entry;
+  if (run) {
+    run(data);
+  }
+}
+
 void InstallJobHooks(JSContext* aCx) {
   ContextState* state = StateFor(aCx);
   if (state->hooksInstalled) {
@@ -505,47 +531,11 @@ void InstallJobHooks(JSContext* aCx) {
   }
   state->hooksInstalled = true;
   aCx->isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
-  aCx->isolate->SetPromiseHook(PromiseHookCallback);
+  if (const char* force = getenv("VGE_FORCE_PROMISE_HOOK");
+      force && *force && strcmp(force, "0") != 0) {
+    aCx->isolate->SetPromiseHook(DiagnosticForcePromiseHook);
+  }
   aCx->isolate->SetPromiseRejectCallback(PromiseRejectCallback);
-}
-
-void NoteV8Job(JSContext* aCx, v8::Local<v8::Context> aJobContext) {
-  ContextState* state = StateFor(aCx);
-  if (state->draining || state->v8JobPending) {
-    return;
-  }
-  JS::RootedObject global(aCx, GlobalForJob(aCx, aJobContext));
-  if (!global) {
-    return;
-  }
-  state->v8JobPending = true;
-  JSAutoRealm ar(aCx, global);
-  JS::RootedObject job(aCx, NewClassObject(aCx, &kJobClass, nullptr));
-  if (!job) {
-    state->v8JobPending = false;
-    JS_ClearPendingException(aCx);
-    return;
-  }
-  JS::RootedObject incumbent(aCx);
-  JS::RootedObject hostData(aCx);
-  if (aCx->jobQueue &&
-      !aCx->jobQueue->getHostDefinedData(aCx, &incumbent, &hostData)) {
-    JS_ClearPendingException(aCx);
-    incumbent = nullptr;
-    hostData = nullptr;
-  }
-  JS::Value* slots = ObjectCell::from(job)->fixedSlots();
-  slots[kJobGlobal] = JS::ObjectValue(*global);
-  slots[kJobIncumbent] = JS::ObjectOrNullValue(incumbent);
-  slots[kJobHostData] = JS::ObjectOrNullValue(hostData);
-  slots[kJobFlowId] = JS::DoubleValue(double(state->nextFlowId++));
-  JS::MicroTask task = js::MicroTaskQueueElement::MakeJS(JS::ObjectValue(*job));
-  if (aCx->jobQueue && aCx->jobQueue->useDebugQueue(global)) {
-    state->debug.push_back(task);
-  } else {
-    state->regular.push_back(task);
-  }
-  state->canSkipEnqueuingJobs = false;
 }
 
 bool DispatchToEventLoop(JSContext* aCx,
@@ -614,6 +604,10 @@ void JS::MicroTask::trace(JSTracer* aTracer, const char* aName) {
 
 bool JS::EnqueueMicroTask(JSContext* aCx, const JS::MicroTask& aEntry) {
   ContextState* state = StateFor(aCx);
+  if (state->regular.empty() && !state->draining && aCx->isolate &&
+      v8::HasPendingMicrotasks(aCx->isolate)) {
+    state->drainV8BeforeRegular = true;
+  }
   state->canSkipEnqueuingJobs = false;
   state->regular.push_back(aEntry);
   return true;
@@ -681,12 +675,112 @@ size_t JS::GetRegularMicroTaskCount(JSContext* aCx) {
   return StateFor(aCx)->regular.size();
 }
 
+bool JS::EnqueueNativeMicroTask(JSContext* aCx, void (*aCallback)(void*),
+                                void (*aCleanup)(void*), void* aData) {
+  if (!aCx || !aCx->isolate || !aCallback) {
+    return false;
+  }
+  ContextState* state = StateFor(aCx);
+  if (state->shuttingDown) {
+    return false;
+  }
+  auto* entry = new NativeMicroTaskEntry();
+  entry->run = aCallback;
+  entry->cleanup = aCleanup;
+  entry->data = aData;
+  entry->state = state;
+  entry->pendingIdx = uint32_t(state->pendingNativeTasks.size());
+  state->pendingNativeTasks.push_back(entry);
+  aCx->isolate->EnqueueMicrotask(RunNativeMicroTaskCallback, entry);
+  return true;
+}
+
+bool JS::HasPendingNativeMicroTasks(JSContext* aCx) {
+  if (!aCx || !aCx->isolate || aCx->isolate->IsExecutionTerminating()) {
+    return false;
+  }
+  ContextState* state = StateFor(aCx);
+  if (state->shuttingDown || state->draining) {
+    return false;
+  }
+  return v8::HasPendingMicrotasks(aCx->isolate);
+}
+
+bool JS::ShouldDrainNativeMicroTasksBeforeRegular(JSContext* aCx) {
+  if (!aCx) {
+    return false;
+  }
+  ContextState* state = StateFor(aCx);
+  return !state->shuttingDown && state->drainV8BeforeRegular;
+}
+
+bool JS::DrainPendingNativeMicroTasks(JSContext* aCx) {
+  if (!aCx || !aCx->isolate || aCx->isolate->IsExecutionTerminating()) {
+    return false;
+  }
+  ContextState* state = StateFor(aCx);
+  if (state->shuttingDown || state->draining ||
+      !v8::HasPendingMicrotasks(aCx->isolate)) {
+    state->drainV8BeforeRegular = false;
+    return false;
+  }
+  static const bool sLog = [] {
+    const char* v = getenv("VGE_PROMISE_HOOK_LOG");
+    return v && *v && strcmp(v, "0") != 0;
+  }();
+  state->drainV8BeforeRegular = false;
+  state->draining = true;
+  const size_t prevDepth = state->nativeMicrotaskNullRealmDepth;
+  state->nativeMicrotaskNullRealmDepth =
+      aCx->realm() ? 0 : (aCx->realmStack.size() + 1);
+  {
+    v8::HandleScope scope(aCx->isolate);
+    v8::Local<v8::Context> ctx = ContextOf(aCx);
+    if (!ctx.IsEmpty()) {
+      v8::Context::Scope ctxScope(ctx);
+      aCx->isolate->PerformMicrotaskCheckpoint();
+    } else {
+      aCx->isolate->PerformMicrotaskCheckpoint();
+    }
+  }
+  state->nativeMicrotaskNullRealmDepth = prevDepth;
+  state->draining = false;
+  const bool drained = !v8::HasPendingMicrotasks(aCx->isolate);
+  state->drainCount++;
+  if (sLog && (state->drainCount == 1 || (state->drainCount % 50) == 0)) {
+    printf("vge_promise_hook_protector_intact=%d drains=%llu\n",
+           v8::IsPromiseHookProtectorIntact(aCx->isolate) ? 1 : 0,
+           static_cast<unsigned long long>(state->drainCount));
+    fflush(stdout);
+  }
+  return drained;
+}
+
+JS::Realm* JS::GetActiveNativeMicroTaskRealm(JSContext* aCx) {
+  if (!aCx || !aCx->isolate || aCx->realm() || !aCx->isolate->InContext()) {
+    return nullptr;
+  }
+  ContextState* state = StateFor(aCx);
+  if (!state->draining ||
+      state->nativeMicrotaskNullRealmDepth != aCx->realmStack.size() + 1) {
+    return nullptr;
+  }
+  v8::HandleScope scope(aCx->isolate);
+  v8::Local<v8::Context> ctx = aCx->isolate->GetCurrentContext();
+  return ctx.IsEmpty() ? nullptr : RealmOfV8Context(aCx, ctx);
+}
+
+bool JS::IsPromiseHookProtectorIntact(JSContext* aCx) {
+  return aCx && aCx->isolate && v8::IsPromiseHookProtectorIntact(aCx->isolate);
+}
+
 namespace {
 
 struct SavedMicroTaskQueueImpl : public JS::SavedMicroTaskQueue {
   SavedMicroTaskQueueImpl(ContextState* aState) : state(aState) {
     std::swap(saved.regular, aState->regular);
     std::swap(saved.debug, aState->debug);
+    std::swap(saved.drainV8BeforeRegular, aState->drainV8BeforeRegular);
     aState->saved.push_back(&saved);
     RefreshPending(aState);
   }
@@ -718,6 +812,7 @@ void JS::RestoreMicroTaskQueue(
       static_cast<SavedMicroTaskQueueImpl*>(aSavedQueue.get());
   std::swap(impl->saved.regular, state->regular);
   std::swap(impl->saved.debug, state->debug);
+  std::swap(impl->saved.drainV8BeforeRegular, state->drainV8BeforeRegular);
   RefreshPending(state);
 }
 
@@ -857,7 +952,11 @@ JS::Value JS::GetPromiseResult(JS::HandleObject aPromise) {
   if (promise.IsEmpty() || promise->State() == v8::Promise::kPending) {
     return JS::UndefinedValue();
   }
-  return ValueFromV8(cx, promise->Result());
+  v8::Local<v8::Value> result = promise->Result();
+  if (result->IsObject()) {
+    return JS::ObjectValue(*ObjectFromV8(cx, result.As<v8::Object>()));
+  }
+  return ValueFromV8(cx, result);
 }
 
 bool JS::GetPromiseIsHandled(JS::HandleObject aPromise) {
@@ -1013,11 +1112,6 @@ bool JS::SafeResolve(JSContext* aCx, JS::HandleObject aPromiseObj,
         return false;
       }
       aCx->isolate->EnqueueMicrotask(job);
-      v8::Local<v8::Context> creation;
-      if (!promise->GetCreationContext().ToLocal(&creation)) {
-        creation = ctx;
-      }
-      NoteV8Job(aCx, creation);
       if (aDeferred) {
         *aDeferred = true;
       }
@@ -1212,5 +1306,32 @@ void JS::CancelAsyncTasks(JSContext* aCx) {
 
 void JS::ShutdownAsyncTasks(JSContext* aCx) {
   JS::CancelAsyncTasks(aCx);
-  StateFor(aCx)->shuttingDown = true;
+  ContextState* state = StateFor(aCx);
+  state->shuttingDown = true;
+  state->drainV8BeforeRegular = false;
+  std::vector<NativeMicroTaskEntry*> pending;
+  pending.swap(state->pendingNativeTasks);
+  for (NativeMicroTaskEntry* entry : pending) {
+    void (*cleanup)(void*) = entry->cleanup;
+    void* data = entry->data;
+    entry->run = nullptr;
+    entry->cleanup = nullptr;
+    entry->data = nullptr;
+    entry->retired = true;
+    entry->pendingIdx = uint32_t(state->retiredNativeTasks.size());
+    state->retiredNativeTasks.push_back(entry);
+    if (cleanup) {
+      cleanup(data);
+    }
+  }
+  static const bool sLog = [] {
+    const char* v = getenv("VGE_PROMISE_HOOK_LOG");
+    return v && *v && strcmp(v, "0") != 0;
+  }();
+  if (sLog && aCx && aCx->isolate) {
+    printf("vge_promise_hook_protector_intact=%d drains=%llu phase=shutdown\n",
+           v8::IsPromiseHookProtectorIntact(aCx->isolate) ? 1 : 0,
+           static_cast<unsigned long long>(state->drainCount));
+    fflush(stdout);
+  }
 }

@@ -4,28 +4,81 @@
 
 #include <stdio.h>
 
+#include <algorithm>
+#include <iterator>
+#include <map>
+#include <unordered_set>
+
 #include "js/BuildId.h"
 #include "js/friend/ErrorMessages.h"
 #include "js/friend/JSMEnvironment.h"
 #include "js/Principals.h"
+#include "mozilla/Compression.h"
+#include "platform/VgeJsPlatform.h"
+#include "v8-platform.h"
+#include "v8-vge.h"
 
 namespace vge::jsapi {
 
+std::atomic<int64_t> gLiveScriptData{0};
+
 namespace {
 
+struct Burial {
+  uint64_t owner;
+  std::function<void()> deleter;
+};
+
 std::mutex gGraveyardLock;
-std::vector<std::function<void()>> gGraveyard;
+std::vector<Burial> gGraveyard;
+std::unordered_set<uint64_t> gDeadOwners;
 thread_local std::unordered_map<JSRuntime*, ScriptsRuntime*> gRuntimeStates;
 thread_local std::unordered_map<JSContext*, ScriptsContext*> gContextStates;
-thread_local std::unordered_map<int, ScriptData*> gScriptsByV8Id;
-thread_local std::vector<ScriptData*> gReferrers;
+thread_local std::unordered_multimap<int, ScriptData*> gScriptsByV8Id;
+thread_local std::unordered_multimap<int, ScriptData*> gRetiredScriptsByV8Id;
+
+struct V8IdAndRealm {
+  int id;
+  JS::Realm* realm;
+  bool operator==(const V8IdAndRealm& aOther) const {
+    return id == aOther.id && realm == aOther.realm;
+  }
+};
+
+struct V8IdAndRealmHash {
+  size_t operator()(const V8IdAndRealm& aKey) const {
+    return std::hash<uint64_t>()((uint64_t(uint32_t(aKey.id)) << 32) ^
+                                 uint64_t(uintptr_t(aKey.realm)));
+  }
+};
+
+thread_local std::unordered_multimap<V8IdAndRealm, ScriptData*, V8IdAndRealmHash>
+    gScriptsByV8IdAndRealm;
+thread_local std::unordered_map<uint32_t, ScriptData*> gReferrers;
+thread_local uint32_t gLastReferrerId = 0;
+
+struct ScriptLink {
+  uint32_t referrerId;
+  v8::Global<v8::Data> options;
+};
+
+template <typename Map, typename Key>
+void EraseEntry(Map& aMap, const Key& aKey, const ScriptData* aData) {
+  auto range = aMap.equal_range(aKey);
+  for (auto it = range.first; it != range.second; ++it) {
+    if (it->second == aData) {
+      aMap.erase(it);
+      return;
+    }
+  }
+}
+thread_local std::unordered_set<ScriptLink*> gScriptLinks;
 thread_local std::vector<v8::Isolate*> gSetUpIsolates;
 JS::FilenameValidationCallback gFilenameValidationCallback = nullptr;
 JS::BuildIdOp gBuildIdOp = nullptr;
 
 struct JsmFunction {
-  JSObject* environment;
-  v8::Global<v8::Value> keep;
+  v8::Global<v8::Object> environment;
 };
 thread_local std::unordered_map<int, JsmFunction*> gJsmByScriptId;
 
@@ -40,10 +93,17 @@ ScriptsRuntime& RuntimeState(JSRuntime* aRuntime) {
 }
 
 ScriptsContext& ContextState(JSContext* aCx) {
+  static thread_local JSContext* tLastCx = nullptr;
+  static thread_local ScriptsContext* tLastState = nullptr;
+  if (tLastCx == aCx && tLastState) {
+    return *tLastState;
+  }
   ScriptsContext*& state = gContextStates[aCx];
   if (!state) {
     state = new ScriptsContext();
   }
+  tLastCx = aCx;
+  tLastState = state;
   return *state;
 }
 
@@ -54,69 +114,369 @@ void EnsureIsolateSetup(JSContext* aCx) {
     }
   }
   gSetUpIsolates.push_back(aCx->isolate);
-  aCx->isolate->SetCaptureStackTraceForUncaughtExceptions(
-      true, 128, v8::StackTrace::kDetailed);
+  if (const char* capture = getenv("VGE_CAPTURE_UNCAUGHT_STACKS");
+      capture && *capture && strcmp(capture, "0") != 0) {
+    aCx->isolate->SetCaptureStackTraceForUncaughtExceptions(
+        true, 128, v8::StackTrace::kDetailed);
+  }
   InstallModuleCallbacks(aCx->isolate);
   if (RuntimeState(aCx->runtime).consumeStream) {
     InstallWasmStreaming(aCx);
   }
 }
 
-void Bury(std::function<void()> aDeleter) {
-  std::lock_guard<std::mutex> lock(gGraveyardLock);
-  gGraveyard.push_back(std::move(aDeleter));
+bool Bury(std::function<void()> aDeleter) {
+  JSContext* cx = CurrentContext();
+  MOZ_DIAGNOSTIC_ASSERT(cx);
+  return Bury(cx ? cx->runtime->id : 0, std::move(aDeleter));
+}
+
+bool Bury(uint64_t aOwner, std::function<void()> aDeleter) {
+  {
+    std::lock_guard<std::mutex> lock(gGraveyardLock);
+    if (gDeadOwners.count(aOwner)) {
+      return false;
+    }
+    gGraveyard.push_back(Burial{aOwner, std::move(aDeleter)});
+  }
+  JSContext* cx = CurrentContext();
+  if (cx && cx->runtime->id == aOwner) {
+    ScheduleGraveyardDrain(cx->runtime);
+  }
+  return true;
 }
 
 void DrainGraveyard() {
+  JSContext* cx = CurrentContext();
+  if (!cx) {
+    return;
+  }
   std::vector<std::function<void()>> pending;
   {
     std::lock_guard<std::mutex> lock(gGraveyardLock);
-    pending.swap(gGraveyard);
+    auto owned = std::stable_partition(
+        gGraveyard.begin(), gGraveyard.end(),
+        [owner = cx->runtime->id](const Burial& aBurial) {
+          return aBurial.owner != owner;
+        });
+    for (auto it = owned; it != gGraveyard.end(); ++it) {
+      pending.push_back(std::move(it->deleter));
+    }
+    gGraveyard.erase(owned, gGraveyard.end());
   }
   for (auto& deleter : pending) {
     deleter();
   }
 }
 
+void ForgetGraveyard(uint64_t aOwner) {
+  std::vector<Burial> forgotten;
+  {
+    std::lock_guard<std::mutex> lock(gGraveyardLock);
+    gDeadOwners.insert(aOwner);
+    auto owned = std::stable_partition(
+        gGraveyard.begin(), gGraveyard.end(),
+        [aOwner](const Burial& aBurial) { return aBurial.owner != aOwner; });
+    std::move(owned, gGraveyard.end(), std::back_inserter(forgotten));
+    gGraveyard.erase(owned, gGraveyard.end());
+  }
+  for (auto& burial : forgotten) {
+    burial.deleter();
+  }
+}
+
+namespace {
+
+bool ScriptDataInUse(const ScriptData* aData) {
+  return aData->cell || aData->liveV8Scripts || aData->holders;
+}
+
+void ForgetJsmFunction(int aScriptId) {
+  auto it = gJsmByScriptId.find(aScriptId);
+  if (it != gJsmByScriptId.end()) {
+    delete it->second;
+    gJsmByScriptId.erase(it);
+  }
+}
+
+void DeleteScriptData(ScriptData* aData) {
+  if (ScriptDataInUse(aData)) {
+    aData->releasing = false;
+    return;
+  }
+  for (int id : aData->v8ScriptIds) {
+    EraseEntry(gScriptsByV8Id, id, aData);
+    EraseEntry(gRetiredScriptsByV8Id, id, aData);
+    EraseEntry(gScriptsByV8IdAndRealm, V8IdAndRealm{id, aData->realm}, aData);
+    ForgetJsmFunction(id);
+  }
+  if (aData->referrerId) {
+    gReferrers.erase(aData->referrerId);
+  }
+  ReleaseScriptPrivate(CurrentContext(), aData->privateValue);
+  delete aData;
+}
+
+void OnScriptOptionsDead(const v8::WeakCallbackInfo<ScriptLink>& aInfo) {
+  ScriptLink* link = aInfo.GetParameter();
+  link->options.Reset();
+  gScriptLinks.erase(link);
+  auto it = gReferrers.find(link->referrerId);
+  if (it != gReferrers.end()) {
+    MOZ_ASSERT(it->second->liveV8Scripts > 0);
+    it->second->liveV8Scripts--;
+    MaybeReleaseScriptData(it->second);
+  }
+  delete link;
+}
+
+void OnScriptFunctionDead(const v8::WeakCallbackInfo<ScriptData>& aInfo) {
+  ScriptData* data = aInfo.GetParameter();
+  data->function.Reset();
+  MOZ_ASSERT(data->liveV8Scripts > 0);
+  data->liveV8Scripts--;
+  MaybeReleaseScriptData(data);
+}
+
+}  // namespace
+
+void LinkCompiledScript(v8::Isolate* aIsolate, ScriptData* aData,
+                        v8::Local<v8::Data> aOptions) {
+  if (!aData->referrerId || aOptions.IsEmpty()) {
+    return;
+  }
+  aData->liveV8Scripts++;
+  ScriptLink* link = new ScriptLink{aData->referrerId, {}};
+  link->options.Reset(aIsolate, aOptions);
+  link->options.SetWeak(link, OnScriptOptionsDead,
+                        v8::WeakCallbackType::kParameter);
+  gScriptLinks.insert(link);
+}
+
 JSScript* NewScriptCell(JSContext* aCx, ScriptData* aData) {
   ScriptCell* cell = static_cast<ScriptCell*>(AllocCell(sizeof(ScriptCell)));
   cell->data = aData;
+  cell->tail.kind = CellKind::Script;
+  cell->tail.managed = true;
+  cell->tail.marked = 7;
+  aCx->runtime->managedScripts.push_back(reinterpret_cast<StringCell*>(cell));
   aData->cell = cell->asScript();
   return cell->asScript();
+}
+
+void FreeDeadScriptCell(StringCell* aCell) {
+  ScriptCell* cell = reinterpret_cast<ScriptCell*>(aCell);
+  if (ScriptData* data = cell->data) {
+    if (data->cell == cell->asScript()) {
+      data->cell = nullptr;
+      data->unbound.Reset();
+    }
+    MaybeReleaseScriptData(data);
+  }
+  FreeCell(aCell, sizeof(StringCell));
+}
+
+void HoldScriptData(ScriptData* aData) { aData->holders++; }
+
+void DropScriptData(ScriptData* aData) {
+  MOZ_ASSERT(aData->holders > 0);
+  aData->holders--;
+  MaybeReleaseScriptData(aData);
+}
+
+void MaybeReleaseScriptData(ScriptData* aData) {
+  if (ScriptDataInUse(aData) || aData->releasing) {
+    return;
+  }
+  aData->releasing = true;
+  Bury([aData] { DeleteScriptData(aData); });
+}
+
+ScriptDataCensus CountThreadScriptData() {
+  ScriptDataCensus census;
+  std::unordered_set<ScriptData*> all;
+  for (auto& [id, data] : gScriptsByV8Id) {
+    all.insert(data);
+  }
+  for (auto& [id, data] : gRetiredScriptsByV8Id) {
+    all.insert(data);
+  }
+  for (auto& [id, data] : gReferrers) {
+    all.insert(data);
+  }
+  for (ScriptData* data : all) {
+    census.total++;
+    census.withCell += data->cell != nullptr;
+    census.withLiveV8 += data->liveV8Scripts > 0;
+    census.held += data->holders > 0;
+    census.releasing += data->releasing;
+    census.withoutRealm += data->realm == nullptr;
+  }
+  census.links = gScriptLinks.size();
+  census.retired = gRetiredScriptsByV8Id.size();
+  std::unordered_map<int, size_t> perId;
+  std::map<std::pair<int, JS::Realm*>, size_t> perIdAndRealm;
+  for (auto& [id, data] : gScriptsByV8Id) {
+    perId[id]++;
+    size_t& pair = perIdAndRealm[{id, data->realm}];
+    pair++;
+    census.maxPerIdAndRealm = std::max(census.maxPerIdAndRealm, pair);
+  }
+  int maxId = 0;
+  for (auto& [id, count] : perId) {
+    if (count > census.maxPerId) {
+      census.maxPerId = count;
+      maxId = id;
+    }
+  }
+  for (auto& [key, count] : perIdAndRealm) {
+    census.realmsOfMaxId += key.first == maxId;
+  }
+  return census;
+}
+
+void ForgetThreadScriptData() {
+  for (ScriptLink* link : gScriptLinks) {
+    link->options.Reset();
+    delete link;
+  }
+  gScriptLinks.clear();
+  std::unordered_set<ScriptData*> all;
+  for (auto& [id, data] : gScriptsByV8Id) {
+    all.insert(data);
+  }
+  for (auto& [id, data] : gRetiredScriptsByV8Id) {
+    all.insert(data);
+  }
+  for (auto& [id, data] : gReferrers) {
+    all.insert(data);
+  }
+  gScriptsByV8Id.clear();
+  gRetiredScriptsByV8Id.clear();
+  gScriptsByV8IdAndRealm.clear();
+  gReferrers.clear();
+  for (auto& [id, jsm] : gJsmByScriptId) {
+    delete jsm;
+  }
+  gJsmByScriptId.clear();
+  for (ScriptData* data : all) {
+    if (data->cell) {
+      ScriptCell::from(data->cell)->data = nullptr;
+      data->cell = nullptr;
+    }
+    data->releasing = true;
+  }
+  JSContext* cx = CurrentContext();
+  for (ScriptData* data : all) {
+    JS::Value value = data->privateValue;
+    data->privateValue = JS::UndefinedValue();
+    ReleaseScriptPrivate(cx, value);
+  }
+  for (ScriptData* data : all) {
+    delete data;
+  }
 }
 
 ScriptData* ScriptDataOf(const JSScript* aScript) {
   return aScript ? ScriptCell::from(aScript)->data : nullptr;
 }
 
-ScriptData* ScriptDataByV8Id(int aScriptId) {
-  auto it = gScriptsByV8Id.find(aScriptId);
-  return it == gScriptsByV8Id.end() ? nullptr : it->second;
+void SetScriptDataPrivate(JSContext* aCx, ScriptData* aData,
+                          const JS::Value& aValue) {
+  JS::Value old = aData->privateValue;
+  RetainScriptPrivate(aCx, aValue);
+  aData->privateValue = aValue;
+  if (aValue.isGCThing() && aCx) {
+    v8::HandleScope scope(aCx->isolate);
+    aData->privateKeep.Reset(aCx->isolate, OwnV8Value(aCx, aValue));
+  } else {
+    aData->privateKeep.Reset();
+  }
+  ReleaseScriptPrivate(aCx, old);
+}
+
+ScriptData* ScriptDataByV8Id(int aScriptId, JS::Realm* aRealm) {
+  if (aRealm) {
+    auto it = gScriptsByV8IdAndRealm.find(V8IdAndRealm{aScriptId, aRealm});
+    return it != gScriptsByV8IdAndRealm.end() ? it->second : nullptr;
+  }
+  auto live = gScriptsByV8Id.find(aScriptId);
+  if (live != gScriptsByV8Id.end()) {
+    return live->second;
+  }
+  auto retired = gRetiredScriptsByV8Id.find(aScriptId);
+  return retired != gRetiredScriptsByV8Id.end() ? retired->second : nullptr;
+}
+
+void SetScriptDataRealm(ScriptData* aData, JS::Realm* aRealm) {
+  if (aData->realm == aRealm) {
+    return;
+  }
+  for (int id : aData->v8ScriptIds) {
+    EraseEntry(gScriptsByV8IdAndRealm, V8IdAndRealm{id, aData->realm}, aData);
+    gScriptsByV8IdAndRealm.emplace(V8IdAndRealm{id, aRealm}, aData);
+  }
+  aData->realm = aRealm;
 }
 
 void RegisterV8ScriptId(ScriptData* aData, int aScriptId) {
   aData->v8ScriptId = aScriptId;
-  if (aScriptId > 0) {
-    gScriptsByV8Id[aScriptId] = aData;
+  if (aScriptId <= 0 ||
+      std::find(aData->v8ScriptIds.begin(), aData->v8ScriptIds.end(),
+                aScriptId) != aData->v8ScriptIds.end()) {
+    return;
   }
+  gScriptsByV8Id.emplace(aScriptId, aData);
+  gScriptsByV8IdAndRealm.emplace(V8IdAndRealm{aScriptId, aData->realm}, aData);
+  aData->v8ScriptIds.push_back(aScriptId);
+}
+
+ScriptData* ScriptDataForImport(JS::Realm* aRealm,
+                                v8::Local<v8::Data> aOptions) {
+  if (aOptions.IsEmpty()) {
+    return nullptr;
+  }
+  if (aOptions->IsFixedArray()) {
+    v8::Isolate* isolate = v8::Isolate::GetCurrent();
+    auto arr = aOptions.As<v8::PrimitiveArray>();
+    if (isolate && arr->Length() >= 2) {
+      v8::Local<v8::Primitive> idVal = arr->Get(isolate, 1);
+      if (!idVal.IsEmpty() && idVal->IsNumber()) {
+        uint32_t referrerId =
+            static_cast<uint32_t>(idVal.As<v8::Number>()->Value());
+        auto it = gReferrers.find(referrerId);
+        if (it != gReferrers.end() && it->second &&
+            it->second->realm == aRealm) {
+          return it->second;
+        }
+      }
+    }
+  }
+  for (ScriptLink* link : gScriptLinks) {
+    if (link->options != aOptions) {
+      continue;
+    }
+    auto it = gReferrers.find(link->referrerId);
+    if (it != gReferrers.end() && it->second->realm == aRealm) {
+      return it->second;
+    }
+  }
+  return nullptr;
 }
 
 uint32_t NewReferrerId(ScriptData* aData) {
-  gReferrers.push_back(aData);
-  aData->referrerId = uint32_t(gReferrers.size());
+  aData->referrerId = ++gLastReferrerId;
+  gReferrers[aData->referrerId] = aData;
   return aData->referrerId;
-}
-
-ScriptData* ScriptDataByReferrerId(uint32_t aId) {
-  if (aId == 0 || aId > gReferrers.size()) {
-    return nullptr;
-  }
-  return gReferrers[aId - 1];
 }
 
 JSScript* ScriptForFunction(JSContext* aCx, v8::Local<v8::Function> aFunction) {
   int id = aFunction->ScriptId();
-  if (ScriptData* data = ScriptDataByV8Id(id)) {
+  v8::Local<v8::Context> creation;
+  JS::Realm* realm = aFunction->GetCreationContext(aCx->isolate).ToLocal(&creation)
+                         ? RealmOfV8Context(aCx, creation)
+                         : nullptr;
+  if (ScriptData* data = ScriptDataByV8Id(id, realm)) {
     if (!data->cell) {
       NewScriptCell(aCx, data);
     }
@@ -130,7 +490,9 @@ JSScript* ScriptForFunction(JSContext* aCx, v8::Local<v8::Function> aFunction) {
   data->lineno = uint32_t(aFunction->GetScriptLineNumber() + 1);
   data->column = uint32_t(aFunction->GetScriptColumnNumber() + 1);
   data->function.Reset(aCx->isolate, aFunction);
-  data->function.SetWeak();
+  data->liveV8Scripts = 1;
+  data->function.SetWeak(data, OnScriptFunctionDead,
+                         v8::WeakCallbackType::kParameter);
   RegisterV8ScriptId(data, id);
   return NewScriptCell(aCx, data);
 }
@@ -138,32 +500,878 @@ JSScript* ScriptForFunction(JSContext* aCx, v8::Local<v8::Function> aFunction) {
 namespace {
 
 constexpr size_t kMinimumExternalSource = 4096;
+constexpr size_t kSourcePageChars = 65536;
+constexpr size_t kMinCompressSourceBytes = 16384;
 
-class SourceResource final : public v8::String::ExternalStringResource {
- public:
-  explicit SourceResource(std::shared_ptr<const std::u16string> aText)
-      : mText(std::move(aText)) {}
-  const uint16_t* data() const override {
-    return reinterpret_cast<const uint16_t*>(mText->data());
+std::atomic<uint64_t> gHelperIsolatesCreated{0};
+std::atomic<uint64_t> gStreamedCompiles{0};
+std::atomic<uint64_t> gColdCompressions{0};
+std::atomic<uint64_t> gPageDecompressions{0};
+std::atomic<int64_t> gSourceRawBytes{0};
+std::atomic<int64_t> gSourceCompressedBytes{0};
+
+bool ScriptStreamLogEnabled() {
+  static const bool sLog = [] {
+    const char* v = getenv("VGE_SCRIPT_STREAM_LOG");
+    return v && *v && strcmp(v, "0") != 0;
+  }();
+  return sLog;
+}
+
+uint64_t SourceColdDelayMs() {
+  static const uint64_t sDelayMs = []() -> uint64_t {
+    if (const char* v = getenv("VGE_SOURCE_COLD_MS"); v && *v) {
+      long long parsed = atoll(v);
+      if (parsed >= 50) {
+        return uint64_t(parsed);
+      }
+    }
+    return 10000ULL;
+  }();
+  return sDelayMs;
+}
+
+void LogSourceTelemetry(const char* aPhase) {
+  if (!ScriptStreamLogEnabled()) {
+    return;
   }
-  size_t length() const override { return mText->size(); }
+  printf(
+      "vge_script_stream phase=%s helper_isolates=%llu streamed_compiles=%llu "
+      "cold_compressions=%llu page_decompressions=%llu raw_bytes=%lld "
+      "compressed_bytes=%lld\n",
+      aPhase,
+      static_cast<unsigned long long>(
+          gHelperIsolatesCreated.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          gStreamedCompiles.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          gColdCompressions.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(
+          gPageDecompressions.load(std::memory_order_relaxed)),
+      static_cast<long long>(gSourceRawBytes.load(std::memory_order_relaxed)),
+      static_cast<long long>(
+          gSourceCompressedBytes.load(std::memory_order_relaxed)));
+  fflush(stdout);
+}
 
- private:
-  std::shared_ptr<const std::u16string> mText;
+}
+
+struct SourcePayload : public std::enable_shared_from_this<SourcePayload> {
+  size_t length = 0;
+  bool oneByte = true;
+  mutable std::mutex mutex;
+  mutable std::shared_ptr<const std::string> raw1;
+  mutable std::shared_ptr<const std::u16string> raw2;
+  mutable std::shared_ptr<const std::string> lockedRaw1;
+  mutable std::shared_ptr<const std::u16string> lockedRaw2;
+  mutable std::vector<uint8_t> compressed;
+  mutable std::vector<uint32_t> pageOffsets;
+  mutable std::atomic<uint32_t> lockDepth{0};
+  mutable std::atomic<uint64_t> lastAccessTick{0};
+  mutable v8::Isolate* boundIsolate = nullptr;
+  mutable bool multiIsolate = false;
+  mutable bool compressionScheduled = false;
+
+  size_t byteLength() const {
+    return oneByte ? length : length * sizeof(char16_t);
+  }
+
+  ~SourcePayload() {
+    if (raw1) {
+      gSourceRawBytes.fetch_sub(int64_t(raw1->size()),
+                                std::memory_order_relaxed);
+    }
+    if (raw2) {
+      gSourceRawBytes.fetch_sub(int64_t(raw2->size() * sizeof(char16_t)),
+                                std::memory_order_relaxed);
+    }
+    if (!compressed.empty()) {
+      gSourceCompressedBytes.fetch_sub(int64_t(compressed.size()),
+                                       std::memory_order_relaxed);
+    }
+  }
 };
 
-}  // namespace
+namespace {
 
-v8::Local<v8::String> V8Source(v8::Isolate* aIsolate, const SharedSource& aSource) {
+void ScheduleColdCompression(const std::shared_ptr<SourcePayload>& aPayload,
+                             uint64_t aDelayMs);
+
+void ClearCompressedLocked(SourcePayload* aPayload) {
+  if (!aPayload->compressed.empty()) {
+    gSourceCompressedBytes.fetch_sub(int64_t(aPayload->compressed.size()),
+                                     std::memory_order_relaxed);
+    std::vector<uint8_t>().swap(aPayload->compressed);
+    std::vector<uint32_t>().swap(aPayload->pageOffsets);
+  }
+}
+
+void DropRawIfColdLocked(SourcePayload* aPayload) {
+  if (aPayload->multiIsolate) {
+    ClearCompressedLocked(aPayload);
+    aPayload->compressionScheduled = false;
+    return;
+  }
+  if (aPayload->compressed.empty()) {
+    aPayload->compressionScheduled = false;
+    return;
+  }
+  uint64_t now = GetTickCount64();
+  uint64_t last = aPayload->lastAccessTick.load(std::memory_order_relaxed);
+  uint64_t coldMs = SourceColdDelayMs();
+  if (aPayload->lockDepth.load(std::memory_order_acquire) != 0 ||
+      now - last < coldMs) {
+    aPayload->compressionScheduled = false;
+    uint64_t waitMs = now - last < coldMs
+                          ? (coldMs - (now - last))
+                          : std::max<uint64_t>(coldMs / 4, 250);
+    ScheduleColdCompression(aPayload->shared_from_this(),
+                            std::max<uint64_t>(waitMs, 50));
+    return;
+  }
+  bool dropped = false;
+  if (aPayload->raw1) {
+    gSourceRawBytes.fetch_sub(int64_t(aPayload->raw1->size()),
+                              std::memory_order_relaxed);
+    aPayload->raw1.reset();
+    dropped = true;
+  }
+  if (aPayload->raw2) {
+    gSourceRawBytes.fetch_sub(
+        int64_t(aPayload->raw2->size() * sizeof(char16_t)),
+        std::memory_order_relaxed);
+    aPayload->raw2.reset();
+    dropped = true;
+  }
+  aPayload->compressionScheduled = false;
+  if (dropped) {
+    gColdCompressions.fetch_add(1, std::memory_order_relaxed);
+    LogSourceTelemetry("cold_compressed");
+  }
+}
+
+class DropSourceRawTask final : public v8::Task {
+ public:
+  explicit DropSourceRawTask(std::weak_ptr<SourcePayload> aPayload)
+      : mPayload(std::move(aPayload)) {}
+
+  void Run() override {
+    std::shared_ptr<SourcePayload> payload = mPayload.lock();
+    if (!payload) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(payload->mutex);
+    DropRawIfColdLocked(payload.get());
+  }
+
+ private:
+  std::weak_ptr<SourcePayload> mPayload;
+};
+
+class CompressSourceTask final : public v8::Task {
+ public:
+  explicit CompressSourceTask(std::weak_ptr<SourcePayload> aPayload)
+      : mPayload(std::move(aPayload)) {}
+
+  void Run() override {
+    std::shared_ptr<SourcePayload> payload = mPayload.lock();
+    if (!payload) {
+      return;
+    }
+    std::shared_ptr<const std::string> raw1;
+    std::shared_ptr<const std::u16string> raw2;
+    bool needCompress = false;
+    {
+      std::lock_guard<std::mutex> lock(payload->mutex);
+      if (payload->multiIsolate) {
+        ClearCompressedLocked(payload.get());
+        payload->compressionScheduled = false;
+        return;
+      }
+      uint64_t now = GetTickCount64();
+      uint64_t last = payload->lastAccessTick.load(std::memory_order_relaxed);
+      uint64_t coldMs = SourceColdDelayMs();
+      if (payload->lockDepth.load(std::memory_order_acquire) != 0 ||
+          now - last < coldMs) {
+        payload->compressionScheduled = false;
+        uint64_t waitMs = now - last < coldMs
+                              ? (coldMs - (now - last))
+                              : std::max<uint64_t>(coldMs / 4, 250);
+        ScheduleColdCompression(payload, std::max<uint64_t>(waitMs, 50));
+        return;
+      }
+      if (payload->compressed.empty()) {
+        raw1 = payload->raw1;
+        raw2 = payload->raw2;
+        needCompress = (raw1 != nullptr || raw2 != nullptr);
+      }
+    }
+
+    std::vector<uint8_t> compBuf;
+    std::vector<uint32_t> offsets;
+    if (needCompress && payload->length > 0) {
+      size_t elemSize = payload->oneByte ? 1 : sizeof(char16_t);
+      const char* base =
+          payload->oneByte
+              ? raw1->data()
+              : reinterpret_cast<const char*>(raw2->data());
+      size_t numPages =
+          (payload->length + kSourcePageChars - 1) / kSourcePageChars;
+      offsets.resize(numPages + 1, 0);
+      size_t maxPageBytes = kSourcePageChars * elemSize;
+      std::vector<char> scratch(
+          mozilla::Compression::LZ4::maxCompressedSize(maxPageBytes));
+      compBuf.reserve((payload->length * elemSize) / 3);
+      bool ok = true;
+      for (size_t p = 0; p < numPages; p++) {
+        size_t startChar = p * kSourcePageChars;
+        size_t chars = std::min(kSourcePageChars, payload->length - startChar);
+        size_t inBytes = chars * elemSize;
+        size_t written = mozilla::Compression::LZ4::compress(
+            base + startChar * elemSize, inBytes, scratch.data());
+        if (!written) {
+          ok = false;
+          break;
+        }
+        compBuf.insert(compBuf.end(),
+                       reinterpret_cast<const uint8_t*>(scratch.data()),
+                       reinterpret_cast<const uint8_t*>(scratch.data()) +
+                           written);
+        offsets[p + 1] = uint32_t(compBuf.size());
+      }
+      if (!ok || compBuf.size() >= payload->byteLength()) {
+        compBuf.clear();
+        offsets.clear();
+      } else {
+        compBuf.shrink_to_fit();
+      }
+    }
+
+    raw1.reset();
+    raw2.reset();
+
+    std::unique_lock<std::mutex> lock(payload->mutex);
+    if (payload->multiIsolate) {
+      ClearCompressedLocked(payload.get());
+      payload->compressionScheduled = false;
+      return;
+    }
+    if (payload->compressed.empty() && !compBuf.empty()) {
+      gSourceCompressedBytes.fetch_add(int64_t(compBuf.size()),
+                                       std::memory_order_relaxed);
+      payload->compressed = std::move(compBuf);
+      payload->pageOffsets = std::move(offsets);
+    }
+    if (payload->compressed.empty()) {
+      payload->compressionScheduled = false;
+      return;
+    }
+    v8::Isolate* isolate = payload->boundIsolate;
+    lock.unlock();
+
+    if (isolate && PostToAttachedIsolate(
+                       CurrentPlatform(), isolate,
+                       std::make_unique<DropSourceRawTask>(payload))) {
+      return;
+    }
+    lock.lock();
+    DropRawIfColdLocked(payload.get());
+    if ((payload->raw1 || payload->raw2) && !payload->compressionScheduled) {
+      ClearCompressedLocked(payload.get());
+    }
+  }
+
+ private:
+  std::weak_ptr<SourcePayload> mPayload;
+};
+
+void ScheduleColdCompression(const std::shared_ptr<SourcePayload>& aPayload,
+                             uint64_t aDelayMs) {
+  if (!aPayload || aPayload->byteLength() < kMinCompressSourceBytes) {
+    return;
+  }
+  v8::Platform* platform = CurrentPlatform();
+  if (!platform) {
+    return;
+  }
+  if (aPayload->compressionScheduled) {
+    return;
+  }
+  aPayload->compressionScheduled = true;
+  platform->PostDelayedTaskOnWorkerThread(
+      v8::TaskPriority::kBestEffort,
+      std::make_unique<CompressSourceTask>(aPayload),
+      double(aDelayMs) / 1000.0);
+}
+
+std::shared_ptr<const std::string> EnsureRaw1Locked(
+    const std::shared_ptr<SourcePayload>& aPayload) {
+  aPayload->lastAccessTick.store(GetTickCount64(), std::memory_order_relaxed);
+  if (aPayload->raw1) {
+    return aPayload->raw1;
+  }
+  auto inflated = std::make_shared<std::string>(aPayload->length, '\0');
+  size_t numPages =
+      (aPayload->length + kSourcePageChars - 1) / kSourcePageChars;
+  for (size_t p = 0; p < numPages; p++) {
+    size_t startChar = p * kSourcePageChars;
+    size_t chars = std::min(kSourcePageChars, aPayload->length - startChar);
+    uint32_t cStart = aPayload->pageOffsets[p];
+    uint32_t cEnd = aPayload->pageOffsets[p + 1];
+    size_t outBytes = 0;
+    bool ok = mozilla::Compression::LZ4::decompress(
+        reinterpret_cast<const char*>(aPayload->compressed.data() + cStart),
+        cEnd - cStart, inflated->data() + startChar, chars, &outBytes);
+    MOZ_RELEASE_ASSERT(ok && outBytes == chars);
+  }
+  gPageDecompressions.fetch_add(numPages, std::memory_order_relaxed);
+  gSourceRawBytes.fetch_add(int64_t(inflated->size()),
+                            std::memory_order_relaxed);
+  ClearCompressedLocked(aPayload.get());
+  aPayload->raw1 = inflated;
+  aPayload->compressionScheduled = false;
+  LogSourceTelemetry("raw_inflated");
+  ScheduleColdCompression(aPayload, SourceColdDelayMs());
+  return inflated;
+}
+
+std::shared_ptr<const std::u16string> EnsureRaw2Locked(
+    const std::shared_ptr<SourcePayload>& aPayload) {
+  aPayload->lastAccessTick.store(GetTickCount64(), std::memory_order_relaxed);
+  if (aPayload->raw2) {
+    return aPayload->raw2;
+  }
+  auto inflated = std::make_shared<std::u16string>(aPayload->length, u'\0');
+  size_t numPages =
+      (aPayload->length + kSourcePageChars - 1) / kSourcePageChars;
+  char* dstBase = reinterpret_cast<char*>(inflated->data());
+  for (size_t p = 0; p < numPages; p++) {
+    size_t startChar = p * kSourcePageChars;
+    size_t bytes =
+        std::min(kSourcePageChars, aPayload->length - startChar) *
+        sizeof(char16_t);
+    uint32_t cStart = aPayload->pageOffsets[p];
+    uint32_t cEnd = aPayload->pageOffsets[p + 1];
+    size_t outBytes = 0;
+    bool ok = mozilla::Compression::LZ4::decompress(
+        reinterpret_cast<const char*>(aPayload->compressed.data() + cStart),
+        cEnd - cStart, dstBase + startChar * sizeof(char16_t), bytes,
+        &outBytes);
+    MOZ_RELEASE_ASSERT(ok && outBytes == bytes);
+  }
+  gPageDecompressions.fetch_add(numPages, std::memory_order_relaxed);
+  gSourceRawBytes.fetch_add(int64_t(inflated->size() * sizeof(char16_t)),
+                            std::memory_order_relaxed);
+  ClearCompressedLocked(aPayload.get());
+  aPayload->raw2 = inflated;
+  aPayload->compressionScheduled = false;
+  LogSourceTelemetry("raw_inflated");
+  ScheduleColdCompression(aPayload, SourceColdDelayMs());
+  return inflated;
+}
+
+bool ReadPayloadSliceOneByte(const std::shared_ptr<SourcePayload>& aPayload,
+                             size_t aOffset, size_t aCount, char* aOut) {
+  if (!aPayload || !aPayload->oneByte || aOffset + aCount > aPayload->length) {
+    return false;
+  }
+  if (!aCount) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(aPayload->mutex);
+  if (aPayload->raw1) {
+    memcpy(aOut, aPayload->raw1->data() + aOffset, aCount);
+    return true;
+  }
+  if (aPayload->compressed.empty()) {
+    return false;
+  }
+  std::vector<char> pageBuf;
+  size_t pos = 0;
+  while (pos < aCount) {
+    size_t absIdx = aOffset + pos;
+    size_t pageIdx = absIdx / kSourcePageChars;
+    size_t inPageOff = absIdx % kSourcePageChars;
+    size_t pageChars =
+        std::min(kSourcePageChars, aPayload->length - pageIdx * kSourcePageChars);
+    size_t take = std::min(aCount - pos, pageChars - inPageOff);
+    size_t needed = inPageOff + take;
+    if (pageBuf.size() < needed) {
+      pageBuf.resize(needed);
+    }
+    uint32_t cStart = aPayload->pageOffsets[pageIdx];
+    uint32_t cEnd = aPayload->pageOffsets[pageIdx + 1];
+    size_t outBytes = 0;
+    if (!mozilla::Compression::LZ4::decompressPartial(
+            reinterpret_cast<const char*>(aPayload->compressed.data() + cStart),
+            cEnd - cStart, pageBuf.data(), needed, &outBytes) ||
+        outBytes < needed) {
+      return false;
+    }
+    gPageDecompressions.fetch_add(1, std::memory_order_relaxed);
+    memcpy(aOut + pos, pageBuf.data() + inPageOff, take);
+    pos += take;
+  }
+  LogSourceTelemetry("slice_read");
+  return true;
+}
+
+bool ReadPayloadSliceTwoByte(const std::shared_ptr<SourcePayload>& aPayload,
+                             size_t aOffset, size_t aCount, char16_t* aOut) {
+  if (!aPayload || aPayload->oneByte || aOffset + aCount > aPayload->length) {
+    return false;
+  }
+  if (!aCount) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(aPayload->mutex);
+  if (aPayload->raw2) {
+    memcpy(aOut, aPayload->raw2->data() + aOffset, aCount * sizeof(char16_t));
+    return true;
+  }
+  if (aPayload->compressed.empty()) {
+    return false;
+  }
+  std::vector<char> pageBuf;
+  size_t pos = 0;
+  while (pos < aCount) {
+    size_t absIdx = aOffset + pos;
+    size_t pageIdx = absIdx / kSourcePageChars;
+    size_t inPageOff = absIdx % kSourcePageChars;
+    size_t pageChars =
+        std::min(kSourcePageChars, aPayload->length - pageIdx * kSourcePageChars);
+    size_t take = std::min(aCount - pos, pageChars - inPageOff);
+    size_t neededBytes = (inPageOff + take) * sizeof(char16_t);
+    if (pageBuf.size() < neededBytes) {
+      pageBuf.resize(neededBytes);
+    }
+    uint32_t cStart = aPayload->pageOffsets[pageIdx];
+    uint32_t cEnd = aPayload->pageOffsets[pageIdx + 1];
+    size_t outBytes = 0;
+    if (!mozilla::Compression::LZ4::decompressPartial(
+            reinterpret_cast<const char*>(aPayload->compressed.data() + cStart),
+            cEnd - cStart, pageBuf.data(), neededBytes, &outBytes) ||
+        outBytes < neededBytes) {
+      return false;
+    }
+    gPageDecompressions.fetch_add(1, std::memory_order_relaxed);
+    memcpy(aOut + pos, pageBuf.data() + inPageOff * sizeof(char16_t),
+           take * sizeof(char16_t));
+    pos += take;
+  }
+  LogSourceTelemetry("slice_read");
+  return true;
+}
+
+class UncachedOneByteSourceResource;
+class UncachedTwoByteSourceResource;
+std::mutex gUncachedResourceLock;
+std::unordered_set<const v8::String::ExternalOneByteStringResource*>
+    gUncachedOneByteResources;
+std::unordered_set<const v8::String::ExternalStringResource*>
+    gUncachedTwoByteResources;
+
+class UncachedOneByteSourceResource final
+    : public v8::String::ExternalOneByteStringResource {
+ public:
+  UncachedOneByteSourceResource(std::shared_ptr<SourcePayload> aPayload,
+                                v8::Isolate* aIsolate)
+      : mPayload(std::move(aPayload)) {
+    {
+      std::lock_guard<std::mutex> rlock(gUncachedResourceLock);
+      gUncachedOneByteResources.insert(this);
+    }
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    if (!mPayload->boundIsolate) {
+      mPayload->boundIsolate = aIsolate;
+    } else if (mPayload->boundIsolate != aIsolate) {
+      mPayload->multiIsolate = true;
+      ClearCompressedLocked(mPayload.get());
+    }
+    if (!mPayload->multiIsolate) {
+      ScheduleColdCompression(mPayload, SourceColdDelayMs());
+    }
+  }
+
+  ~UncachedOneByteSourceResource() override {
+    std::lock_guard<std::mutex> rlock(gUncachedResourceLock);
+    gUncachedOneByteResources.erase(this);
+  }
+
+  const std::shared_ptr<SourcePayload>& payload() const { return mPayload; }
+
+  bool IsCacheable() const override { return false; }
+
+  const char* data() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    return EnsureRaw1Locked(mPayload)->data();
+  }
+
+  size_t length() const override { return mPayload->length; }
+
+  size_t EstimateMemoryUsage() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    size_t total = mPayload->compressed.size();
+    if (mPayload->raw1) {
+      total += mPayload->raw1->size();
+    }
+    return total;
+  }
+
+ protected:
+  void Lock() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    if (mPayload->lockDepth.fetch_add(1, std::memory_order_acq_rel) == 0) {
+      mPayload->lockedRaw1 = EnsureRaw1Locked(mPayload);
+    }
+  }
+
+  void Unlock() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    if (mPayload->lockDepth.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      mPayload->lockedRaw1.reset();
+    }
+  }
+
+ private:
+  std::shared_ptr<SourcePayload> mPayload;
+};
+
+class UncachedTwoByteSourceResource final
+    : public v8::String::ExternalStringResource {
+ public:
+  UncachedTwoByteSourceResource(std::shared_ptr<SourcePayload> aPayload,
+                                v8::Isolate* aIsolate)
+      : mPayload(std::move(aPayload)) {
+    {
+      std::lock_guard<std::mutex> rlock(gUncachedResourceLock);
+      gUncachedTwoByteResources.insert(this);
+    }
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    if (!mPayload->boundIsolate) {
+      mPayload->boundIsolate = aIsolate;
+    } else if (mPayload->boundIsolate != aIsolate) {
+      mPayload->multiIsolate = true;
+      ClearCompressedLocked(mPayload.get());
+    }
+    if (!mPayload->multiIsolate) {
+      ScheduleColdCompression(mPayload, SourceColdDelayMs());
+    }
+  }
+
+  ~UncachedTwoByteSourceResource() override {
+    std::lock_guard<std::mutex> rlock(gUncachedResourceLock);
+    gUncachedTwoByteResources.erase(this);
+  }
+
+  const std::shared_ptr<SourcePayload>& payload() const { return mPayload; }
+
+  bool IsCacheable() const override { return false; }
+
+  const uint16_t* data() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    return reinterpret_cast<const uint16_t*>(
+        EnsureRaw2Locked(mPayload)->data());
+  }
+
+  size_t length() const override { return mPayload->length; }
+
+  size_t EstimateMemoryUsage() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    size_t total = mPayload->compressed.size();
+    if (mPayload->raw2) {
+      total += mPayload->raw2->size() * sizeof(char16_t);
+    }
+    return total;
+  }
+
+ protected:
+  void Lock() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    if (mPayload->lockDepth.fetch_add(1, std::memory_order_acq_rel) == 0) {
+      mPayload->lockedRaw2 = EnsureRaw2Locked(mPayload);
+    }
+  }
+
+  void Unlock() const override {
+    std::lock_guard<std::mutex> lock(mPayload->mutex);
+    if (mPayload->lockDepth.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      mPayload->lockedRaw2.reset();
+    }
+  }
+
+ private:
+  std::shared_ptr<SourcePayload> mPayload;
+};
+
+bool ReadOneByteSourceResourceSlice(
+    const v8::String::ExternalOneByteStringResource* aRes, size_t aOffset,
+    size_t aLength, uint8_t* aDst) {
+  std::shared_ptr<SourcePayload> payload;
+  {
+    std::lock_guard<std::mutex> rlock(gUncachedResourceLock);
+    if (!gUncachedOneByteResources.count(aRes)) {
+      return false;
+    }
+    payload = static_cast<const UncachedOneByteSourceResource*>(aRes)->payload();
+  }
+  return ReadPayloadSliceOneByte(payload, aOffset, aLength,
+                                 reinterpret_cast<char*>(aDst));
+}
+
+bool ReadTwoByteSourceResourceSlice(
+    const v8::String::ExternalStringResource* aRes, size_t aOffset,
+    size_t aLength, uint16_t* aDst) {
+  std::shared_ptr<SourcePayload> payload;
+  {
+    std::lock_guard<std::mutex> rlock(gUncachedResourceLock);
+    if (!gUncachedTwoByteResources.count(aRes)) {
+      return false;
+    }
+    payload = static_cast<const UncachedTwoByteSourceResource*>(aRes)->payload();
+  }
+  return ReadPayloadSliceTwoByte(payload, aOffset, aLength,
+                                 reinterpret_cast<char16_t*>(aDst));
+}
+
+void EnsureSliceReadersInstalled() {
+  static std::once_flag sOnce;
+  std::call_once(sOnce, [] {
+    v8::vge::SetExternalSourceSliceReaders(ReadOneByteSourceResourceSlice,
+                                           ReadTwoByteSourceResourceSlice);
+  });
+}
+
+}
+
+SharedSource SharedSource::FromLatin1(std::string&& aLatin1) {
+  if (aLatin1.empty()) {
+    return SharedSource();
+  }
+  auto payload = std::make_shared<SourcePayload>();
+  payload->length = aLatin1.size();
+  payload->oneByte = true;
+  payload->lastAccessTick.store(GetTickCount64(), std::memory_order_relaxed);
+  gSourceRawBytes.fetch_add(int64_t(aLatin1.size()), std::memory_order_relaxed);
+  payload->raw1 = std::make_shared<const std::string>(std::move(aLatin1));
+  std::lock_guard<std::mutex> lock(payload->mutex);
+  ScheduleColdCompression(payload, SourceColdDelayMs());
+  return SharedSource(std::move(payload));
+}
+
+SharedSource SharedSource::FromUtf8(const char* aUtf8, size_t aLength) {
+  if (!aUtf8 || !aLength) {
+    return SharedSource();
+  }
+  if (mozilla::IsAscii(mozilla::Span(aUtf8, aLength))) {
+    std::string latin1(aUtf8, aLength);
+    return FromLatin1(std::move(latin1));
+  }
+  std::u16string utf16 = Utf16FromUtf8(aUtf8, aLength);
+  return FromUtf16(utf16.data(), utf16.size());
+}
+
+SharedSource SharedSource::FromUtf16(const char16_t* aChars, size_t aLength) {
+  if (!aChars || !aLength) {
+    return SharedSource();
+  }
+  auto span = mozilla::Span<const char16_t>(aChars, aLength);
+  if (mozilla::IsUtf16Latin1(span)) {
+    std::string latin1(aLength, '\0');
+    mozilla::LossyConvertUtf16toLatin1(
+        span, mozilla::Span<char>(latin1.data(), latin1.size()));
+    return FromLatin1(std::move(latin1));
+  }
+  auto payload = std::make_shared<SourcePayload>();
+  payload->length = aLength;
+  payload->oneByte = false;
+  payload->lastAccessTick.store(GetTickCount64(), std::memory_order_relaxed);
+  gSourceRawBytes.fetch_add(int64_t(aLength * sizeof(char16_t)),
+                            std::memory_order_relaxed);
+  payload->raw2 = std::make_shared<const std::u16string>(aChars, aLength);
+  std::lock_guard<std::mutex> lock(payload->mutex);
+  ScheduleColdCompression(payload, SourceColdDelayMs());
+  return SharedSource(std::move(payload));
+}
+
+SharedSource& SharedSource::operator=(std::u16string aText) {
+  if (aText.empty()) {
+    mPayload.reset();
+    return *this;
+  }
+  auto span = mozilla::Span<const char16_t>(aText.data(), aText.size());
+  if (mozilla::IsUtf16Latin1(span)) {
+    std::string latin1(aText.size(), '\0');
+    mozilla::LossyConvertUtf16toLatin1(
+        span, mozilla::Span<char>(latin1.data(), latin1.size()));
+    *this = FromLatin1(std::move(latin1));
+    return *this;
+  }
+  auto payload = std::make_shared<SourcePayload>();
+  payload->length = aText.size();
+  payload->oneByte = false;
+  payload->lastAccessTick.store(GetTickCount64(), std::memory_order_relaxed);
+  gSourceRawBytes.fetch_add(int64_t(aText.size() * sizeof(char16_t)),
+                            std::memory_order_relaxed);
+  payload->raw2 = std::make_shared<const std::u16string>(std::move(aText));
+  std::lock_guard<std::mutex> lock(payload->mutex);
+  ScheduleColdCompression(payload, SourceColdDelayMs());
+  mPayload = std::move(payload);
+  return *this;
+}
+
+size_t SharedSource::size() const { return mPayload ? mPayload->length : 0; }
+
+bool SharedSource::empty() const {
+  return !mPayload || mPayload->length == 0;
+}
+
+bool SharedSource::isOneByte() const {
+  return !mPayload || mPayload->oneByte;
+}
+
+size_t SharedSource::residentBytes() const {
+  if (!mPayload) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(mPayload->mutex);
+  size_t bytes = mPayload->compressed.capacity() +
+                 mPayload->pageOffsets.capacity() * sizeof(uint32_t);
+  if (mPayload->raw1) {
+    bytes += mPayload->raw1->capacity();
+  }
+  if (mPayload->raw2) {
+    bytes += mPayload->raw2->capacity() * sizeof(char16_t);
+  }
+  return bytes;
+}
+
+std::shared_ptr<const std::string> SharedSource::pinOneByte() const {
+  if (!mPayload || !mPayload->oneByte) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mPayload->mutex);
+  return EnsureRaw1Locked(mPayload);
+}
+
+std::shared_ptr<const std::u16string> SharedSource::pinTwoByte() const {
+  if (!mPayload || mPayload->oneByte) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(mPayload->mutex);
+  return EnsureRaw2Locked(mPayload);
+}
+
+bool SharedSource::readSliceOneByte(size_t aOffset, size_t aCount,
+                                    char* aOut) const {
+  return ReadPayloadSliceOneByte(mPayload, aOffset, aCount, aOut);
+}
+
+bool SharedSource::readSliceTwoByte(size_t aOffset, size_t aCount,
+                                    char16_t* aOut) const {
+  return ReadPayloadSliceTwoByte(mPayload, aOffset, aCount, aOut);
+}
+
+std::u16string SharedSource::copyUtf16() const {
+  if (!mPayload || !mPayload->length) {
+    return std::u16string();
+  }
+  if (mPayload->oneByte) {
+    auto s = pinOneByte();
+    std::u16string out(s->size(), u'\0');
+    const auto* bytes = reinterpret_cast<const uint8_t*>(s->data());
+    for (size_t i = 0; i < s->size(); i++) {
+      out[i] = bytes[i];
+    }
+    return out;
+  }
+  return *pinTwoByte();
+}
+
+std::string SharedSource::toUtf8() const {
+  if (!mPayload || !mPayload->length) {
+    return std::string();
+  }
+  if (mPayload->oneByte) {
+    auto s = pinOneByte();
+    auto span = mozilla::Span(s->data(), s->size());
+    if (mozilla::IsAscii(span)) {
+      return *s;
+    }
+    size_t utf8Len = s->size();
+    for (unsigned char c : *s) {
+      utf8Len += (c >= 0x80);
+    }
+    std::string out(utf8Len, '\0');
+    mozilla::ConvertLatin1toUtf8Partial(
+        span, mozilla::Span<char>(out.data(), out.size()));
+    return out;
+  }
+  auto s = pinTwoByte();
+  return Utf8FromUtf16(s->data(), s->size());
+}
+
+SourceTelemetry GetSourceTelemetry() {
+  SourceTelemetry t;
+  t.helperIsolatesCreated =
+      gHelperIsolatesCreated.load(std::memory_order_relaxed);
+  t.streamedCompiles = gStreamedCompiles.load(std::memory_order_relaxed);
+  t.coldCompressions = gColdCompressions.load(std::memory_order_relaxed);
+  t.pageDecompressions = gPageDecompressions.load(std::memory_order_relaxed);
+  t.rawBytes = gSourceRawBytes.load(std::memory_order_relaxed);
+  t.compressedBytes = gSourceCompressedBytes.load(std::memory_order_relaxed);
+  return t;
+}
+
+void NoteHelperIsolateCreated() {
+  gHelperIsolatesCreated.fetch_add(1, std::memory_order_relaxed);
+  LogSourceTelemetry("helper_isolate_created");
+}
+
+void NoteStreamedCompile() {
+  gStreamedCompiles.fetch_add(1, std::memory_order_relaxed);
+  LogSourceTelemetry("streamed_compile");
+}
+
+v8::Local<v8::String> V8Source(v8::Isolate* aIsolate,
+                               const SharedSource& aSource) {
+  if (aSource.empty()) {
+    return v8::String::Empty(aIsolate);
+  }
+  EnsureSliceReadersInstalled();
+  if (aSource.isOneByte()) {
+    if (aSource.size() >= kMinimumExternalSource) {
+      auto* resource =
+          new UncachedOneByteSourceResource(aSource.payload(), aIsolate);
+      v8::Local<v8::String> external;
+      if (v8::String::NewExternalOneByte(aIsolate, resource).ToLocal(&external)) {
+        return external;
+      }
+      delete resource;
+      return v8::String::Empty(aIsolate);
+    }
+    auto s = aSource.pinOneByte();
+    v8::Local<v8::String> out;
+    if (v8::String::NewFromOneByte(
+            aIsolate, reinterpret_cast<const uint8_t*>(s->data()),
+            v8::NewStringType::kNormal, int(s->size()))
+            .ToLocal(&out)) {
+      return out;
+    }
+    return v8::String::Empty(aIsolate);
+  }
   if (aSource.size() >= kMinimumExternalSource) {
-    auto* resource = new SourceResource(aSource.shared());
+    auto* resource =
+        new UncachedTwoByteSourceResource(aSource.payload(), aIsolate);
     v8::Local<v8::String> external;
     if (v8::String::NewExternalTwoByte(aIsolate, resource).ToLocal(&external)) {
       return external;
     }
+    delete resource;
     return v8::String::Empty(aIsolate);
   }
-  return V8String(aIsolate, aSource.data(), aSource.size());
+  auto s = aSource.pinTwoByte();
+  return V8String(aIsolate, s->data(), s->size());
 }
 
 v8::Local<v8::String> V8String(v8::Isolate* aIsolate, const char* aUtf8) {
@@ -250,6 +1458,11 @@ JSString* NewJSStringUtf16(JSContext* aCx, const std::u16string& aText) {
   return StringFromV8(aCx, V8String(aCx->isolate, aText.data(), aText.size()));
 }
 
+JSString* NewJSStringFromSource(JSContext* aCx, const SharedSource& aSource) {
+  v8::HandleScope scope(aCx->isolate);
+  return StringFromV8(aCx, V8Source(aCx->isolate, aSource));
+}
+
 void FillScriptData(JSContext* aCx, ScriptData* aData,
                     const JS::ReadOnlyCompileOptions& aOptions) {
   aData->realm = aCx->realm();
@@ -274,11 +1487,14 @@ void FillScriptData(JSContext* aCx, ScriptData* aData,
 
 v8::ScriptOrigin OriginFor(v8::Isolate* aIsolate, const ScriptData* aData,
                            bool aIsModule) {
+  // V8's CompilationCacheScript compares host_defined_options element-by-element
+  // (ScriptCacheKey::IsMatch) for BOTH classic scripts and ES modules. Keep
+  // host_defined_options constant so identical scripts/modules reuse compiled
+  // bytecode and JIT tiers across iframes; ImportDynamically resolves the exact
+  // referrer via the active V8 stack frame's (scriptId, realm).
   v8::Local<v8::PrimitiveArray> hostDefined =
-      v8::PrimitiveArray::New(aIsolate, 2);
+      v8::PrimitiveArray::New(aIsolate, 1);
   hostDefined->Set(aIsolate, 0, v8::Integer::New(aIsolate, aIsModule ? 2 : 1));
-  hostDefined->Set(aIsolate, 1,
-                   v8::Integer::NewFromUnsigned(aIsolate, aData->referrerId));
   v8::Local<v8::Value> sourceMap;
   if (!aData->sourceMapURL.empty()) {
     sourceMap = V8String(aIsolate, aData->sourceMapURL.data(),
@@ -307,10 +1523,10 @@ bool ValidateFilename(JSContext* aCx, const char* aFilename,
   return false;
 }
 
-JSScript* CompileScriptText(JSContext* aCx,
-                            const JS::ReadOnlyCompileOptions& aOptions,
-                            std::u16string&& aSource,
-                            v8::ScriptCompiler::CachedData* aCache) {
+JSScript* CompileScriptSource(JSContext* aCx,
+                              const JS::ReadOnlyCompileOptions& aOptions,
+                              SharedSource&& aSource,
+                              v8::ScriptCompiler::CachedData* aCache) {
   EnsureIsolateSetup(aCx);
   DrainGraveyard();
   if (!ValidateFilename(aCx, aOptions.filename().c_str(),
@@ -334,14 +1550,23 @@ JSScript* CompileScriptText(JSContext* aCx,
            aCache ? v8::ScriptCompiler::kConsumeCodeCache
                   : v8::ScriptCompiler::kNoCompileOptions)
            .ToLocal(&unbound)) {
-    gReferrers[data->referrerId - 1] = nullptr;
-    delete data;
+    MaybeReleaseScriptData(data);
     ReportPending(aCx, tryCatch);
     return nullptr;
   }
   data->unbound.Reset(isolate, unbound);
+  LinkCompiledScript(isolate, data, v8::vge::ScriptHostDefinedOptions(unbound));
   RegisterV8ScriptId(data, unbound->GetId());
   return NewScriptCell(aCx, data);
+}
+
+JSScript* CompileScriptText(JSContext* aCx,
+                            const JS::ReadOnlyCompileOptions& aOptions,
+                            std::u16string&& aSource,
+                            v8::ScriptCompiler::CachedData* aCache) {
+  SharedSource src;
+  src = std::move(aSource);
+  return CompileScriptSource(aCx, aOptions, std::move(src), aCache);
 }
 
 bool ExecuteScriptCell(JSContext* aCx, JSScript* aScript,
@@ -372,7 +1597,7 @@ bool ExecuteScriptCell(JSContext* aCx, JSScript* aScript,
       }
     }
     if (!data->noScriptRval) {
-      aRval.set(ValueFromV8(aCx, result));
+      return ValueFromV8(aCx, result, aRval);
     }
     return true;
   }
@@ -393,6 +1618,8 @@ bool ExecuteScriptCell(JSContext* aCx, JSScript* aScript,
            .ToLocal(&body)) {
     return ReportPending(aCx, tryCatch);
   }
+  LinkCompiledScript(isolate, data,
+                     body->GetScriptOrigin().GetHostDefinedOptions());
   RegisterV8ScriptId(data, body->ScriptId());
   ScriptsContext& state = ContextState(aCx);
   if (aJsmEnvironment) {
@@ -400,8 +1627,8 @@ bool ExecuteScriptCell(JSContext* aCx, JSScript* aScript,
     if (!entry) {
       entry = new JsmFunction();
     }
-    entry->environment = aJsmEnvironment;
-    entry->keep.Reset(isolate, extensions[0]);
+    entry->environment.Reset(isolate, extensions[0]);
+    entry->environment.SetWeak();
     state.jsmStack.emplace_back(aJsmEnvironment,
                                 v8::Global<v8::Value>(isolate, extensions[0]));
   }
@@ -425,8 +1652,8 @@ JSObject* JsmEnvironmentOfScriptedCaller(JSContext* aCx) {
     v8::Local<v8::StackFrame> frame =
         trace->GetFrame(aCx->isolate, uint32_t(i));
     auto it = gJsmByScriptId.find(frame->GetScriptId());
-    if (it != gJsmByScriptId.end()) {
-      return it->second->environment;
+    if (it != gJsmByScriptId.end() && !it->second->environment.IsEmpty()) {
+      return ObjectFromV8(aCx, it->second->environment.Get(aCx->isolate));
     }
     if (frame->IsUserJavaScript()) {
       break;
@@ -681,14 +1908,6 @@ void JS::SetFilenameValidationCallback(JS::FilenameValidationCallback cb) {
 
 namespace {
 
-std::u16string SourceUnits(JS::SourceText<char16_t>& aSrcBuf) {
-  return std::u16string(aSrcBuf.get(), aSrcBuf.length());
-}
-
-std::u16string SourceUnits(JS::SourceText<mozilla::Utf8Unit>& aSrcBuf) {
-  return Utf16FromUtf8(aSrcBuf.get(), aSrcBuf.length());
-}
-
 bool ReadFileUtf8(FILE* aFile, std::string* aOut) {
   char buffer[16384];
   size_t count;
@@ -711,8 +1930,8 @@ bool EvaluateSource(JSContext* cx, const JS::ReadOnlyCompileOptions& options,
   v8::Isolate* isolate = cx->isolate;
   ScriptData data;
   FillScriptData(cx, &data, options);
-  std::u16string text = SourceUnits(srcBuf);
-  v8::ScriptCompiler::Source source(V8String(isolate, text.data(), text.size()),
+  SharedSource src = SharedSource::FromSourceText(srcBuf);
+  v8::ScriptCompiler::Source source(V8Source(isolate, src),
                                     OriginFor(isolate, &data, false));
   v8::TryCatch tryCatch(isolate);
   v8::Local<v8::Script> script;
@@ -723,9 +1942,11 @@ bool EvaluateSource(JSContext* cx, const JS::ReadOnlyCompileOptions& options,
   if (!script->Run(scope.context()).ToLocal(&result)) {
     return ReportPending(cx, tryCatch);
   }
-  rval.set(options.noScriptRval ? JS::UndefinedValue()
-                                : ValueFromV8(cx, result));
-  return true;
+  if (options.noScriptRval) {
+    rval.setUndefined();
+    return true;
+  }
+  return ValueFromV8(cx, result, rval);
 }
 
 template <typename Unit>
@@ -747,8 +1968,8 @@ JSFunction* CompileFunctionSource(JSContext* cx,
   FillScriptData(cx, data, options);
   data->isFunction = true;
   NewReferrerId(data);
-  std::u16string text = SourceUnits(srcBuf);
-  v8::ScriptCompiler::Source source(V8String(isolate, text.data(), text.size()),
+  SharedSource src = SharedSource::FromSourceText(srcBuf);
+  v8::ScriptCompiler::Source source(V8Source(isolate, src),
                                     OriginFor(isolate, data, false));
   std::vector<v8::Local<v8::String>> arguments;
   for (unsigned i = 0; i < nargs; i++) {
@@ -764,15 +1985,18 @@ JSFunction* CompileFunctionSource(JSContext* cx,
            scope.context(), &source, arguments.size(), arguments.data(),
            extensions.size(), extensions.data())
            .ToLocal(&function)) {
+    MaybeReleaseScriptData(data);
     ReportPending(cx, tryCatch);
     return nullptr;
   }
   if (name) {
     function->SetName(V8String(isolate, name));
   }
-  data->source = std::move(text);
+  data->source = std::move(src);
   data->function.Reset(isolate, function);
   data->function.SetWeak();
+  LinkCompiledScript(isolate, data,
+                     function->GetScriptOrigin().GetHostDefinedOptions());
   RegisterV8ScriptId(data, function->ScriptId());
   return reinterpret_cast<JSFunction*>(ObjectFromV8(cx, function));
 }
@@ -789,12 +2013,14 @@ std::vector<JSObject*> ChainVector(const JS::EnvironmentChain& envChain) {
 
 JSScript* JS::Compile(JSContext* cx, const ReadOnlyCompileOptions& options,
                       SourceText<char16_t>& srcBuf) {
-  return CompileScriptText(cx, options, SourceUnits(srcBuf), nullptr);
+  return CompileScriptSource(cx, options, SharedSource::FromSourceText(srcBuf),
+                             nullptr);
 }
 
 JSScript* JS::Compile(JSContext* cx, const ReadOnlyCompileOptions& options,
                       SourceText<mozilla::Utf8Unit>& srcBuf) {
-  return CompileScriptText(cx, options, SourceUnits(srcBuf), nullptr);
+  return CompileScriptSource(cx, options, SharedSource::FromSourceText(srcBuf),
+                             nullptr);
 }
 
 JSScript* JS::CompileUtf8File(JSContext* cx,
@@ -805,8 +2031,10 @@ JSScript* JS::CompileUtf8File(JSContext* cx,
     JS_ReportErrorUTF8(cx, "can't read script file");
     return nullptr;
   }
-  return CompileScriptText(cx, options,
-                           Utf16FromUtf8(bytes.data(), bytes.size()), nullptr);
+  SharedSource src = mozilla::IsAscii(mozilla::Span(bytes.data(), bytes.size()))
+                         ? SharedSource::FromLatin1(std::move(bytes))
+                         : SharedSource::FromUtf8(bytes.data(), bytes.size());
+  return CompileScriptSource(cx, options, std::move(src), nullptr);
 }
 
 JSScript* JS::CompileUtf8Path(JSContext* cx,
@@ -880,7 +2108,10 @@ bool JS_Utf8BufferIsCompilableUnit(JSContext* cx, JS::Handle<JSObject*> obj,
   }
   std::string message = Utf8Of(isolate, tryCatch.Message()->Get());
   int end = tryCatch.Message()->GetEndPosition();
-  bool atEnd = end >= int(Utf16FromUtf8(utf8, length).size());
+  size_t charLen = mozilla::IsAscii(mozilla::Span(utf8, length))
+                       ? length
+                       : Utf16FromUtf8(utf8, length).size();
+  bool atEnd = end >= int(charLen);
   return !(atEnd || message.find("end of input") != std::string::npos ||
            message.find("Unterminated") != std::string::npos);
 }
@@ -897,26 +2128,18 @@ bool JS::UpdateDebugMetadata(JSContext* cx, Handle<JSScript*> script,
     return false;
   }
   data->hideFromDebugger = options.hideScriptFromDebugger;
-  data->privateValue = privateValue;
-  if (privateValue.isGCThing()) {
-    v8::HandleScope scope(cx->isolate);
-    data->privateKeep.Reset(cx->isolate, ToV8(cx, privateValue));
-  } else {
-    data->privateKeep.Reset();
+  JS::Value value = privateValue;
+  if (value.isUndefined()) {
+    if (ScriptData* source = ScriptDataOf(scriptOrModule)) {
+      value = source->privateValue;
+    }
   }
+  SetScriptDataPrivate(cx, data, value);
   return true;
 }
 
 void JS::SetScriptPrivate(JSScript* script, const JS::Value& value) {
-  ScriptData* data = ScriptDataOf(script);
-  JSContext* cx = CurrentContext();
-  data->privateValue = value;
-  if (value.isGCThing() && cx) {
-    v8::HandleScope scope(cx->isolate);
-    data->privateKeep.Reset(cx->isolate, ToV8(cx, value));
-  } else {
-    data->privateKeep.Reset();
-  }
+  SetScriptDataPrivate(CurrentContext(), ScriptDataOf(script), value);
 }
 
 bool JS::ExecuteInJSMEnvironment(JSContext* cx, Handle<JSScript*> script,
@@ -1033,14 +2256,45 @@ JS::Realm* vge::jsapi::RealmOfScript(const JSScript* aScript) {
 }
 
 void vge::jsapi::ForgetRealmScripts(JS::Realm* aRealm) {
-  for (auto& [id, data] : gScriptsByV8Id) {
+  std::unordered_set<uint32_t> dead;
+  std::vector<ScriptData*> released;
+  std::unordered_set<ScriptData*> forgotten;
+  for (auto& [id, data] : gReferrers) {
     if (data && data->realm == aRealm) {
-      data->realm = nullptr;
+      SetScriptDataRealm(data, nullptr);
+      dead.insert(id);
+      released.push_back(data);
+      forgotten.insert(data);
     }
   }
-  for (ScriptData* data : gReferrers) {
-    if (data && data->realm == aRealm) {
-      data->realm = nullptr;
+  for (auto it = gScriptsByV8Id.begin(); it != gScriptsByV8Id.end();) {
+    ScriptData* data = it->second;
+    if (data && (data->realm == aRealm || forgotten.count(data))) {
+      SetScriptDataRealm(data, nullptr);
+      gRetiredScriptsByV8Id.emplace(it->first, data);
+      it = gScriptsByV8Id.erase(it);
+    } else {
+      ++it;
     }
+  }
+  if (dead.empty()) {
+    return;
+  }
+  std::vector<ScriptLink*> links;
+  for (ScriptLink* link : gScriptLinks) {
+    if (dead.count(link->referrerId)) {
+      links.push_back(link);
+    }
+  }
+  for (ScriptLink* link : links) {
+    gScriptLinks.erase(link);
+    link->options.Reset();
+    ScriptData* data = gReferrers[link->referrerId];
+    MOZ_ASSERT(data->liveV8Scripts > 0);
+    data->liveV8Scripts--;
+    delete link;
+  }
+  for (ScriptData* data : released) {
+    MaybeReleaseScriptData(data);
   }
 }

@@ -673,6 +673,7 @@ class nsWindow final : public nsIWidget {
   void CreateCompositor() override;
   void DestroyCompositor() override;
   void RequestFxrOutput() override;
+  void UpdateDefaultClearColor();
 
   void RecreateDirectManipulationIfNeeded();
   void ResizeDirectManipulationViewport();

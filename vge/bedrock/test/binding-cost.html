@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head><title>binding cost</title></head>
+<body>
+<script>
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1];
+}
+
+function measure(name, count, body) {
+  for (let i = 0; i < 2000; i++) body(i);
+  const runs = [];
+  for (let run = 0; run < 7; run++) {
+    const start = performance.now();
+    for (let i = 0; i < count; i++) body(i);
+    runs.push(((performance.now() - start) * 1e6) / count);
+  }
+  console.log(`bindingcost ${name} ${median(runs).toFixed(1)} ns/call`);
+}
+
+const N = 200000;
+const shared = { bubbles: true };
+measure("event-fresh-dict", N, () => new Event("x", { bubbles: true }));
+measure("event-same-dict", N, () => new Event("x", shared));
+measure("event-no-dict", N, () => new Event("x"));
+const target = new EventTarget();
+measure("add-remove-fresh-options", N / 4, () => {
+  const listener = () => {};
+  target.addEventListener("y", listener, { passive: true });
+  target.removeEventListener("y", listener, { passive: true });
+});
+measure("dompoint-fromPoint-fresh", N, (i) => DOMPoint.fromPoint({ x: i, y: 1 }));
+console.log("bindingcost done");
+</script>
+</body>
+</html>

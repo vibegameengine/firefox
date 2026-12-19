@@ -37,38 +37,20 @@ arena_id_t CreateArena(const char* aLabel) {
   return moz_create_arena_with_params(&params);
 }
 
-JSString* NewFromV8OrReport(JSContext* aCx, v8::MaybeLocal<v8::String> aMaybe) {
-  v8::Local<v8::String> str;
-  if (!aMaybe.ToLocal(&str)) {
-    JS_ReportOutOfMemory(aCx);
-    return nullptr;
-  }
-  return StringFromV8(aCx, str);
-}
-
 JSString* NewLatin1String(JSContext* aCx, const uint8_t* aChars,
                           size_t aLength) {
-  if (aLength > size_t(v8::String::kMaxLength)) {
-    JS_ReportOutOfMemory(aCx);
-    return nullptr;
+  if (!aLength) {
+    return JS_GetEmptyString(aCx);
   }
-  v8::HandleScope scope(aCx->isolate);
-  return NewFromV8OrReport(
-      aCx, v8::String::NewFromOneByte(aCx->isolate, aChars,
-                                      v8::NewStringType::kNormal, int(aLength)));
+  return NewManagedLatin1String(aCx, aChars, aLength);
 }
 
 JSString* NewTwoByteString(JSContext* aCx, const char16_t* aChars,
                            size_t aLength) {
-  if (aLength > size_t(v8::String::kMaxLength)) {
-    JS_ReportOutOfMemory(aCx);
-    return nullptr;
+  if (!aLength) {
+    return JS_GetEmptyString(aCx);
   }
-  v8::HandleScope scope(aCx->isolate);
-  return NewFromV8OrReport(
-      aCx, v8::String::NewFromTwoByte(
-               aCx->isolate, reinterpret_cast<const uint16_t*>(aChars),
-               v8::NewStringType::kNormal, int(aLength)));
+  return NewManagedTwoByteString(aCx, aChars, aLength);
 }
 
 bool IsInvalidSecondByte(uint32_t aFirst, uint8_t aSecond) {
@@ -156,15 +138,41 @@ bool InflateUtf8(JSContext* aCx, const unsigned char* aSrc, size_t aLength,
 
 JSString* NewUtf8String(JSContext* aCx, const unsigned char* aChars,
                         size_t aLength) {
-  bool ascii = true;
-  for (size_t i = 0; i < aLength; i++) {
-    if (aChars[i] & 0x80) {
-      ascii = false;
-      break;
-    }
+  if (!aLength) {
+    return JS_GetEmptyString(aCx);
   }
-  if (ascii) {
+  auto srcSpan = mozilla::Span(reinterpret_cast<const char*>(aChars), aLength);
+  if (mozilla::IsAscii(srcSpan)) {
     return NewLatin1String(aCx, aChars, aLength);
+  }
+  if (mozilla::IsUtf8(srcSpan)) {
+    if (aLength <= 512) {
+      char16_t stackUtf16[513];
+      size_t u16Len = mozilla::ConvertUtf8toUtf16(
+          srcSpan, mozilla::Span(stackUtf16, std::size(stackUtf16)));
+      auto u16Span = mozilla::Span<const char16_t>(stackUtf16, u16Len);
+      if (mozilla::IsUtf16Latin1(u16Span)) {
+        uint8_t stackLatin1[512];
+        mozilla::LossyConvertUtf16toLatin1(
+            u16Span,
+            mozilla::Span(reinterpret_cast<char*>(stackLatin1), u16Len));
+        return NewLatin1String(aCx, stackLatin1, u16Len);
+      }
+      return NewTwoByteString(aCx, stackUtf16, u16Len);
+    }
+    std::u16string utf16(aLength + 1, u'\0');
+    size_t u16Len = mozilla::ConvertUtf8toUtf16(
+        srcSpan, mozilla::Span(utf16.data(), utf16.size()));
+    utf16.resize(u16Len);
+    auto u16Span = mozilla::Span<const char16_t>(utf16.data(), u16Len);
+    if (mozilla::IsUtf16Latin1(u16Span)) {
+      std::string latin1(u16Len, '\0');
+      mozilla::LossyConvertUtf16toLatin1(
+          u16Span, mozilla::Span<char>(latin1.data(), u16Len));
+      return NewLatin1String(
+          aCx, reinterpret_cast<const uint8_t*>(latin1.data()), u16Len);
+    }
+    return NewTwoByteString(aCx, utf16.data(), utf16.size());
   }
   std::u16string utf16;
   if (!InflateUtf8(aCx, aChars, aLength, &utf16)) {
@@ -649,13 +657,127 @@ JS_PUBLIC_API JS::UniqueChars JS_EncodeStringToLatin1(JSContext* cx,
 
 JS_PUBLIC_API JS::UniqueChars JS_EncodeStringToUTF8(
     JSContext* cx, JS::Handle<JSString*> str) {
-  std::u16string content = StringContent(str);
-  std::string utf8 = Utf16ToUtf8(content.data(), content.size());
-  JS::UniqueChars out = DuplicateChars(utf8.data(), utf8.size());
-  if (!out) {
-    JS_ReportOutOfMemory(cx);
+  StringCell* cell = StringCell::from(str);
+  size_t length = cell->length();
+  if (!length) {
+    JS::UniqueChars out = DuplicateChars("", 0);
+    if (!out) {
+      JS_ReportOutOfMemory(cx);
+    }
+    return out;
   }
-  return out;
+  if (cell->latin1()) {
+    auto span = mozilla::Span(static_cast<const char*>(cell->chars), length);
+    if (mozilla::IsAscii(span)) {
+      JS::UniqueChars out = DuplicateChars(span.Elements(), length);
+      if (!out) {
+        JS_ReportOutOfMemory(cx);
+      }
+      return out;
+    }
+    if (!cell->tail.handle.IsEmpty() && length <= 511) {
+      v8::HandleScope scope(cx->isolate);
+      v8::Local<v8::String> v8Str =
+          cell->tail.handle.Get(cx->isolate).As<v8::String>();
+      char stackBuf[1024];
+      size_t n = v8Str->WriteUtf8V2(
+          cx->isolate, stackBuf, sizeof(stackBuf),
+          v8::String::WriteFlags::kReplaceInvalidUtf8);
+      JS::UniqueChars out = DuplicateChars(stackBuf, n);
+      if (!out) {
+        JS_ReportOutOfMemory(cx);
+      }
+      return out;
+    }
+    size_t utf8Len = length;
+    const auto* bytes = static_cast<const uint8_t*>(cell->chars);
+    for (size_t i = 0; i < length; i++) {
+      utf8Len += (bytes[i] >= 0x80);
+    }
+    char* buf = js_pod_malloc<char>(utf8Len + 1);
+    if (!buf) {
+      JS_ReportOutOfMemory(cx);
+      return nullptr;
+    }
+    mozilla::ConvertLatin1toUtf8Partial(span, mozilla::Span(buf, utf8Len));
+    buf[utf8Len] = '\0';
+    return JS::UniqueChars(buf);
+  }
+  if (!cell->tail.handle.IsEmpty()) {
+    v8::HandleScope scope(cx->isolate);
+    v8::Local<v8::String> v8Str =
+        cell->tail.handle.Get(cx->isolate).As<v8::String>();
+    if (length <= 340) {
+      char stackBuf[1024];
+      size_t n = v8Str->WriteUtf8V2(
+          cx->isolate, stackBuf, sizeof(stackBuf),
+          v8::String::WriteFlags::kReplaceInvalidUtf8);
+      JS::UniqueChars out = DuplicateChars(stackBuf, n);
+      if (!out) {
+        JS_ReportOutOfMemory(cx);
+      }
+      return out;
+    }
+    size_t utf8Len = v8Str->Utf8LengthV2(cx->isolate);
+    char* buf = js_pod_malloc<char>(utf8Len + 1);
+    if (!buf) {
+      JS_ReportOutOfMemory(cx);
+      return nullptr;
+    }
+    v8Str->WriteUtf8V2(cx->isolate, buf, utf8Len,
+                       v8::String::WriteFlags::kReplaceInvalidUtf8);
+    buf[utf8Len] = '\0';
+    return JS::UniqueChars(buf);
+  }
+  const auto* chars16 = static_cast<const char16_t*>(cell->chars);
+  size_t utf8Len = 0;
+  for (size_t i = 0; i < length; i++) {
+    uint32_t c = chars16[i];
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < length &&
+        chars16[i + 1] >= 0xDC00 && chars16[i + 1] <= 0xDFFF) {
+      utf8Len += 4;
+      i++;
+    } else if (c < 0x80) {
+      utf8Len += 1;
+    } else if (c < 0x800) {
+      utf8Len += 2;
+    } else {
+      utf8Len += 3;
+    }
+  }
+  char* buf = js_pod_malloc<char>(utf8Len + 1);
+  if (!buf) {
+    JS_ReportOutOfMemory(cx);
+    return nullptr;
+  }
+  size_t pos = 0;
+  for (size_t i = 0; i < length; i++) {
+    uint32_t c = chars16[i];
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < length &&
+        chars16[i + 1] >= 0xDC00 && chars16[i + 1] <= 0xDFFF) {
+      c = 0x10000 + ((c - 0xD800) << 10) + (chars16[i + 1] - 0xDC00);
+      i++;
+    } else if (c >= 0xD800 && c <= 0xDFFF) {
+      c = 0xFFFD;
+    }
+    if (c < 0x80) {
+      buf[pos++] = char(c);
+    } else if (c < 0x800) {
+      buf[pos++] = char(0xC0 | (c >> 6));
+      buf[pos++] = char(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+      buf[pos++] = char(0xE0 | (c >> 12));
+      buf[pos++] = char(0x80 | ((c >> 6) & 0x3F));
+      buf[pos++] = char(0x80 | (c & 0x3F));
+    } else {
+      buf[pos++] = char(0xF0 | (c >> 18));
+      buf[pos++] = char(0x80 | ((c >> 12) & 0x3F));
+      buf[pos++] = char(0x80 | ((c >> 6) & 0x3F));
+      buf[pos++] = char(0x80 | (c & 0x3F));
+    }
+  }
+  buf[pos] = '\0';
+  return JS::UniqueChars(buf);
 }
 
 JS_PUBLIC_API mozilla::Maybe<std::tuple<size_t, size_t>>

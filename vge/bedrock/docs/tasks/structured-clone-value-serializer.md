@@ -17,6 +17,6 @@ What it takes:
   still be readable (version tag in the header and the old reader kept for old data), or be
   declared disposable.
 
-Test bed: `C:/Projects/gecko-build-logs/bench/jsweb/clone.html` (timing) and `clonecheck.html`
+Test bed: `<bench-logs>/jsweb/clone.html` (timing) and `clonecheck.html`
 (round trip of every typed array kind, shared buffers, DataView, Map, Set, Date, RegExp, BigInt,
 back references).

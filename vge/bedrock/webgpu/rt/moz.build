@@ -1,0 +1,17 @@
+SharedLibrary("magma_rt")
+SYMBOLS_FILE = "magma_rt.symbols"
+
+LOCAL_INCLUDES += [
+    "/vge/bedrock/webgpu",
+]
+
+SOURCES += [
+    "MagmaRTModule.cpp",
+]
+
+OS_LIBS += [
+    "d3d12",
+]
+
+NO_PGO = True
+DisableStlWrapping()

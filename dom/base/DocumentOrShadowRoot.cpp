@@ -14,6 +14,7 @@
 #include "mozilla/dom/CustomElementRegistry.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/HTMLInputElement.h"
+#include "mozilla/dom/JSSlots.h"
 #include "mozilla/dom/ShadowRoot.h"
 #include "mozilla/dom/StyleSheetList.h"
 #include "nsContentUtils.h"
@@ -24,6 +25,10 @@
 #include "nsNameSpaceManager.h"
 #include "nsTHashtable.h"
 #include "nsWindowSizes.h"
+
+namespace vge::jsapi {
+bool AnchorSlotIsUndefined(void* aAnchor, size_t aSlot);
+}
 
 namespace mozilla::dom {
 
@@ -207,6 +212,19 @@ void DocumentOrShadowRoot::ClearAdoptedStyleSheets() {
   auto* doc = shadow ? nullptr : AsNode().AsDocument();
   MOZ_ASSERT(shadow || doc);
   IgnoredErrorResult rv;
+  if (shadow && (!AsNode().HasWrapperMaybeDead() ||
+                 (AsNode().WrapperIsAnchor() &&
+                  ::vge::jsapi::AnchorSlotIsUndefined(
+                      AsNode().WrapperAnchor(),
+                      DOM_INSTANCE_RESERVED_SLOTS + 0)))) {
+    while (!mAdoptedStyleSheets.IsEmpty()) {
+      uint32_t idx = mAdoptedStyleSheets.Length() - 1;
+      RefPtr<StyleSheet> sheet = mAdoptedStyleSheets[idx];
+      OnDeleteAdoptedStyleSheets(*sheet, idx, rv);
+      MOZ_DIAGNOSTIC_ASSERT(!rv.Failed(), "Removal doesn't fail");
+    }
+    return;
+  }
   while (!mAdoptedStyleSheets.IsEmpty()) {
     if (shadow) {
       ShadowRoot_Binding::AdoptedStyleSheetsHelpers::RemoveLastElement(shadow,

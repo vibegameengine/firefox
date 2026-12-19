@@ -7,6 +7,7 @@
 #include "ContentPrincipalJSONHandler.h"
 #include "js/JSON.h"
 #include "js/RealmIterators.h"
+#include "js/friend/VgeSecurity.h"
 #include "js/Wrapper.h"
 #include "mozIThirdPartyUtil.h"
 #include "mozilla/ClearOnShutdown.h"
@@ -317,17 +318,22 @@ ContentPrincipal::SetDomain(nsIURI* aDomain) {
 
   // Set the changed-document-domain flag on compartments containing realms
   // using this principal.
-  auto cb = [](JSContext*, void*, JS::Realm* aRealm,
+  auto cb = [](JSContext*, void* aRealms, JS::Realm* aRealm,
                const JS::AutoRequireNoGC& nogc) {
     JS::Compartment* comp = JS::GetCompartmentForRealm(aRealm);
     xpc::SetCompartmentChangedDocumentDomain(comp);
+    static_cast<nsTArray<JS::Realm*>*>(aRealms)->AppendElement(aRealm);
   };
   JSPrincipals* principals =
       nsJSPrincipals::get(static_cast<nsIPrincipal*>(this));
 
   dom::AutoJSAPI jsapi;
   jsapi.Init();
-  JS::IterateRealmsWithPrincipals(jsapi.cx(), principals, nullptr, cb);
+  nsTArray<JS::Realm*> realms;
+  JS::IterateRealmsWithPrincipals(jsapi.cx(), principals, &realms, cb);
+  for (JS::Realm* realm : realms) {
+    vge::jsapi::RealmDocumentDomainChanged(realm);
+  }
 
   return NS_OK;
 }

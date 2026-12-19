@@ -130,8 +130,8 @@ nsresult HeadlessWidget::Create(nsIWidget* aParent,
 
 void HeadlessWidget::GetCompositorWidgetInitData(
     mozilla::widget::CompositorWidgetInitData* aInitData) {
-  *aInitData =
-      mozilla::widget::HeadlessCompositorWidgetInitData(GetClientSize());
+  *aInitData = mozilla::widget::HeadlessCompositorWidgetInitData(
+      GetClientSize(), mTextureTarget);
 }
 
 void HeadlessWidget::RaiseWindow() {

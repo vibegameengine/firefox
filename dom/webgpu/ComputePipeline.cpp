@@ -4,7 +4,9 @@
 
 #include "ComputePipeline.h"
 
+#include "BindGroupLayout.h"
 #include "Device.h"
+#include "dawn/webgpu.h"
 #include "mozilla/dom/WebGPUBinding.h"
 
 namespace mozilla::webgpu {
@@ -12,19 +14,18 @@ namespace mozilla::webgpu {
 GPU_IMPL_CYCLE_COLLECTION(ComputePipeline, mParent)
 GPU_IMPL_JS_WRAP(ComputePipeline)
 
-ComputePipeline::ComputePipeline(Device* const aParent, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId,
-                 ffi::wgpu_client_drop_compute_pipeline),
+ComputePipeline::ComputePipeline(Device* const aParent,
+                                 WGPUComputePipeline aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuComputePipelineRelease),
       ChildOf(aParent) {}
 
 ComputePipeline::~ComputePipeline() = default;
 
 already_AddRefed<BindGroupLayout> ComputePipeline::GetBindGroupLayout(
     uint32_t aIndex) const {
-  const RawId bglId = ffi::wgpu_client_compute_pipeline_get_bind_group_layout(
-      GetClient(), mParent->GetId(), GetId(), aIndex);
-
-  RefPtr<BindGroupLayout> object = new BindGroupLayout(mParent, bglId);
+  RefPtr<BindGroupLayout> object = new BindGroupLayout(
+      mParent, wgpuComputePipelineGetBindGroupLayout(
+                   GetHandle<WGPUComputePipeline>(), aIndex));
   return object.forget();
 }
 

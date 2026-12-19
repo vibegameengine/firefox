@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>site frame</title>
+<body>
+<script>
+window.addEventListener("message", (e) => {
+  if (typeof e.data === "string" && e.data.startsWith("domain:")) {
+    const domain = e.data.slice(7);
+    try {
+      document.domain = domain;
+      window.parent.postMessage("set:" + domain, "*");
+    } catch (error) {
+      window.parent.postMessage("failed:" + error.name, "*");
+    }
+  }
+});
+</script>
+</body>

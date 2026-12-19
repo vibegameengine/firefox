@@ -19,6 +19,7 @@
 #include "nsIBrowserChild.h"
 #include "nsIContentSecurityPolicy.h"
 #include "nsICookieJarSettings.h"
+#include "nsIHttpChannel.h"
 #include "nsINetworkInterceptController.h"
 #include "nsIReferrerInfo.h"
 #include "nsNetUtil.h"
@@ -109,6 +110,7 @@ nsresult WorkerLoadInfo::SetPrincipalsOnMainThread(
   mPartitionedPrincipal = aPartitionedPrincipal;
 
   mLoadGroup = aLoadGroup;
+  mLoadGroupFlags = net::LoadGroupFlags::For(aLoadGroup);
 
   mPrincipalInfo = MakeUnique<PrincipalInfo>();
   mPartitionedPrincipalInfo = MakeUnique<PrincipalInfo>();
@@ -246,6 +248,14 @@ nsresult WorkerLoadInfo::SetPrincipalsAndPolicyContainerFromChannel(
 
   MOZ_TRY(
       SetPrincipalsOnMainThread(principal, partitionedPrincipal, loadGroup));
+
+  nsCOMPtr<nsIHttpChannel> httpChannel = do_QueryInterface(aChannel);
+  nsCOMPtr<nsIURI> channelURI;
+  mReferrerTrackerIsolated =
+      httpChannel && NS_SUCCEEDED(aChannel->GetURI(getter_AddRefs(channelURI))) &&
+      ReferrerInfo::IsThirdPartyTrackerIsolated(
+          httpChannel, channelURI,
+          principal->OriginAttributesRef().IsPrivateBrowsing());
 
   // Workers themselves can have their own CSP - Workers of an opaque origin
   // however inherit the Policy-Container/CSP of the document that spawned the

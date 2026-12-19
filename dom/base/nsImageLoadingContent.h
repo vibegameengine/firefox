@@ -98,6 +98,10 @@ class nsImageLoadingContent : public nsIImageLoadingContent {
   already_AddRefed<mozilla::dom::Promise> RecognizeCurrentImageText(
       mozilla::ErrorResult&);
 
+  static void RegisterWebGPUWindow(uint64_t aInnerWindowId);
+  static void UnregisterWebGPUWindow(uint64_t aInnerWindowId);
+  static bool IsWebGPUWindowActive(uint64_t aInnerWindowId);
+
  protected:
   enum ImageLoadType {
     // Most normal image loads

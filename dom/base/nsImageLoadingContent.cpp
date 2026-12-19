@@ -17,6 +17,7 @@
 #include "mozAutoDocUpdate.h"
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/AutoRestore.h"
+#include "mozilla/ClearOnShutdown.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/EventStateManager.h"
 #include "mozilla/PageloadEvent.h"
@@ -26,6 +27,8 @@
 #include "mozilla/SVGObserverUtils.h"
 #include "mozilla/StaticPrefs_image.h"
 #include "mozilla/StaticPrefs_svg.h"
+#include "mozilla/StaticPtr.h"
+#include "nsTHashMap.h"
 #include "mozilla/dom/BindContext.h"
 #include "mozilla/dom/ContentList.h"
 #include "mozilla/dom/Document.h"
@@ -314,6 +317,41 @@ bool nsImageLoadingContent::HasPendingAlwaysLoadImageTask() const {
   return mPendingImageLoadTask && mPendingImageLoadTask->AlwaysLoad();
 }
 
+static mozilla::StaticAutoPtr<nsTHashMap<nsUint64HashKey, uint32_t>>
+    sWebGPUWindows;
+
+void nsImageLoadingContent::RegisterWebGPUWindow(uint64_t aInnerWindowId) {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (aInnerWindowId == 0) {
+    return;
+  }
+  if (!sWebGPUWindows) {
+    sWebGPUWindows = new nsTHashMap<nsUint64HashKey, uint32_t>();
+    mozilla::ClearOnShutdown(&sWebGPUWindows);
+  }
+  sWebGPUWindows->LookupOrInsert(aInnerWindowId, 0) += 1;
+}
+
+void nsImageLoadingContent::UnregisterWebGPUWindow(uint64_t aInnerWindowId) {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (aInnerWindowId == 0 || !sWebGPUWindows) {
+    return;
+  }
+  if (auto entry = sWebGPUWindows->Lookup(aInnerWindowId)) {
+    if (entry.Data() <= 1) {
+      entry.Remove();
+    } else {
+      entry.Data() -= 1;
+    }
+  }
+}
+
+bool nsImageLoadingContent::IsWebGPUWindowActive(uint64_t aInnerWindowId) {
+  MOZ_ASSERT(NS_IsMainThread());
+  return aInnerWindowId != 0 && sWebGPUWindows &&
+         sWebGPUWindows->Contains(aInnerWindowId);
+}
+
 void nsImageLoadingContent::OnLoadComplete(imgIRequest* aRequest,
                                            uint32_t aImageStatus) {
   // XXXjdm This occurs when we have a pending request created, then another
@@ -335,6 +373,23 @@ void nsImageLoadingContent::OnLoadComplete(imgIRequest* aRequest,
   MOZ_ASSERT(aRequest == mCurrentRequest,
              "One way or another, we should be current by now");
 
+  Element* element = AsContent()->AsElement();
+  if (!(aImageStatus & imgIRequest::STATUS_ERROR) &&
+      element->IsHTMLElement(nsGkAtoms::img) && !element->IsInComposedDoc() &&
+      mCurrentRequest == aRequest && mDecodePromises.IsEmpty()) {
+    if (Document* doc = GetOurOwnerDoc();
+        doc && IsWebGPUWindowActive(doc->InnerWindowID())) {
+      nsCOMPtr<imgIContainer> container;
+      if (NS_SUCCEEDED(mCurrentRequest->GetImage(getter_AddRefs(container))) &&
+          container && container->GetType() == imgIContainer::TYPE_RASTER) {
+        mCurrentRequest->RequestDecodeWithResult(
+            imgIContainer::FLAG_ASYNC_NOTIFY |
+            imgIContainer::FLAG_DECODE_NO_PREMULTIPLY_ALPHA |
+            imgIContainer::FLAG_AVOID_REDECODE_FOR_SIZE);
+      }
+    }
+  }
+
   // Fire the appropriate DOM event.
   if (!(aImageStatus & imgIRequest::STATUS_ERROR)) {
     FireEvent(u"load"_ns);
@@ -342,7 +397,6 @@ void nsImageLoadingContent::OnLoadComplete(imgIRequest* aRequest,
     FireEvent(u"error"_ns);
   }
 
-  Element* element = AsContent()->AsElement();
   SVGObserverUtils::InvalidateDirectRenderingObservers(element);
   MaybeResolveDecodePromises();
   LargestContentfulPaint::MaybeProcessImageForElementTiming(mCurrentRequest,
@@ -526,6 +580,10 @@ void nsImageLoadingContent::MaybeResolveDecodePromises() {
   // before LOAD_COMPLETE because we want to start as soon as possible.
   uint32_t flags = imgIContainer::FLAG_HIGH_QUALITY_SCALING |
                    imgIContainer::FLAG_AVOID_REDECODE_FOR_SIZE;
+  if (!AsContent()->IsInComposedDoc() &&
+      IsWebGPUWindowActive(GetOurOwnerDoc()->InnerWindowID())) {
+    flags |= imgIContainer::FLAG_DECODE_NO_PREMULTIPLY_ALPHA;
+  }
   imgIContainer::DecodeResult decodeResult =
       mCurrentRequest->RequestDecodeWithResult(flags);
   if (decodeResult == imgIContainer::DECODE_REQUESTED) {

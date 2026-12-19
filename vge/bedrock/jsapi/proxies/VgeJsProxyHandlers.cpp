@@ -723,6 +723,7 @@ bool js::CrossCompartmentWrapper::boxedValue_unbox(JSContext* cx,
 }
 
 const js::CrossCompartmentWrapper js::CrossCompartmentWrapper::singleton(0u);
+const js::Wrapper js::Wrapper::singleton(0u);
 
 bool js::OpaqueCrossCompartmentWrapper::getOwnPropertyDescriptor(
     JSContext* cx, HandleObject wrapper, HandleId id,

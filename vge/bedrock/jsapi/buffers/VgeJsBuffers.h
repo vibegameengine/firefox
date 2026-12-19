@@ -102,6 +102,16 @@ v8::Local<v8::Private> PrivateKey(v8::Isolate* aIsolate, const char* aName);
 struct SavedQueues {
   std::deque<JS::MicroTask> regular;
   std::deque<JS::MicroTask> debug;
+  bool drainV8BeforeRegular = false;
+};
+
+struct NativeMicroTaskEntry {
+  void (*run)(void*) = nullptr;
+  void (*cleanup)(void*) = nullptr;
+  void* data = nullptr;
+  struct ContextState* state = nullptr;
+  uint32_t pendingIdx = ~uint32_t(0);
+  bool retired = false;
 };
 
 struct ContextState {
@@ -110,11 +120,16 @@ struct ContextState {
   std::deque<JS::MicroTask> regular;
   std::deque<JS::MicroTask> debug;
   std::vector<SavedQueues*> saved;
+  std::vector<NativeMicroTaskEntry*> pendingNativeTasks;
+  std::vector<NativeMicroTaskEntry*> retiredNativeTasks;
   bool v8JobPending = false;
+  bool drainV8BeforeRegular = false;
   bool draining = false;
+  size_t nativeMicrotaskNullRealmDepth = 0;
   bool canSkipEnqueuingJobs = false;
   bool hooksInstalled = false;
   uint64_t nextFlowId = 1;
+  uint64_t drainCount = 0;
   JS::PromiseRejectionTrackerCallback rejectionTracker = nullptr;
   void* rejectionTrackerData = nullptr;
   JS::DispatchToEventLoopCallback dispatchCallback = nullptr;
@@ -130,6 +145,7 @@ struct ContextState {
 
 ContextState* StateFor(JSContext* aCx);
 ContextState* StateForRuntime(JSRuntime* aRuntime);
+void ForgetPromiseRuntime(JSRuntime* aRuntime);
 void InstallJobHooks(JSContext* aCx);
 void NoteV8Job(JSContext* aCx, v8::Local<v8::Context> aJobContext);
 bool ReportCloneError(JSContext* aCx,

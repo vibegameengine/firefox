@@ -5,8 +5,8 @@ import re
 import subprocess
 from pathlib import Path
 
-SYMBOLIZER = Path("C:/Users/pavel/.mozbuild/clang/bin/llvm-symbolizer.exe")
-BIN = Path("C:/Projects/gecko-obj-bedrock/dist/bin")
+SYMBOLIZER = Path("llvm-symbolizer")
+BIN = Path("<gecko-objdir>/dist/bin")
 
 
 def symbolize(addresses, libs):
@@ -64,14 +64,19 @@ def main():
     parser.add_argument("profile")
     parser.add_argument("--thread", default="GeckoMain")
     parser.add_argument("--callers")
+    parser.add_argument("--callees")
     parser.add_argument("--spikes", type=float)
     parser.add_argument("--retained", action="store_true")
     parser.add_argument("--top", type=int, default=40)
     parser.add_argument("--from-ms", type=float, default=0)
     parser.add_argument("--to-ms", type=float, default=1e12)
+    parser.add_argument("--process", type=int)
     args = parser.parse_args()
 
     data = json.load(open(args.profile, encoding="utf-8"))
+    if args.process is not None:
+        print("processes", len(data.get("processes", [])))
+        data = data["processes"][args.process]
     threads = [t for t in data["threads"] if t["name"] == args.thread]
     thread = threads[0]
     print("threads", collections.Counter(t["name"] for t in data["threads"]).most_common(12))
@@ -148,6 +153,16 @@ def main():
             runs.append(current)
         long_runs = [r for r in runs if r[-1][0] - r[0][0] >= args.spikes]
         print("busy runs over", args.spikes, "ms:", len(long_runs))
+        for run in long_runs:
+            labels = collections.Counter()
+            for _, names in run:
+                for name in set(names):
+                    if name.startswith(("Task ", "promise", "EventDispatcher", "Update the rendering")) or "_Binding::" in name:
+                        labels[name] += 1
+            print(
+                f"run at {run[0][0] - origin:.0f} ms for {run[-1][0] - run[0][0]:.0f} ms:",
+                "; ".join(f"{name[:70]} {value}" for name, value in labels.most_common(4)),
+            )
         totals = collections.Counter()
         for run in long_runs:
             for _, names in run:
@@ -181,6 +196,17 @@ def main():
                 if args.callers in name:
                     callers[" < ".join(c[:70] for c in chain[i + 1 : i + 6])] += 1
                     break
+        if args.callees:
+            chain = []
+            walk = stack
+            while walk is not None:
+                chain.append(label(stacks[walk][st_schema["frame"]]))
+                walk = stacks[walk][st_schema["prefix"]]
+            for i, name in enumerate(chain):
+                if args.callees in name:
+                    below = list(reversed(chain[max(0, i - 3) : i]))
+                    callers[" > ".join(c[:70] for c in below) or "(self)"] += 1
+                    break
         seen = set()
         leaf = True
         while stack is not None:
@@ -194,8 +220,8 @@ def main():
                 seen.add(name)
             stack = stacks[stack][st_schema["prefix"]]
     print("samples", count, "span_ms", round(samples[-1][s_schema["time"]] - first_time))
-    if args.callers:
-        print("--- callers of", args.callers)
+    if args.callers or args.callees:
+        print("--- callers of" if args.callers else "--- callees of", args.callers or args.callees)
         for name, value in callers.most_common(args.top):
             print(value, name[:400])
         return

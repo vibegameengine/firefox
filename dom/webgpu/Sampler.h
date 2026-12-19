@@ -20,7 +20,7 @@ class Sampler final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(Sampler)
   GPU_DECL_JS_WRAP(Sampler)
 
-  Sampler(Device* const aParent, RawId aId);
+  Sampler(Device* const aParent, WGPUSamplerImpl* aHandle);
 
  private:
   virtual ~Sampler();

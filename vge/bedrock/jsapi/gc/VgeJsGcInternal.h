@@ -4,8 +4,8 @@
 #include <stdint.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
-#include <future>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -46,14 +46,51 @@ struct WeakMapEntry {
   JS::GCCellPtr value;
 };
 
+struct LazyGrayGraph {
+  std::vector<JS::GCCellPtr> cellAt;
+  std::vector<Anchor*> anchorAt;
+  std::vector<uint32_t> offsets;
+  std::vector<uint32_t> targets;
+  std::unordered_map<js::gc::Cell*, uint32_t> cellToNode;
+  std::unordered_map<Anchor*, uint32_t> anchorToNode;
+  std::unordered_map<const DirectHandle*, uint32_t> directHandleToNode;
+  std::vector<uint32_t> stamp;
+  std::vector<uint8_t> unmarkedNode;
+  uint32_t generation = 0;
+
+  void Clear() {
+    cellAt.clear();
+    anchorAt.clear();
+    offsets.clear();
+    targets.clear();
+    cellToNode.clear();
+    anchorToNode.clear();
+    directHandleToNode.clear();
+    stamp.clear();
+    unmarkedNode.clear();
+    generation = 0;
+  }
+};
+
 struct GrayResult {
   std::vector<JS::GCCellPtr> gray;
+  std::vector<Anchor*> grayAnchors;
+  std::vector<const DirectHandle*> grayDirectHandles;
   std::vector<WeakMapEntry> weakMapEntries;
   std::vector<std::pair<JSObject*, JSObject*>> weakRefTargets;
-  std::unordered_map<js::gc::Cell*, std::vector<JS::GCCellPtr>> jsEdges;
+  LazyGrayGraph lazyGraph;
   double buildMs = 0;
+  double colorsMs = 0;
   size_t reblackSeeds = 0;
   size_t reblacked = 0;
+};
+
+struct PendingGrayBuild {
+  std::mutex lock;
+  std::condition_variable cv;
+  std::atomic<bool> cancelled{false};
+  bool done = false;
+  GrayResult result;
 };
 
 struct CodeRange {
@@ -95,6 +132,7 @@ struct GcState {
   bool v8Marking = false;
   bool lastWasIncremental = false;
   bool cycleOpen = false;
+  bool endPending = false;
   bool lowMemory = false;
   bool drivingGc = false;
   uint32_t noGcDepth = 0;
@@ -119,11 +157,16 @@ struct GcState {
   bool grayBitsValid = false;
   std::vector<JS::GCCellPtr> coloredCells;
   std::vector<JS::GCCellPtr> grayCells;
+  std::vector<Anchor*> coloredAnchors;
+  std::vector<const DirectHandle*> grayDirectHandles;
+  std::vector<const DirectHandle*> destroyedDirectHandlesWhileGrayPending;
   std::unordered_map<js::gc::Cell*, std::vector<JS::GCCellPtr>> jsEdges;
-  std::future<GrayResult> pendingGray;
+  LazyGrayGraph lazyGraph;
+  std::shared_ptr<PendingGrayBuild> pendingGray;
   bool grayPending = false;
   uint64_t grayEpoch = 0;
   std::vector<JS::GCCellPtr> exposedWhileGrayPending;
+  std::vector<Anchor*> exposedAnchorsWhileGrayPending;
   std::vector<WeakMapEntry> weakMapEntries;
   bool ubiValid = false;
   std::unordered_map<js::gc::Cell*, std::vector<JS::GCCellPtr>> ubiEdges;
@@ -132,6 +175,7 @@ struct GcState {
   std::vector<std::pair<JSObject*, JSObject*>> weakRefTargets;
 
   std::atomic<bool> interruptRequested{false};
+  std::atomic<bool> interruptQueued{false};
   bool interruptCallbackDisabled = false;
 
   JS::OutOfMemoryCallback oomCallback = nullptr;
@@ -170,6 +214,8 @@ struct GcState {
   std::vector<int> pcCountScripts;
 
   size_t associatedMemory = 0;
+  int64_t unreportedAssociatedMemory = 0;
+  bool reportingAssociatedMemory = false;
   size_t peakTemporary = 0;
 };
 
@@ -180,16 +226,22 @@ void EnsureHooks(JSContext* aCx);
 void RunFullGC(JSContext* aCx, JS::GCOptions aOptions, JS::GCReason aReason);
 void InvalidateGrayBits(GcState& aState);
 void EnsureGrayBits(GcState& aState);
+bool TryApplyGrayBits(GcState& aState);
+const std::vector<JS::GCCellPtr>* GetJsEdgesFor(GcState& aState,
+                                                js::gc::Cell* aCell);
 void SetZoneReadBarrier(GcState& aState, bool aOn);
 void InvalidateUbiGraph(GcState& aState);
 void InstallGrayMarkingClient(GcState& aState);
+void NoteMaterializedGrayCell(JSRuntime* aRuntime, JSObject* aObj);
+void UnmarkGrayDirectHandle(JSRuntime* aRuntime, const DirectHandle* aHandle);
 const v8::HeapSnapshot* TakeReportSnapshot(
     JSContext* aCx, const v8::HeapProfiler::HeapSnapshotOptions& aOptions);
 bool BuildFullCellGraph(JSContext* aCx);
 
 js::gc::Cell* CellOf(JS::GCCellPtr aThing);
 bool IsVgeCell(const void* aPtr);
-CellTail* LiveTail(JS::GCCellPtr aThing);
+CellRef LiveRef(JS::GCCellPtr aThing);
+void FlushAssociatedMemory(v8::Isolate* aIsolate, GcState& aState);
 v8::Local<v8::Value> HandleOf(v8::Isolate* aIsolate, JS::GCCellPtr aThing);
 JS::GCCellPtr CellForV8Value(JSContext* aCx, v8::Local<v8::Value> aValue);
 JS::TraceKind KindOfCell(const js::gc::Cell* aCell);
@@ -209,6 +261,9 @@ void MarkingBarrier(JS::GCCellPtr aThing);
 const char16_t* UbiTypeNameFor(JS::TraceKind aKind);
 
 size_t V8HeapUsed(v8::Isolate* aIsolate);
+size_t V8ExternalMemory(v8::Isolate* aIsolate);
+size_t V8TotalMemoryUsed(v8::Isolate* aIsolate);
+void ClearRealmReflectGet(JSRuntime* aRuntime);
 
 }
 

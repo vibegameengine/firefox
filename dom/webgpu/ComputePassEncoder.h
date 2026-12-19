@@ -17,9 +17,6 @@ struct GPUComputePassDescriptor;
 }
 
 namespace webgpu {
-namespace ffi {
-struct WGPURecordedComputePass;
-}  // namespace ffi
 
 class BindGroup;
 class Buffer;
@@ -34,7 +31,8 @@ class ComputePassEncoder final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(ComputePassEncoder)
   GPU_DECL_JS_WRAP(ComputePassEncoder)
 
-  ComputePassEncoder(CommandEncoder* const aParent, RawId aId);
+  ComputePassEncoder(CommandEncoder* const aParent,
+                     WGPUComputePassEncoderImpl* aHandle);
 
  private:
   virtual ~ComputePassEncoder();
@@ -76,6 +74,10 @@ class ComputePassEncoder final : public nsWrapperCache,
     return mUsedCanvasContexts;
   }
 };
+
+inline size_t BindingJSObjectMallocBytes(ComputePassEncoder*) {
+  return 2048;
+}
 
 }  // namespace webgpu
 }  // namespace mozilla

@@ -2422,19 +2422,11 @@ nsresult CanonicalBrowsingContext::PendingRemotenessChange::FinishTopContent() {
   }
 
   nsCOMPtr<nsIBrowser> browser = browserElement->AsBrowser();
-  if (!browser) {
-    return NS_ERROR_FAILURE;
-  }
 
   RefPtr<nsFrameLoaderOwner> frameLoaderOwner = do_QueryObject(browserElement);
   MOZ_RELEASE_ASSERT(frameLoaderOwner,
                      "embedder browser must be nsFrameLoaderOwner");
 
-  // If we're process switching a browsing context in private browsing
-  // mode we might decrease the private browsing count to '0', which
-  // would make us fire "last-pb-context-exited" and drop the private
-  // session. To prevent that we artificially increment the number of
-  // private browsing contexts with '1' until the process switch is done.
   bool usePrivateBrowsing = mTarget->UsePrivateBrowsing();
   if (usePrivateBrowsing) {
     IncreasePrivateCount();
@@ -2446,18 +2438,15 @@ nsresult CanonicalBrowsingContext::PendingRemotenessChange::FinishTopContent() {
     }
   });
 
-  // Tell frontend code that this browser element is about to change process.
-  nsresult rv = browser->BeforeChangeRemoteness();
-  if (NS_FAILED(rv)) {
-    return rv;
+  if (browser) {
+    nsresult rv = browser->BeforeChangeRemoteness();
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
   }
 
-  // Some frontend code checks the value of the `remote` attribute on the
-  // browser to determine if it is remote, so update the value.
   browserElement->SetBoolAttr(nsGkAtoms::remote, !!mContentParentKeepAlive);
 
-  // The process has been created, hand off to nsFrameLoaderOwner to finish
-  // the process switch.
   ErrorResult error;
   RefPtr keepAlive = mContentParentKeepAlive.get();
   RefPtr specificGroup = mSpecificGroup;
@@ -2467,11 +2456,13 @@ nsresult CanonicalBrowsingContext::PendingRemotenessChange::FinishTopContent() {
     return error.StealNSResult();
   }
 
-  // Tell frontend the load is done.
   bool loadResumed = false;
-  rv = browser->FinishChangeRemoteness(mPendingSwitchId, &loadResumed);
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
+  nsresult rv = NS_OK;
+  if (browser) {
+    rv = browser->FinishChangeRemoteness(mPendingSwitchId, &loadResumed);
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return rv;
+    }
   }
 
   // We did it! The process switch is complete.
@@ -2799,35 +2790,29 @@ CanonicalBrowsingContext::ChangeRemoteness(
     change->mSpecificGroup->AddKeepAlive();
   }
 
-  // Call `prepareToChangeRemoteness` in parallel with starting a new process
-  // for <browser> loads.
   if (IsTop() && GetEmbedderElement()) {
     nsCOMPtr<nsIBrowser> browser = GetEmbedderElement()->AsBrowser();
-    if (!browser) {
-      change->Cancel(NS_ERROR_FAILURE);
-      return promise.forget();
-    }
+    if (browser) {
+      RefPtr<Promise> blocker;
+      nsresult rv = browser->PrepareToChangeRemoteness(getter_AddRefs(blocker));
+      if (NS_FAILED(rv)) {
+        change->Cancel(rv);
+        return promise.forget();
+      }
 
-    RefPtr<Promise> blocker;
-    nsresult rv = browser->PrepareToChangeRemoteness(getter_AddRefs(blocker));
-    if (NS_FAILED(rv)) {
-      change->Cancel(rv);
-      return promise.forget();
-    }
-
-    // Mark prepareToChange as unresolved, and wait for it to become resolved.
-    if (blocker && blocker->State() != Promise::PromiseState::Resolved) {
-      change->mWaitingForPrepareToChange = true;
-      blocker->AddCallbacksWithCycleCollectedArgs(
-          [change](JSContext*, JS::Handle<JS::Value>, ErrorResult&)
-              MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
-                change->mWaitingForPrepareToChange = false;
-                change->MaybeFinish();
-              },
-          [change](JSContext*, JS::Handle<JS::Value> aValue, ErrorResult&) {
-            change->Cancel(
-                Promise::TryExtractNSResultFromRejectionValue(aValue));
-          });
+      if (blocker && blocker->State() != Promise::PromiseState::Resolved) {
+        change->mWaitingForPrepareToChange = true;
+        blocker->AddCallbacksWithCycleCollectedArgs(
+            [change](JSContext*, JS::Handle<JS::Value>, ErrorResult&)
+                MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+                  change->mWaitingForPrepareToChange = false;
+                  change->MaybeFinish();
+                },
+            [change](JSContext*, JS::Handle<JS::Value> aValue, ErrorResult&) {
+              change->Cancel(
+                  Promise::TryExtractNSResultFromRejectionValue(aValue));
+            });
+      }
     }
   }
 

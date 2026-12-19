@@ -15,6 +15,7 @@
 #include "mozilla/dom/ServiceWorkerRegistrationDescriptor.h"
 #include "mozilla/dom/WorkerCommon.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
+#include "mozilla/net/LoadGroupFlags.h"
 #include "mozilla/net/NeckoChannelParams.h"
 #include "nsIInterfaceRequestor.h"
 #include "nsILoadContext.h"
@@ -130,6 +131,8 @@ struct WorkerLoadInfoData {
 
   ChannelInfo mChannelInfo;
   nsLoadFlags mLoadFlags;
+  RefPtr<net::LoadGroupFlags> mLoadGroupFlags;
+  bool mReferrerTrackerIsolated = false;
 
   uint64_t mWindowID;
   uint64_t mAssociatedBrowsingContextID;

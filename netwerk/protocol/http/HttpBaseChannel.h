@@ -1053,6 +1053,7 @@ class HttpBaseChannel : public nsHashPropertyBag,
   uint32_t mInitialRwin{0};
 
   uint32_t mProxyResolveFlags{0};
+  uint64_t mProxyGeneration{0};
 
   uint32_t mContentDispositionHint{UINT32_MAX};
 

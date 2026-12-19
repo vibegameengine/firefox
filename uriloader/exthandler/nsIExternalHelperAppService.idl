@@ -138,6 +138,8 @@ interface nsIHelperAppLauncher : nsICancelable
    * The suggested name for this file
    */
   readonly attribute AString suggestedFileName;
+  readonly attribute ACString requestMethod;
+  readonly attribute ACString referrerSpec;
 
   /**
    * Saves the final destination of the file.

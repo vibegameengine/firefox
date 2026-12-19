@@ -10,9 +10,11 @@
 #include "mozilla/BaseProfilerUtils.h"
 #include "mozilla/TimeStamp.h"
 
+#ifdef MOZ_EXECUTION_TRACING
 struct JS_TracerSummaryWriterImpl {
   std::vector<uint8_t>* buffer;
 };
+#endif
 
 namespace vge::jsapi {
 
@@ -205,6 +207,7 @@ v8::Local<v8::Function> GcHookOf(JSContext* aCx, JSObject* aDebugger) {
   return hook.As<v8::Function>();
 }
 
+#ifdef MOZ_EXECUTION_TRACING
 struct LabelEvent {
   JS::ExecutionTrace::EventKind kind;
   std::string label;
@@ -303,6 +306,7 @@ void WriteSmallCString(std::vector<uint8_t>* aBuffer, const CharT* aChars,
 
 bool WriteValueSummary(JSContext* aCx, std::vector<uint8_t>* aBuffer,
                        JS::HandleValue aValue, bool aNested);
+#endif
 
 }
 
@@ -349,6 +353,7 @@ bool RealmIsDebuggee(JS::Realm* aRealm) {
   return false;
 }
 
+#ifdef MOZ_EXECUTION_TRACING
 namespace {
 
 bool WriteValueSummary(JSContext* aCx, std::vector<uint8_t>* aBuffer,
@@ -435,6 +440,7 @@ bool WriteValueSummary(JSContext* aCx, std::vector<uint8_t>* aBuffer,
 }
 
 }
+#endif
 
 }
 
@@ -562,6 +568,7 @@ const char* JS_GetLastOOMStackTrace(JSContext* cx) {
   return state.oomStackTrace.empty() ? nullptr : state.oomStackTrace.c_str();
 }
 
+#ifdef MOZ_EXECUTION_TRACING
 void JS_TracerEnterLabelLatin1(JSContext* cx, const char* label) {
   RecordLabel(cx, JS::ExecutionTrace::EventKind::LabelEnter,
               Latin1ToUtf8(label));
@@ -663,3 +670,4 @@ void JS_SetCustomObjectSummaryCallback(JSContext* cx,
                                        CustomObjectSummaryCallback callback) {
   TracerOf(cx).customCallback = callback;
 }
+#endif

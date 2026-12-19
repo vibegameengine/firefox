@@ -5,7 +5,20 @@
 #include "TRRServiceChannel.h"
 
 #include "AltServiceChild.h"
+#include "CacheControlParser.h"
 #include "HttpLog.h"
+#include "LoadContextInfo.h"
+#include "mozilla/Components.h"
+#include "nsCharSeparatedTokenizer.h"
+#include "nsComponentManagerUtils.h"
+#include "nsQueryObject.h"
+#include "nsICacheStorage.h"
+#include "nsICacheStorageService.h"
+#include "nsIStreamListenerTee.h"
+#include "nsITransportSecurityInfo.h"
+#include "nsInputStreamPump.h"
+#include "nsNetUtil.h"
+#include "nsStringStream.h"
 #include "ProxyConfigLookup.h"
 #include "ReferrerInfo.h"
 #include "TRR.h"
@@ -13,6 +26,7 @@
 #include "TRRService.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_network.h"
+#include "mozilla/StaticPrefs_privacy.h"
 #include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "nsDNSPrefetch.h"
@@ -20,6 +34,7 @@
 #include "nsHttpConnectionMgr.h"
 #include "nsHttpHeaderArray.h"
 #include "nsHttpTransaction.h"
+#include "nsIAsyncVerifyRedirectCallback.h"
 #include "nsICachingChannel.h"
 #include "nsICancelable.h"
 #include "nsIOService.h"
@@ -30,6 +45,37 @@
 #include "nsURLHelper.h"
 
 namespace mozilla::net {
+
+namespace {
+
+LazyLogModule gOffMainCacheLog("OffMainCache");
+
+#define CACHE_PHASE(phase)                   \
+  MOZ_LOG(gOffMainCacheLog, LogLevel::Debug, \
+          ("%s %p %s", phase, this, mSpec.get()))
+
+class SynchronousRedirectVerdict final : public nsIAsyncVerifyRedirectCallback {
+ public:
+  NS_DECL_THREADSAFE_ISUPPORTS
+
+  NS_IMETHOD OnRedirectVerifyCallback(nsresult aResult) override {
+    mAnswered = true;
+    mResult = aResult;
+    return NS_OK;
+  }
+
+  bool Allowed() const { return mAnswered && NS_SUCCEEDED(mResult); }
+
+ private:
+  ~SynchronousRedirectVerdict() = default;
+
+  bool mAnswered = false;
+  nsresult mResult = NS_ERROR_FAILURE;
+};
+
+NS_IMPL_ISUPPORTS(SynchronousRedirectVerdict, nsIAsyncVerifyRedirectCallback)
+
+}  // namespace
 
 NS_IMPL_ADDREF(TRRServiceChannel)
 
@@ -83,6 +129,7 @@ NS_INTERFACE_MAP_BEGIN(TRRServiceChannel)
   NS_INTERFACE_MAP_ENTRY(nsIRequestObserver)
   NS_INTERFACE_MAP_ENTRY(nsITransportEventSink)
   NS_INTERFACE_MAP_ENTRY(nsIDNSListener)
+  NS_INTERFACE_MAP_ENTRY(nsICacheEntryOpenCallback)
   NS_INTERFACE_MAP_ENTRY(nsISupportsWeakReference)
   NS_INTERFACE_MAP_ENTRY(nsIUploadChannel2)
   NS_INTERFACE_MAP_ENTRY_CONCRETE(TRRServiceChannel)
@@ -159,6 +206,7 @@ void TRRServiceChannel::CancelNetworkRequest(nsresult aStatus) {
     }
   }
   if (mTransactionPump) mTransactionPump->Cancel(aStatus);
+  if (mCachePump) mCachePump->Cancel(aStatus);
 }
 
 NS_IMETHODIMP
@@ -167,6 +215,12 @@ TRRServiceChannel::Suspend() {
 
   if (mTransactionPump) {
     return mTransactionPump->Suspend();
+  }
+  if (mCachePump) {
+    return mCachePump->Suspend();
+  }
+  if (mCacheEntryRequested && (!mCacheEntryArrived || mCacheSuspendCount)) {
+    ++mCacheSuspendCount;
   }
 
   return NS_OK;
@@ -178,6 +232,14 @@ TRRServiceChannel::Resume() {
 
   if (mTransactionPump) {
     return mTransactionPump->Resume();
+  }
+  if (mCachePump) {
+    return mCachePump->Resume();
+  }
+  if (mCacheSuspendCount && --mCacheSuspendCount == 0 &&
+      mContinueAfterCacheResume) {
+    mContinueAfterCacheResume = false;
+    ContinueAfterCacheEntry();
   }
 
   return NS_OK;
@@ -246,7 +308,7 @@ nsresult TRRServiceChannel::MaybeResolveProxyAndBeginConnect() {
   // settings if we are never going to make a network connection.
   // If mConnectionInfo is already supplied, we don't need to do proxy
   // resolution again.
-  if (!mProxyInfo && !mConnectionInfo &&
+  if (!mProxyResolved && !mProxyInfo && !mConnectionInfo &&
       !(mLoadFlags & (nsICachingChannel::LOAD_ONLY_FROM_CACHE |
                       nsICachingChannel::LOAD_NO_NETWORK_IO)) &&
       NS_SUCCEEDED(ResolveProxy())) {
@@ -402,11 +464,12 @@ nsresult TRRServiceChannel::BeginConnect() {
   mRequestHead.SetHTTPS(isHttps);
   mRequestHead.SetOrigin(scheme, host, port);
 
+  OriginAttributes originAttributes = mLoadInfo->GetOriginAttributes();
   gHttpHandler->MaybeAddAltSvcForTesting(mURI, mUsername, mPrivateBrowsing,
-                                         mCallbacks, OriginAttributes());
+                                         mCallbacks, originAttributes);
 
   RefPtr<nsHttpConnectionInfo> connInfo = new nsHttpConnectionInfo(
-      host, port, ""_ns, mUsername, proxyInfo, OriginAttributes(), isHttps);
+      host, port, ""_ns, mUsername, proxyInfo, originAttributes, isHttps);
   // TODO: Bug 1622778 for using AltService in socket process.
   StoreAllowAltSvc(XRE_IsParentProcess() && LoadAllowAltSvc());
   bool http2Allowed = !gHttpHandler->IsHttp2Excluded(connInfo);
@@ -421,11 +484,13 @@ nsresult TRRServiceChannel::BeginConnect() {
       AltSvcMapping::AcceptableProxy(proxyInfo) &&
       (scheme.EqualsLiteral("http") || scheme.EqualsLiteral("https")) &&
       (mapping = gHttpHandler->GetAltServiceMapping(
-           scheme, host, port, mPrivateBrowsing, OriginAttributes(),
+           scheme, host, port, mPrivateBrowsing, originAttributes,
            http2Allowed, http3Allowed,
-           StaticPrefs::network_trr_force_http3_first() ||
-               (StaticPrefs::network_trr_allow_default_http3_first() &&
-                TRRService::Get()->GetHttp3FirstForServer(host))))) {
+           LoadIsTRRServiceChannel() &&
+               (StaticPrefs::network_trr_force_http3_first() ||
+                (StaticPrefs::network_trr_allow_default_http3_first() &&
+                 TRRService::Get() &&
+                 TRRService::Get()->GetHttp3FirstForServer(host)))))) {
     LOG(("TRRServiceChannel %p Alt Service Mapping Found %s://%s:%d [%s]\n",
          this, scheme.get(), mapping->AlternateHost().get(),
          mapping->AlternatePort(), mapping->HashKey().get()));
@@ -446,7 +511,7 @@ nsresult TRRServiceChannel::BeginConnect() {
     LOG(("TRRServiceChannel %p Using connection info from altsvc mapping",
          this));
     mapping->GetConnectionInfo(getter_AddRefs(mConnectionInfo), proxyInfo,
-                               OriginAttributes());
+                               originAttributes);
     glean::http::transaction_use_altsvc
         .EnumGet(glean::http::TransactionUseAltsvcLabel::eTrue)
         .Add();
@@ -508,9 +573,10 @@ nsresult TRRServiceChannel::BeginConnect() {
     mCaps &= ~(NS_HTTP_ALLOW_KEEPALIVE);
   }
 
-  // TRR requests should never be blocked.
-  mCaps |= (NS_HTTP_LOAD_UNBLOCKED | NS_HTTP_URGENT_START);
-  SetPriority(nsISupportsPriority::PRIORITY_HIGHEST);
+  if (LoadIsTRRServiceChannel()) {
+    mCaps |= (NS_HTTP_LOAD_UNBLOCKED | NS_HTTP_URGENT_START);
+    SetPriority(nsISupportsPriority::PRIORITY_HIGHEST);
+  }
 
   if (mCanceled) {
     return mStatus;
@@ -571,9 +637,535 @@ nsresult TRRServiceChannel::ContinueOnBeforeConnect() {
   return Connect();
 }
 
+void TRRServiceChannel::UseHttpCache(
+    const OriginAttributes& aCacheOriginAttributes) {
+  mUseHttpCache = true;
+  mCacheOriginAttributes = aCacheOriginAttributes;
+}
+
 nsresult TRRServiceChannel::Connect() {
   LOG(("TRRServiceChannel::Connect [this=%p]\n", this));
 
+  if (mUseHttpCache && !LoadIsTRRServiceChannel() && !mCacheEntryRequested) {
+    mCacheEntryRequested = true;
+    CACHE_PHASE("open");
+    nsresult rv = OpenCacheEntry();
+    LOG4(("TRRServiceChannel::Connect cache open %" PRIx32 " [this=%p]",
+         static_cast<uint32_t>(rv), this));
+    if (NS_SUCCEEDED(rv)) {
+      return NS_OK;
+    }
+  }
+  return ConnectToNetwork();
+}
+
+nsresult TRRServiceChannel::OpenCacheEntry() {
+  if (!mRequestHead.IsGet() || mRequestHead.HasHeader(nsHttp::Range) ||
+      mRequestHead.HasHeader(nsHttp::If_Modified_Since) ||
+      mRequestHead.HasHeader(nsHttp::If_None_Match)) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  nsAutoCString cacheControl;
+  (void)mRequestHead.GetHeader(nsHttp::Cache_Control, cacheControl);
+  CacheControlParser cacheControlRequest(cacheControl);
+  if (cacheControlRequest.NoStore()) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  nsCOMPtr<nsICacheStorageService> service(
+      components::CacheStorage::Service());
+  if (!service) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  RefPtr<LoadContextInfo> info = new LoadContextInfo(
+      !!(mLoadFlags & LOAD_ANONYMOUS), mCacheOriginAttributes);
+  nsCOMPtr<nsICacheStorage> storage;
+  nsresult rv = (mLoadFlags & INHIBIT_PERSISTENT_CACHING)
+                    ? service->MemoryCacheStorage(info, getter_AddRefs(storage))
+                    : service->DiskCacheStorage(info, getter_AddRefs(storage));
+  NS_ENSURE_SUCCESS(rv, rv);
+  uint32_t openFlags = nsICacheStorage::OPEN_PRIORITY;
+  if (mLoadFlags & (nsIRequest::LOAD_BYPASS_CACHE |
+                    nsICachingChannel::LOAD_BYPASS_LOCAL_CACHE)) {
+    openFlags |= nsICacheStorage::OPEN_TRUNCATE;
+  } else {
+    openFlags |= nsICacheStorage::OPEN_NORMALLY;
+  }
+  return storage->AsyncOpenURI(mURI, ""_ns, openFlags, this);
+}
+
+NS_IMETHODIMP
+TRRServiceChannel::OnCacheEntryCheck(nsICacheEntry* aEntry,
+                                     uint32_t* aResult) {
+  *aResult = CheckCacheEntry(aEntry);
+  LOG4(("TRRServiceChannel::OnCacheEntryCheck result %u valid %d [this=%p]",
+       *aResult, mCachedContentIsValid, this));
+  return NS_OK;
+}
+
+uint32_t TRRServiceChannel::CheckCacheEntry(nsICacheEntry* aEntry) {
+  mCachedContentIsValid = false;
+  mDidRevalidate = false;
+  mCachedResponseHead = nullptr;
+  mCacheInputStream = nullptr;
+
+  nsCOMPtr<nsIURI> noRefURI;
+  nsAutoCString spec;
+  nsAutoCString key;
+  if (NS_FAILED(NS_GetURIWithoutRef(mURI, getter_AddRefs(noRefURI))) ||
+      NS_FAILED(noRefURI->GetAsciiSpec(spec)) ||
+      NS_FAILED(aEntry->GetKey(key)) || !key.Equals(spec)) {
+    return ENTRY_NOT_WANTED;
+  }
+
+  nsCString method;
+  nsresult methodRv =
+      aEntry->GetMetaDataElement("request-method", getter_Copies(method));
+  if (NS_FAILED(methodRv) || !method.EqualsLiteral("GET")) {
+    LOG4(("TRRServiceChannel::CheckCacheEntry method rv %" PRIx32
+          " value [%s] [this=%p]",
+          static_cast<uint32_t>(methodRv), method.get(), this));
+    return ENTRY_NOT_WANTED;
+  }
+
+  auto cachedHead = MakeUnique<nsHttpResponseHead>();
+  nsresult headRv =
+      nsHttp::GetHttpResponseHeadFromCacheEntry(aEntry, cachedHead.get());
+  if (NS_FAILED(headRv) || cachedHead->Status() / 100 == 3) {
+    LOG4(("TRRServiceChannel::CheckCacheEntry head rv %" PRIx32
+          " status %u [this=%p]",
+          static_cast<uint32_t>(headRv), cachedHead->Status(), this));
+    return ENTRY_NOT_WANTED;
+  }
+
+  nsAutoCString cachedEncoding;
+  (void)cachedHead->GetHeader(nsHttp::Content_Encoding, cachedEncoding);
+  if (cachedEncoding.LowerCaseFindASCII("dcb") != -1 ||
+      cachedEncoding.LowerCaseFindASCII("dcz") != -1) {
+    aEntry->AsyncDoom(nullptr);
+    return ENTRY_NOT_WANTED;
+  }
+
+  if (mURI->SchemeIs("https")) {
+    nsCOMPtr<nsITransportSecurityInfo> securityInfo;
+    if (NS_FAILED(aEntry->GetSecurityInfo(getter_AddRefs(securityInfo))) ||
+        !securityInfo) {
+      return ENTRY_NOT_WANTED;
+    }
+  }
+
+  int64_t size = -1;
+  int64_t contentLength = -1;
+  nsresult rv =
+      nsHttp::CheckPartial(aEntry, &size, &contentLength, cachedHead.get());
+  if (NS_SUCCEEDED(rv) && size == -1) {
+    return RECHECK_AFTER_WRITE_FINISHED;
+  }
+  if (NS_FAILED(rv) || (contentLength != -1 && contentLength != size)) {
+    LOG4(("TRRServiceChannel::CheckCacheEntry partial rv %" PRIx32
+          " size %" PRId64 " length %" PRId64 " [this=%p]",
+          static_cast<uint32_t>(rv), size, contentLength, this));
+    return ENTRY_NOT_WANTED;
+  }
+
+  uint32_t lastModifiedTime = 0;
+  if (NS_FAILED(aEntry->GetLastModified(&lastModifiedTime))) {
+    return ENTRY_NOT_WANTED;
+  }
+  bool fromPreviousSession =
+      gHttpHandler->SessionStartTime() > lastModifiedTime;
+
+  bool isForcedValid = false;
+  aEntry->GetIsForcedValid(&isForcedValid);
+  bool weaklyFramed = false;
+  bool isImmutable = false;
+  nsHttp::DetermineFramingAndImmutability(aEntry, cachedHead.get(),
+                                          mURI->SchemeIs("https"),
+                                          &weaklyFramed, &isImmutable);
+
+  mCachedResponseHead = std::move(cachedHead);
+  bool canAddImsHeader = true;
+  bool doValidation = false;
+  if (CachedResponseWouldVary(aEntry)) {
+    canAddImsHeader = false;
+    doValidation = true;
+  } else {
+    nsAutoCString cacheControl;
+    (void)mRequestHead.GetHeader(nsHttp::Cache_Control, cacheControl);
+    CacheControlParser cacheControlRequest(cacheControl);
+    bool backgroundValidation = false;
+    doValidation = nsHttp::ValidationRequired(
+        isForcedValid, mCachedResponseHead.get(), mLoadFlags, false, false,
+        isImmutable, false, mRequestHead, aEntry, cacheControlRequest,
+        fromPreviousSession, &backgroundValidation);
+    doValidation = doValidation || backgroundValidation;
+  }
+
+  if (!doValidation) {
+    nsCString auth;
+    aEntry->GetMetaDataElement("auth", getter_Copies(auth));
+    doValidation = fromPreviousSession && !auth.IsEmpty();
+  }
+
+  if (!doValidation) {
+    if (isForcedValid) {
+      aEntry->MarkForcedValidUse();
+    }
+    if (NS_FAILED(aEntry->OpenInputStream(0,
+                                          getter_AddRefs(mCacheInputStream)))) {
+      return ENTRY_NOT_WANTED;
+    }
+    mCachedContentIsValid = true;
+    return ENTRY_WANTED;
+  }
+
+  if (mCachedResponseHead->NoStore() || weaklyFramed ||
+      mCachedResponseHead->Status() >= 400) {
+    return ENTRY_WANTED;
+  }
+  nsAutoCString lastModified;
+  if (canAddImsHeader) {
+    (void)mCachedResponseHead->GetHeader(nsHttp::Last_Modified, lastModified);
+  }
+  nsAutoCString etag;
+  (void)mCachedResponseHead->GetHeader(nsHttp::ETag, etag);
+  if (lastModified.IsEmpty() && etag.IsEmpty()) {
+    return ENTRY_WANTED;
+  }
+  if (NS_FAILED(aEntry->OpenInputStream(0,
+                                        getter_AddRefs(mCacheInputStream)))) {
+    return ENTRY_WANTED;
+  }
+  if (!lastModified.IsEmpty()) {
+    (void)mRequestHead.SetHeader(nsHttp::If_Modified_Since, lastModified);
+  }
+  if (!etag.IsEmpty()) {
+    (void)mRequestHead.SetHeader(nsHttp::If_None_Match, etag);
+  }
+  mDidRevalidate = true;
+  return ENTRY_NEEDS_REVALIDATION;
+}
+
+bool TRRServiceChannel::CachedResponseWouldVary(nsICacheEntry* aEntry) {
+  nsAutoCString vary;
+  (void)mCachedResponseHead->GetHeader(nsHttp::Vary, vary);
+  constexpr auto prefix = "request-"_ns;
+  for (const nsACString& token :
+       nsCCharSeparatedTokenizer(vary, NS_HTTP_HEADER_SEP).ToRange()) {
+    if (token.EqualsLiteral("*")) {
+      return true;
+    }
+    nsAutoCString metaKey = prefix + token;
+    nsCString lastValue;
+    aEntry->GetMetaDataElement(metaKey.get(), getter_Copies(lastValue));
+    nsHttpAtom atom = nsHttp::ResolveAtom(token);
+    nsAutoCString newValue;
+    bool hasHeader = NS_SUCCEEDED(mRequestHead.GetHeader(atom, newValue));
+    if (atom == nsHttp::Cookie) {
+      if (!lastValue.IsEmpty() || hasHeader) {
+        return true;
+      }
+      continue;
+    }
+    if (!lastValue.IsEmpty() ? (!hasHeader || !newValue.Equals(lastValue))
+                             : hasHeader) {
+      return true;
+    }
+  }
+  return false;
+}
+
+NS_IMETHODIMP
+TRRServiceChannel::OnCacheEntryAvailable(nsICacheEntry* aEntry, bool aNew,
+                                         nsresult aStatus) {
+  LOG4(("TRRServiceChannel::OnCacheEntryAvailable entry %p new %d status %" PRIx32
+       " [this=%p]",
+       aEntry, aNew, static_cast<uint32_t>(aStatus), this));
+  CACHE_PHASE(mCachedContentIsValid ? "available-fresh" : "available-stale");
+  if (mCanceled) {
+    if (mCacheInputStream) {
+      mCacheInputStream->Close();
+      mCacheInputStream = nullptr;
+    }
+    mCachedResponseHead = nullptr;
+    (void)AsyncAbort(mStatus);
+    return NS_OK;
+  }
+  mCacheEntryArrived = true;
+  if (NS_SUCCEEDED(aStatus) && aEntry) {
+    mCacheEntry = aEntry;
+    mCacheEntryIsNew = aNew;
+  } else {
+    mCachedContentIsValid = false;
+    mCachedResponseHead = nullptr;
+  }
+  if (mCacheSuspendCount) {
+    mContinueAfterCacheResume = true;
+    return NS_OK;
+  }
+  ContinueAfterCacheEntry();
+  return NS_OK;
+}
+
+void TRRServiceChannel::ContinueAfterCacheEntry() {
+  if (mCanceled) {
+    if (mCacheInputStream) {
+      mCacheInputStream->Close();
+      mCacheInputStream = nullptr;
+    }
+    (void)AsyncAbort(mStatus);
+    return;
+  }
+  if (mCacheEntry && !mCacheEntryIsNew && mCachedContentIsValid) {
+    if (NS_SUCCEEDED(ReadFromCache())) {
+      return;
+    }
+    mCachedContentIsValid = false;
+  }
+  nsresult rv = ConnectToNetwork();
+  if (NS_FAILED(rv)) {
+    (void)AsyncAbort(rv);
+  }
+}
+
+nsresult TRRServiceChannel::ReadFromCache(bool* aDelivered) {
+  CACHE_PHASE("read");
+  nsCOMPtr<nsIInputStream> stream = mCacheInputStream.forget();
+  nsresult rv = NS_OK;
+  if (!stream) {
+    rv = mCacheEntry->OpenInputStream(0, getter_AddRefs(stream));
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+  if (MOZ_LOG_TEST(gOffMainCacheLog, LogLevel::Debug)) {
+    uint64_t available = 0;
+    nsresult availableRv = stream->Available(&available);
+    int64_t size = -1;
+    (void)mCacheEntry->GetDataSize(&size);
+    MOZ_LOG(gOffMainCacheLog, LogLevel::Debug,
+            ("read-available %p %" PRIu64 " of %" PRId64 " rv %" PRIx32, this,
+             available, size, static_cast<uint32_t>(availableRv)));
+  }
+  if (!mResponseHead) {
+    mResponseHead = MakeUnique<nsHttpResponseHead>(*mCachedResponseHead);
+  }
+  if (!mSecurityInfo) {
+    nsCOMPtr<nsITransportSecurityInfo> securityInfo;
+    if (NS_SUCCEEDED(mCacheEntry->GetSecurityInfo(
+            getter_AddRefs(securityInfo)))) {
+      mSecurityInfo = securityInfo;
+    }
+  }
+  if (mURI->SchemeIs("https") && !mSecurityInfo) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  uint64_t available = 0;
+  int64_t size = -1;
+  if (aDelivered && NS_SUCCEEDED(stream->Available(&available)) &&
+      NS_SUCCEEDED(mCacheEntry->GetDataSize(&size)) && size >= 0 &&
+      size <= int64_t(UINT32_MAX) && available == uint64_t(size)) {
+    nsAutoCString body;
+    rv = NS_ReadInputStreamToString(stream, body, size);
+    stream->Close();
+    NS_ENSURE_SUCCESS(rv, rv);
+    *aDelivered = true;
+    CACHE_PHASE("read-in-memory");
+    rv = CallOnStartRequest();
+    if (NS_FAILED(rv)) {
+      Cancel(rv);
+      return NS_OK;
+    }
+    if (size > 0 && mListener && !mCanceled) {
+      nsCOMPtr<nsIInputStream> bodyStream;
+      rv = NS_NewCStringInputStream(getter_AddRefs(bodyStream),
+                                    std::move(body));
+      if (NS_SUCCEEDED(rv)) {
+        nsCOMPtr<nsIStreamListener> listener = mListener;
+        rv = listener->OnDataAvailable(this, bodyStream, 0, uint32_t(size));
+      }
+      if (NS_FAILED(rv)) {
+        Cancel(rv);
+      }
+    }
+    return NS_OK;
+  }
+  RefPtr<nsInputStreamPump> pump;
+  rv = nsInputStreamPump::Create(getter_AddRefs(pump), stream, 0, 0, true);
+  NS_ENSURE_SUCCESS(rv, rv);
+  rv = pump->AsyncRead(this);
+  NS_ENSURE_SUCCESS(rv, rv);
+  mCachePump = pump;
+  return NS_OK;
+}
+
+nsresult TRRServiceChannel::UpdateCacheExpiration(nsICacheEntry* aEntry,
+                                                  nsHttpResponseHead* aHead) {
+  uint32_t expiration = 0;
+  if (!aHead->MustValidate()) {
+    uint32_t now = NowInSeconds();
+    expiration = now;
+    uint32_t freshnessLifetime = 0;
+    nsresult rv = aHead->ComputeFreshnessLifetime(&freshnessLifetime);
+    NS_ENSURE_SUCCESS(rv, rv);
+    if (freshnessLifetime > 0) {
+      uint32_t currentAge = 0;
+      rv = aHead->ComputeCurrentAge(now, mCacheRequestTime, &currentAge);
+      NS_ENSURE_SUCCESS(rv, rv);
+      if (freshnessLifetime > currentAge) {
+        uint32_t remaining = freshnessLifetime - currentAge;
+        expiration = now + remaining < now ? uint32_t(-1) : now + remaining;
+      }
+    }
+  }
+  return aEntry->SetExpirationTime(expiration);
+}
+
+nsresult TRRServiceChannel::WriteCacheMetadata(nsICacheEntry* aEntry,
+                                               nsHttpResponseHead* aHead) {
+  if (mSecurityInfo) {
+    aEntry->SetSecurityInfo(mSecurityInfo);
+  }
+  nsAutoCString method;
+  mRequestHead.Method(method);
+  nsresult rv = aEntry->SetMetaDataElement("request-method", method.get());
+  NS_ENSURE_SUCCESS(rv, rv);
+  nsAutoCString vary;
+  (void)aHead->GetHeader(nsHttp::Vary, vary);
+  constexpr auto prefix = "request-"_ns;
+  for (const nsACString& token :
+       nsCCharSeparatedTokenizer(vary, NS_HTTP_HEADER_SEP).ToRange()) {
+    if (token.EqualsLiteral("*")) {
+      continue;
+    }
+    nsAutoCString metaKey = prefix + token;
+    nsAutoCString value;
+    if (NS_SUCCEEDED(mRequestHead.GetHeader(nsHttp::ResolveAtom(token),
+                                            value))) {
+      aEntry->SetMetaDataElement(metaKey.get(), value.get());
+    } else {
+      aEntry->SetMetaDataElement(metaKey.get(), nullptr);
+    }
+  }
+  nsAutoCString head;
+  aHead->Flatten(head, true);
+  rv = aEntry->SetMetaDataElement("response-head", head.get());
+  NS_ENSURE_SUCCESS(rv, rv);
+  head.Truncate();
+  aHead->FlattenNetworkOriginalHeaders(head);
+  rv = aEntry->SetMetaDataElement("original-response-headers", head.get());
+  NS_ENSURE_SUCCESS(rv, rv);
+  return aEntry->MetaDataReady();
+}
+
+nsresult TRRServiceChannel::ProcessNotModified() {
+  nsAutoCString lastModifiedCached;
+  nsAutoCString lastModified304;
+  if (NS_SUCCEEDED(mCachedResponseHead->GetHeader(nsHttp::Last_Modified,
+                                                  lastModifiedCached)) &&
+      NS_SUCCEEDED(
+          mResponseHead->GetHeader(nsHttp::Last_Modified, lastModified304)) &&
+      !lastModified304.Equals(lastModifiedCached)) {
+    mCacheEntry->AsyncDoom(nullptr);
+  }
+  auto merged = MakeUnique<nsHttpResponseHead>(*mCachedResponseHead);
+  merged->UpdateHeaders(mResponseHead.get());
+  nsresult rv = UpdateCacheExpiration(mCacheEntry, merged.get());
+  if (NS_SUCCEEDED(rv)) {
+    rv = WriteCacheMetadata(mCacheEntry, merged.get());
+  }
+  if (NS_SUCCEEDED(rv)) {
+    rv = mCacheEntry->SetValid();
+  }
+  if (NS_FAILED(rv)) {
+    mCacheEntry->AsyncDoom(nullptr);
+    return rv;
+  }
+  mCachedResponseHead = MakeUnique<nsHttpResponseHead>(*merged);
+  mResponseHead = std::move(merged);
+  return NS_OK;
+}
+
+void TRRServiceChannel::MaybeStoreResponse() {
+  LOG4(("TRRServiceChannel::MaybeStoreResponse entry %p new %d [this=%p]",
+       mCacheEntry.get(), mCacheEntryIsNew, this));
+  if (!mCacheEntry || !mResponseHead || mResponseHead->Status() != 200 ||
+      mResponseHead->NoStore() ||
+      mResponseHead->HasHeader(nsHttp::Set_Cookie)) {
+    return;
+  }
+  if (mCacheInputStream) {
+    mCacheInputStream->Close();
+    mCacheInputStream = nullptr;
+  }
+  nsCOMPtr<nsICacheEntry> entry = mCacheEntry;
+  bool dontPersist = mURI->SchemeIs("https") &&
+                     !gHttpHandler->IsPersistentHttpsCachingEnabled();
+  bool recreate = !mCacheEntryIsNew;
+  if (!recreate && dontPersist) {
+    (void)entry->GetPersistent(&recreate);
+  }
+  if (recreate) {
+    nsCOMPtr<nsICacheEntry> recreated;
+    if (NS_FAILED(entry->Recreate(dontPersist, getter_AddRefs(recreated)))) {
+      return;
+    }
+    entry = recreated;
+    mCacheEntry = recreated;
+    mCacheEntryIsNew = true;
+  }
+  if (NS_FAILED(UpdateCacheExpiration(entry, mResponseHead.get()))) {
+    entry->AsyncDoom(nullptr);
+    return;
+  }
+  entry->SetMetaDataElement("strongly-framed", "0");
+  if (NS_FAILED(WriteCacheMetadata(entry, mResponseHead.get()))) {
+    entry->AsyncDoom(nullptr);
+    return;
+  }
+  int64_t predictedSize = mResponseHead->TotalEntitySize();
+  nsCOMPtr<nsIOutputStream> out;
+  nsresult rv = entry->OpenOutputStream(0, predictedSize, getter_AddRefs(out));
+  if (NS_FAILED(rv)) {
+    entry->AsyncDoom(nullptr);
+    return;
+  }
+  nsCOMPtr<nsIStreamListenerTee> tee =
+      do_CreateInstance("@mozilla.org/network/stream-listener-tee;1", &rv);
+  if (NS_FAILED(rv) || NS_FAILED(tee->Init(mListener, out, nullptr))) {
+    out->Close();
+    entry->AsyncDoom(nullptr);
+    return;
+  }
+  mListener = tee;
+  mStoringResponse = true;
+  LOG4(("TRRServiceChannel::MaybeStoreResponse storing [this=%p]", this));
+}
+
+nsresult TRRServiceChannel::ConnectToNetwork() {
+  if (mUseHttpCache) {
+    CACHE_PHASE("connect");
+    mCacheRequestTime = NowInSeconds();
+  }
+  if (!LoadIsTRRServiceChannel()) {
+    if (mLoadFlags & LOAD_BYPASS_CACHE) {
+      if (!mRequestHead.HasHeader(nsHttp::Pragma)) {
+        (void)mRequestHead.SetHeaderOnce(nsHttp::Pragma, "no-cache", true);
+      }
+      if (mRequestHead.Version() >= HttpVersion::v1_1 &&
+          !mRequestHead.HasHeader(nsHttp::Cache_Control)) {
+        (void)mRequestHead.SetHeaderOnce(nsHttp::Cache_Control, "no-cache",
+                                         true);
+      }
+    } else if (mLoadFlags & VALIDATE_ALWAYS) {
+      if (mRequestHead.Version() >= HttpVersion::v1_1) {
+        if (!mRequestHead.HasHeader(nsHttp::Cache_Control)) {
+          (void)mRequestHead.SetHeaderOnce(nsHttp::Cache_Control, "max-age=0",
+                                           true);
+        }
+      } else if (!mRequestHead.HasHeader(nsHttp::Pragma)) {
+        (void)mRequestHead.SetHeaderOnce(nsHttp::Pragma, "no-cache", true);
+      }
+    }
+    SetPrivacyAndPriorityHeaders();
+  }
   nsresult rv = SetupTransaction();
   if (NS_FAILED(rv)) {
     return rv;
@@ -583,12 +1175,49 @@ nsresult TRRServiceChannel::Connect() {
   if (NS_FAILED(rv)) {
     return rv;
   }
+  if (mUseHttpCache) {
+    CACHE_PHASE("transaction");
+  }
 
   rv = mTransaction->AsyncRead(this, getter_AddRefs(mTransactionPump));
   if (NS_FAILED(rv)) {
     (void)gHttpHandler->CancelTransaction(mTransaction, rv);
   }
   return rv;
+}
+
+void TRRServiceChannel::SetPrivacyAndPriorityHeaders() {
+  if (StaticPrefs::privacy_donottrackheader_enabled()) {
+    (void)mRequestHead.SetHeader(nsHttp::DoNotTrack, "1"_ns, false);
+  }
+  if (StaticPrefs::privacy_globalprivacycontrol_enabled() ||
+      (StaticPrefs::privacy_globalprivacycontrol_pbmode_enabled() &&
+       mLoadInfo->GetOriginAttributes().IsPrivateBrowsing())) {
+    (void)mRequestHead.SetHeader(nsHttp::GlobalPrivacyControl, "1"_ns, false);
+  }
+  if (!StaticPrefs::network_http_priority_header_enabled()) {
+    return;
+  }
+  nsAutoCString userSetPriority;
+  (void)GetRequestHeader("Priority"_ns, userSetPriority);
+  if (!userSetPriority.IsEmpty()) {
+    return;
+  }
+  uint8_t urgency =
+      nsHttpHandler::UrgencyFromCoSFlags(mClassOfService.Flags(), mPriority);
+  nsAutoCString value;
+  if (urgency != 3) {
+    value.AppendPrintf("u=%d", urgency);
+  }
+  if (mClassOfService.Incremental()) {
+    if (!value.IsEmpty()) {
+      value.AppendLiteral(", ");
+    }
+    value.AppendLiteral("i");
+  }
+  if (!value.IsEmpty()) {
+    (void)SetRequestHeader("Priority"_ns, value, false);
+  }
 }
 
 nsresult TRRServiceChannel::SetupTransaction() {
@@ -677,13 +1306,13 @@ nsresult TRRServiceChannel::SetupTransaction() {
   // We need to send 'Pragma:no-cache' to inhibit proxy caching even if
   // no proxy is configured since we might be talking with a transparent
   // proxy, i.e. one that operates at the network level.  See bug #14772.
-  rv = mRequestHead.SetHeaderOnce(nsHttp::Pragma, "no-cache", true);
-  MOZ_ASSERT(NS_SUCCEEDED(rv));
-  // If we're configured to speak HTTP/1.1 then also send 'Cache-control:
-  // no-cache'
-  if (mRequestHead.Version() >= HttpVersion::v1_1) {
-    rv = mRequestHead.SetHeaderOnce(nsHttp::Cache_Control, "no-cache", true);
+  if (LoadIsTRRServiceChannel()) {
+    rv = mRequestHead.SetHeaderOnce(nsHttp::Pragma, "no-cache", true);
     MOZ_ASSERT(NS_SUCCEEDED(rv));
+    if (mRequestHead.Version() >= HttpVersion::v1_1) {
+      rv = mRequestHead.SetHeaderOnce(nsHttp::Cache_Control, "no-cache", true);
+      MOZ_ASSERT(NS_SUCCEEDED(rv));
+    }
   }
 
   // create wrapper for this channel's notification callbacks
@@ -715,7 +1344,8 @@ nsresult TRRServiceChannel::SetupTransaction() {
     return rv;
   }
 
-  if (StaticPrefs::network_trr_high_priority_events()) {
+  if (LoadIsTRRServiceChannel() &&
+      StaticPrefs::network_trr_high_priority_events()) {
     mTransaction->SetIsTRRTransaction();
   }
 
@@ -734,7 +1364,7 @@ void TRRServiceChannel::MaybeStartDNSPrefetch() {
        "prefetching%s\n",
        this, mCaps & NS_HTTP_REFRESH_DNS ? ", refresh requested" : ""));
 
-  OriginAttributes originAttributes;
+  OriginAttributes originAttributes = mLoadInfo->GetOriginAttributes();
   mDNSPrefetch = new nsDNSPrefetch(mURI, originAttributes,
                                    nsIRequest::GetTRRMode(), this, true);
   nsIDNSService::DNSFlags dnsFlags = nsIDNSService::RESOLVE_DEFAULT_FLAGS;
@@ -744,7 +1374,8 @@ void TRRServiceChannel::MaybeStartDNSPrefetch() {
   // When negative addr entries are no longer refreshed on use, refuse a cached
   // negative for the DoH server so TRR can't get stuck on a transient negative
   // for the negative-record TTL.
-  if (!StaticPrefs::network_dns_refresh_negative_addr_on_use()) {
+  if (LoadIsTRRServiceChannel() &&
+      !StaticPrefs::network_dns_refresh_negative_addr_on_use()) {
     dnsFlags |= nsIDNSService::RESOLVE_REFRESH_NEGATIVE_CACHE;
   }
   nsresult rv = mDNSPrefetch->PrefetchHigh(dnsFlags);
@@ -817,37 +1448,13 @@ nsresult TRRServiceChannel::CallOnStartRequest() {
     return NS_OK;
   }
 
-  // DoApplyContentConversions can only be called on the main thread.
-  if (NS_IsMainThread()) {
-    nsCOMPtr<nsIStreamListener> listener;
-    rv =
-        DoApplyContentConversions(mListener, getter_AddRefs(listener), nullptr);
-    if (NS_FAILED(rv)) {
-      return rv;
-    }
-
-    AfterApplyContentConversions(rv, listener);
-    return NS_OK;
-  }
-
-  Suspend();
-
-  RefPtr<TRRServiceChannel> self = this;
-  rv = NS_DispatchToMainThread(
-      NS_NewRunnableFunction("TRRServiceChannel::DoApplyContentConversions",
-                             [self]() {
-                               nsCOMPtr<nsIStreamListener> listener;
-                               nsresult rv = self->DoApplyContentConversions(
-                                   self->mListener, getter_AddRefs(listener),
-                                   nullptr);
-                               self->AfterApplyContentConversions(rv, listener);
-                             }),
-      NS_DISPATCH_NORMAL);
+  nsCOMPtr<nsIStreamListener> listener;
+  rv = DoApplyContentConversions(mListener, getter_AddRefs(listener), nullptr);
   if (NS_FAILED(rv)) {
-    Resume();
     return rv;
   }
 
+  AfterApplyContentConversions(rv, listener);
   return NS_OK;
 }
 
@@ -943,19 +1550,20 @@ void TRRServiceChannel::ProcessAltService(
        originHost = std::move(originHost), originPort, userName(mUsername),
        privateBrowsing(mPrivateBrowsing), callbacks = std::move(callbacks),
        proxyInfo = std::move(proxyInfo), caps(mCaps),
-       connectionInfo = std::move(connectionInfo)]() {
+       connectionInfo = std::move(connectionInfo),
+       originAttributes = mLoadInfo->GetOriginAttributes()]() {
         if (XRE_IsSocketProcess()) {
           AltServiceChild::ProcessHeader(
               altSvc, scheme, originHost, originPort, userName, privateBrowsing,
               callbacks, proxyInfo, caps & NS_HTTP_DISALLOW_SPDY,
-              OriginAttributes(), connectionInfo);
+              originAttributes, connectionInfo);
           return;
         }
 
         AltSvcMapping::ProcessHeader(altSvc, scheme, originHost, originPort,
                                      userName, privateBrowsing, callbacks,
                                      proxyInfo, caps & NS_HTTP_DISALLOW_SPDY,
-                                     OriginAttributes(), connectionInfo);
+                                     originAttributes, connectionInfo);
       };
 
   if (NS_IsMainThread()) {
@@ -981,7 +1589,15 @@ TRRServiceChannel::OnStartRequest(nsIRequest* request) {
     mStatus = status;
   }
 
+  if (mCachePump && request == mCachePump) {
+    StoreAfterOnStartRequestBegun(true);
+    return CallOnStartRequest();
+  }
+
   MOZ_ASSERT(request == mTransactionPump, "Unexpected request");
+  if (mUseHttpCache) {
+    CACHE_PHASE("response");
+  }
 
   StoreAfterOnStartRequestBegun(true);
   if (mTransaction) {
@@ -1016,8 +1632,10 @@ TRRServiceChannel::OnStartRequest(nsIRequest* request) {
         ProcessAltService(connInfo);
       }
 
-      if (httpStatus == 300 || httpStatus == 301 || httpStatus == 302 ||
-          httpStatus == 303 || httpStatus == 307 || httpStatus == 308) {
+      bool isRedirect = httpStatus == 300 || httpStatus == 301 ||
+                        httpStatus == 302 || httpStatus == 303 ||
+                        httpStatus == 307 || httpStatus == 308;
+      if (isRedirect && LoadIsTRRServiceChannel()) {
         nsresult rv = SyncProcessRedirection(httpStatus);
         if (NS_SUCCEEDED(rv)) {
           return rv;
@@ -1026,6 +1644,16 @@ TRRServiceChannel::OnStartRequest(nsIRequest* request) {
         mStatus = rv;
         DoNotifyListener();
         return rv;
+      }
+      if (isRedirect && !mResponseHead->HasHeader(nsHttp::Set_Cookie) &&
+          NS_SUCCEEDED(SyncProcessRedirection(httpStatus))) {
+        return NS_OK;
+      }
+      if (httpStatus == 304 && mDidRevalidate && mCacheEntry &&
+          mCachedResponseHead &&
+          NS_SUCCEEDED(ProcessNotModified())) {
+        mServeCacheAfterTransaction = true;
+        return NS_OK;
       }
     } else {
       NS_WARNING("No response head in OnStartRequest");
@@ -1038,7 +1666,11 @@ TRRServiceChannel::OnStartRequest(nsIRequest* request) {
     return NS_OK;
   }
 
-  return CallOnStartRequest();
+  nsresult rv = CallOnStartRequest();
+  if (NS_SUCCEEDED(rv) && !mCanceled && NS_SUCCEEDED(mStatus)) {
+    MaybeStoreResponse();
+  }
+  return rv;
 }
 
 nsresult TRRServiceChannel::SyncProcessRedirection(uint32_t aHttpStatus) {
@@ -1061,7 +1693,8 @@ nsresult TRRServiceChannel::SyncProcessRedirection(uint32_t aHttpStatus) {
        uint32_t(mRedirectionLimit)));
 
   nsCOMPtr<nsIURI> redirectURI;
-  nsresult rv = NS_NewURI(getter_AddRefs(redirectURI), location);
+  nsresult rv =
+      NS_NewURI(getter_AddRefs(redirectURI), location, nullptr, mURI);
 
   if (NS_FAILED(rv)) {
     LOG(("Invalid URI for redirect: Location: %s\n", location.get()));
@@ -1075,8 +1708,12 @@ nsresult TRRServiceChannel::SyncProcessRedirection(uint32_t aHttpStatus) {
   bool rewriteToGET =
       ShouldRewriteRedirectToGET(aHttpStatus, mRequestHead.ParsedMethod());
 
-  // Let's not rewrite the method to GET for TRR requests.
-  if (rewriteToGET) {
+  bool isTRR = LoadIsTRRServiceChannel();
+  if (rewriteToGET &&
+      (isTRR || mRequestHead.ParsedMethod() != nsHttpRequestHead::kMethod_Get)) {
+    return NS_ERROR_FAILURE;
+  }
+  if (!isTRR && !NS_SecurityCompareURIs(mURI, redirectURI, false)) {
     return NS_ERROR_FAILURE;
   }
 
@@ -1095,9 +1732,14 @@ nsresult TRRServiceChannel::SyncProcessRedirection(uint32_t aHttpStatus) {
   nsCOMPtr<nsIChannel> newChannel;
   nsCOMPtr<nsILoadInfo> redirectLoadInfo =
       static_cast<TRRLoadInfo*>(mLoadInfo.get())->Clone();
-  rv = gHttpHandler->CreateTRRServiceChannel(redirectURI, nullptr, 0, nullptr,
-                                             redirectLoadInfo,
-                                             getter_AddRefs(newChannel));
+  if (isTRR) {
+    rv = gHttpHandler->CreateTRRServiceChannel(redirectURI, nullptr, 0,
+                                               nullptr, redirectLoadInfo,
+                                               getter_AddRefs(newChannel));
+  } else {
+    rv = gHttpHandler->CreateOffMainThreadChannel(
+        redirectURI, mProxyInfo, redirectLoadInfo, getter_AddRefs(newChannel));
+  }
   if (NS_FAILED(rv)) {
     return rv;
   }
@@ -1108,12 +1750,45 @@ nsresult TRRServiceChannel::SyncProcessRedirection(uint32_t aHttpStatus) {
     return rv;
   }
 
+  if (!isTRR) {
+    nsCOMPtr<nsIHttpChannel> httpChannel = do_QueryInterface(newChannel);
+    for (const nsLiteralCString& header :
+         {"Referer"_ns, "Sec-Fetch-Dest"_ns, "Sec-Fetch-Mode"_ns,
+          "Sec-Fetch-Site"_ns}) {
+      nsAutoCString value;
+      if (NS_SUCCEEDED(GetRequestHeader(header, value))) {
+        (void)httpChannel->SetRequestHeader(header, value, false);
+      }
+    }
+
+    if (mUseHttpCache) {
+      if (RefPtr<TRRServiceChannel> next = do_QueryObject(newChannel)) {
+        next->UseHttpCache(mCacheOriginAttributes);
+      }
+    }
+
+    nsCOMPtr<nsIChannelEventSink> sink;
+    NS_QueryNotificationCallbacks(this, sink);
+    if (sink) {
+      RefPtr<SynchronousRedirectVerdict> verdict =
+          new SynchronousRedirectVerdict();
+      if (NS_FAILED(sink->AsyncOnChannelRedirect(this, newChannel,
+                                                 redirectFlags, verdict)) ||
+          !verdict->Allowed()) {
+        return NS_ERROR_FAILURE;
+      }
+    }
+  }
+
   // Make sure to do this after we received redirect veto answer,
   // i.e. after all sinks had been notified
   newChannel->SetOriginalURI(mOriginalURI);
 
   rv = newChannel->AsyncOpen(mListener);
   LOG(("  new channel AsyncOpen returned %" PRIX32, static_cast<uint32_t>(rv)));
+  if (NS_FAILED(rv) && !isTRR) {
+    return rv;
+  }
 
   // close down this channel
   Cancel(NS_BINDING_REDIRECTED);
@@ -1177,6 +1852,11 @@ TRRServiceChannel::OnDataAvailable(nsIRequest* request, nsIInputStream* input,
 
   // don't send out OnDataAvailable notifications if we've been canceled.
   if (mCanceled) return mStatus;
+
+  if (mServeCacheAfterTransaction && request != mCachePump) {
+    uint32_t read = 0;
+    return input->ReadSegments(NS_DiscardSegment, nullptr, count, &read);
+  }
 
   MOZ_ASSERT(mResponseHead, "No response head in ODA!!");
 
@@ -1286,11 +1966,55 @@ TRRServiceChannel::OnStopRequest(nsIRequest* request, nsresult status) {
 
   if (mCanceled || NS_FAILED(mStatus)) status = mStatus;
 
-  mTransactionTimings = mTransaction->Timings();
-  mRequestSize = mTransaction->GetRequestSize();
-  mTransferSize = mTransaction->GetTransferSize();
-  mTransaction = nullptr;
-  mTransactionPump = nullptr;
+  bool fromCache = mCachePump && request == mCachePump;
+  if (mUseHttpCache) {
+    CACHE_PHASE(fromCache ? "stop-cache" : "stop-network");
+  }
+  if (fromCache) {
+    mCachePump = nullptr;
+  } else {
+    mTransactionTimings = mTransaction->Timings();
+    mRequestSize = mTransaction->GetRequestSize();
+    mTransferSize = mTransaction->GetTransferSize();
+    bool complete = mTransaction->ResponseIsComplete();
+    mTransaction = nullptr;
+    mTransactionPump = nullptr;
+
+    if (mServeCacheAfterTransaction) {
+      mServeCacheAfterTransaction = false;
+      if (NS_SUCCEEDED(status)) {
+        bool delivered = false;
+        nsresult rv = ReadFromCache(&delivered);
+        if (NS_SUCCEEDED(rv) && !delivered) {
+          return NS_OK;
+        }
+        if (NS_FAILED(rv)) {
+          status = rv;
+        } else if (mCanceled || NS_FAILED(mStatus)) {
+          status = mStatus;
+        }
+      }
+      if (!LoadOnStartRequestCalled()) {
+        mStatus = status;
+        (void)CallOnStartRequest();
+      }
+    }
+
+    if (mStoringResponse && mCacheEntry) {
+      if (NS_FAILED(status)) {
+        mCacheEntry->AsyncDoom(nullptr);
+      } else if (complete) {
+        mCacheEntry->SetMetaDataElement("strongly-framed", "1");
+      }
+    } else if (mCacheEntry && mCacheEntryIsNew) {
+      mCacheEntry->AsyncDoom(nullptr);
+    }
+  }
+  if (mCacheInputStream) {
+    mCacheInputStream->Close();
+    mCacheInputStream = nullptr;
+  }
+  mCacheEntry = nullptr;
 
   if (mListener) {
     LOG(("TRRServiceChannel %p calling OnStopRequest\n", this));

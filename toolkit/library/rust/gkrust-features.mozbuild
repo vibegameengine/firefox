@@ -71,6 +71,9 @@ if CONFIG["MOZ_CRASHREPORTER"]:
 if CONFIG["MOZ_WEBMIDI_MIDIR_IMPL"]:
     gkrust_features += ["webmidi_midir_impl"]
 
+if CONFIG["MOZ_BUILD_APP"] not in ("mobile/android", "vge/bedrock"):
+    gkrust_features += ["uniffi_components"]
+
 if CONFIG["MOZ_UNIFFI_FIXTURES"]:
     gkrust_features += ["uniffi_fixtures"]
 

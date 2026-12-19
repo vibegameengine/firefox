@@ -18,18 +18,8 @@ enum class GPUIndexFormat : uint8_t;
 struct GPURenderPassDescriptor;
 template <typename T>
 class Sequence;
-namespace binding_detail {
-template <typename T>
-class AutoSequence;
-}  // namespace binding_detail
 }  // namespace dom
 namespace webgpu {
-namespace ffi {
-struct WGPURecordedRenderPass;
-}  // namespace ffi
-
-RawId BeginFfiRenderPass(ffi::WGPUClient* aClient, RawId aEncoderId,
-                         const dom::GPURenderPassDescriptor& aDesc);
 
 class BindGroup;
 class Buffer;
@@ -46,13 +36,12 @@ class RenderPassEncoder final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(RenderPassEncoder)
   GPU_DECL_JS_WRAP(RenderPassEncoder)
 
-  RenderPassEncoder(CommandEncoder* const aParent, RawId aId);
+  RenderPassEncoder(CommandEncoder* const aParent,
+                    WGPURenderPassEncoderImpl* aHandle);
 
  protected:
   virtual ~RenderPassEncoder();
 
-  // The canvas contexts of any canvas textures used in bind groups of this
-  // render pass.
   CanvasContextArray mUsedCanvasContexts;
   nsTArray<RefPtr<ExternalTexture>> mExternalTextures;
 
@@ -69,7 +58,6 @@ class RenderPassEncoder final : public nsWrapperCache,
                     const dom::Uint32Array& aDynamicOffsetsData,
                     uint64_t aDynamicOffsetsDataStart,
                     uint64_t aDynamicOffsetsDataLength, ErrorResult& aRv);
-  // render encoder base
   void SetPipeline(const RenderPipeline& aPipeline);
   void SetIndexBuffer(const Buffer& aBuffer,
                       const dom::GPUIndexFormat& aIndexFormat, uint64_t aOffset,
@@ -84,7 +72,6 @@ class RenderPassEncoder final : public nsWrapperCache,
   void DrawIndirect(const Buffer& aIndirectBuffer, uint64_t aIndirectOffset);
   void DrawIndexedIndirect(const Buffer& aIndirectBuffer,
                            uint64_t aIndirectOffset);
-  // self
   void SetViewport(float x, float y, float width, float height, float minDepth,
                    float maxDepth);
   void SetScissorRect(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
@@ -103,11 +90,14 @@ class RenderPassEncoder final : public nsWrapperCache,
 
   void End();
 
-  // helpers not defined by WebGPU
   mozilla::Span<const WeakPtr<CanvasContext>> GetCanvasContexts() const {
     return mUsedCanvasContexts;
   }
 };
+
+inline size_t BindingJSObjectMallocBytes(RenderPassEncoder*) {
+  return 2048;
+}
 
 }  // namespace webgpu
 }  // namespace mozilla

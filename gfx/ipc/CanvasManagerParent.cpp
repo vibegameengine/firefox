@@ -211,16 +211,9 @@ mozilla::ipc::IPCResult CanvasManagerParent::RecvGetSnapshot(
     if (aOwnerId.isNothing()) {
       return IPC_FAIL(this, "invalid OwnerId");
     }
-    if (aCommandEncoderId.isNothing()) {
-      return IPC_FAIL(this, "invalid CommandEncoderId");
-    }
-    if (aCommandBufferId.isNothing()) {
-      return IPC_FAIL(this, "invalid CommandBufferId");
-    }
     uint32_t stride = 0;
     mozilla::ipc::IPCResult rv = webgpu->GetFrontBufferSnapshot(
-        this, *aOwnerId, *aCommandEncoderId, *aCommandBufferId, buffer.shmem,
-        size, stride);
+        this, *aOwnerId, buffer.shmem, size, stride);
     if (!rv) {
       return rv;
     }

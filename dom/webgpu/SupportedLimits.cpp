@@ -5,6 +5,7 @@
 #include "SupportedLimits.h"
 
 #include "Adapter.h"
+#include "dawn/webgpu.h"
 #include "mozilla/dom/WebGPUBinding.h"
 
 namespace mozilla::webgpu {
@@ -13,197 +14,229 @@ GPU_IMPL_CYCLE_COLLECTION(SupportedLimits, mParent)
 GPU_IMPL_JS_WRAP(SupportedLimits)
 
 SupportedLimits::SupportedLimits(Adapter* const aParent,
-                                 const ffi::WGPULimits& aLimits)
-    : ChildOf(aParent), mFfi(std::make_unique<ffi::WGPULimits>(aLimits)) {}
+                                 const WGPULimits& aLimits)
+    : ChildOf(aParent), mFfi(std::make_unique<WGPULimits>(aLimits)) {}
 
 SupportedLimits::~SupportedLimits() = default;
 
-uint64_t GetLimit(const ffi::WGPULimits& limits, const Limit limit) {
+uint64_t GetLimit(const WGPULimits& limits, const Limit limit) {
   switch (limit) {
     case Limit::MaxTextureDimension1D:
-      return limits.max_texture_dimension_1d;
+      return limits.maxTextureDimension1D;
     case Limit::MaxTextureDimension2D:
-      return limits.max_texture_dimension_2d;
+      return limits.maxTextureDimension2D;
     case Limit::MaxTextureDimension3D:
-      return limits.max_texture_dimension_3d;
+      return limits.maxTextureDimension3D;
     case Limit::MaxTextureArrayLayers:
-      return limits.max_texture_array_layers;
+      return limits.maxTextureArrayLayers;
     case Limit::MaxBindGroups:
-      return limits.max_bind_groups;
+      return limits.maxBindGroups;
     case Limit::MaxBindGroupsPlusVertexBuffers:
-      return limits.max_bind_groups_plus_vertex_buffers;
+      return limits.maxBindGroupsPlusVertexBuffers;
     case Limit::MaxBindingsPerBindGroup:
-      return limits.max_bindings_per_bind_group;
+      return limits.maxBindingsPerBindGroup;
     case Limit::MaxDynamicUniformBuffersPerPipelineLayout:
-      return limits.max_dynamic_uniform_buffers_per_pipeline_layout;
+      return limits.maxDynamicUniformBuffersPerPipelineLayout;
     case Limit::MaxDynamicStorageBuffersPerPipelineLayout:
-      return limits.max_dynamic_storage_buffers_per_pipeline_layout;
+      return limits.maxDynamicStorageBuffersPerPipelineLayout;
     case Limit::MaxSampledTexturesPerShaderStage:
-      return limits.max_sampled_textures_per_shader_stage;
+      return limits.maxSampledTexturesPerShaderStage;
     case Limit::MaxSamplersPerShaderStage:
-      return limits.max_samplers_per_shader_stage;
+      return limits.maxSamplersPerShaderStage;
     case Limit::MaxStorageBuffersPerShaderStage:
-      return limits.max_storage_buffers_per_shader_stage;
+      return limits.maxStorageBuffersPerShaderStage;
     case Limit::MaxStorageBuffersInVertexStage:
-      return limits.max_storage_buffers_in_vertex_stage;
+      return limits.maxStorageBuffersPerShaderStage;
     case Limit::MaxStorageBuffersInFragmentStage:
-      return limits.max_storage_buffers_in_fragment_stage;
+      return limits.maxStorageBuffersPerShaderStage;
     case Limit::MaxStorageTexturesPerShaderStage:
-      return limits.max_storage_textures_per_shader_stage;
+      return limits.maxStorageTexturesPerShaderStage;
     case Limit::MaxStorageTexturesInVertexStage:
-      return limits.max_storage_textures_in_vertex_stage;
+      return limits.maxStorageTexturesPerShaderStage;
     case Limit::MaxStorageTexturesInFragmentStage:
-      return limits.max_storage_textures_in_fragment_stage;
+      return limits.maxStorageTexturesPerShaderStage;
     case Limit::MaxUniformBuffersPerShaderStage:
-      return limits.max_uniform_buffers_per_shader_stage;
+      return limits.maxUniformBuffersPerShaderStage;
     case Limit::MaxUniformBufferBindingSize:
-      return limits.max_uniform_buffer_binding_size;
+      return limits.maxUniformBufferBindingSize;
     case Limit::MaxStorageBufferBindingSize:
-      return limits.max_storage_buffer_binding_size;
+      return limits.maxStorageBufferBindingSize;
     case Limit::MinUniformBufferOffsetAlignment:
-      return limits.min_uniform_buffer_offset_alignment;
+      return limits.minUniformBufferOffsetAlignment;
     case Limit::MinStorageBufferOffsetAlignment:
-      return limits.min_storage_buffer_offset_alignment;
+      return limits.minStorageBufferOffsetAlignment;
     case Limit::MaxVertexBuffers:
-      return limits.max_vertex_buffers;
+      return limits.maxVertexBuffers;
     case Limit::MaxBufferSize:
-      return limits.max_buffer_size;
+      return limits.maxBufferSize;
     case Limit::MaxVertexAttributes:
-      return limits.max_vertex_attributes;
+      return limits.maxVertexAttributes;
     case Limit::MaxVertexBufferArrayStride:
-      return limits.max_vertex_buffer_array_stride;
+      return limits.maxVertexBufferArrayStride;
     case Limit::MaxInterStageShaderVariables:
-      return limits.max_inter_stage_shader_variables;
+      return limits.maxInterStageShaderVariables;
     case Limit::MaxColorAttachments:
-      return limits.max_color_attachments;
+      return limits.maxColorAttachments;
     case Limit::MaxColorAttachmentBytesPerSample:
-      return limits.max_color_attachment_bytes_per_sample;
+      return limits.maxColorAttachmentBytesPerSample;
     case Limit::MaxComputeWorkgroupStorageSize:
-      return limits.max_compute_workgroup_storage_size;
+      return limits.maxComputeWorkgroupStorageSize;
     case Limit::MaxComputeInvocationsPerWorkgroup:
-      return limits.max_compute_invocations_per_workgroup;
+      return limits.maxComputeInvocationsPerWorkgroup;
     case Limit::MaxComputeWorkgroupSizeX:
-      return limits.max_compute_workgroup_size_x;
+      return limits.maxComputeWorkgroupSizeX;
     case Limit::MaxComputeWorkgroupSizeY:
-      return limits.max_compute_workgroup_size_y;
+      return limits.maxComputeWorkgroupSizeY;
     case Limit::MaxComputeWorkgroupSizeZ:
-      return limits.max_compute_workgroup_size_z;
+      return limits.maxComputeWorkgroupSizeZ;
     case Limit::MaxComputeWorkgroupsPerDimension:
-      return limits.max_compute_workgroups_per_dimension;
+      return limits.maxComputeWorkgroupsPerDimension;
   }
   MOZ_CRASH("Bad Limit");
 }
 
-void SetLimit(ffi::WGPULimits* const limits, const Limit limit,
+void SetLimit(WGPULimits* const limits, const Limit limit,
               const uint64_t val) {
   switch (limit) {
     case Limit::MaxTextureDimension1D:
-      limits->max_texture_dimension_1d = val;
+      limits->maxTextureDimension1D = val;
       return;
     case Limit::MaxTextureDimension2D:
-      limits->max_texture_dimension_2d = val;
+      limits->maxTextureDimension2D = val;
       return;
     case Limit::MaxTextureDimension3D:
-      limits->max_texture_dimension_3d = val;
+      limits->maxTextureDimension3D = val;
       return;
     case Limit::MaxTextureArrayLayers:
-      limits->max_texture_array_layers = val;
+      limits->maxTextureArrayLayers = val;
       return;
     case Limit::MaxBindGroups:
-      limits->max_bind_groups = val;
+      limits->maxBindGroups = val;
       return;
     case Limit::MaxBindGroupsPlusVertexBuffers:
-      limits->max_bind_groups_plus_vertex_buffers = val;
+      limits->maxBindGroupsPlusVertexBuffers = val;
       return;
     case Limit::MaxBindingsPerBindGroup:
-      limits->max_bindings_per_bind_group = val;
+      limits->maxBindingsPerBindGroup = val;
       return;
     case Limit::MaxDynamicUniformBuffersPerPipelineLayout:
-      limits->max_dynamic_uniform_buffers_per_pipeline_layout = val;
+      limits->maxDynamicUniformBuffersPerPipelineLayout = val;
       return;
     case Limit::MaxDynamicStorageBuffersPerPipelineLayout:
-      limits->max_dynamic_storage_buffers_per_pipeline_layout = val;
+      limits->maxDynamicStorageBuffersPerPipelineLayout = val;
       return;
     case Limit::MaxSampledTexturesPerShaderStage:
-      limits->max_sampled_textures_per_shader_stage = val;
+      limits->maxSampledTexturesPerShaderStage = val;
       return;
     case Limit::MaxSamplersPerShaderStage:
-      limits->max_samplers_per_shader_stage = val;
+      limits->maxSamplersPerShaderStage = val;
       return;
     case Limit::MaxStorageBuffersPerShaderStage:
-      limits->max_storage_buffers_per_shader_stage = val;
+      limits->maxStorageBuffersPerShaderStage = val;
       return;
     case Limit::MaxStorageBuffersInVertexStage:
-      limits->max_storage_buffers_in_vertex_stage = val;
       return;
     case Limit::MaxStorageBuffersInFragmentStage:
-      limits->max_storage_buffers_in_fragment_stage = val;
       return;
     case Limit::MaxStorageTexturesPerShaderStage:
-      limits->max_storage_textures_per_shader_stage = val;
+      limits->maxStorageTexturesPerShaderStage = val;
       return;
     case Limit::MaxStorageTexturesInVertexStage:
-      limits->max_storage_textures_in_vertex_stage = val;
       return;
     case Limit::MaxStorageTexturesInFragmentStage:
-      limits->max_storage_textures_in_fragment_stage = val;
       return;
     case Limit::MaxUniformBuffersPerShaderStage:
-      limits->max_uniform_buffers_per_shader_stage = val;
+      limits->maxUniformBuffersPerShaderStage = val;
       return;
     case Limit::MaxUniformBufferBindingSize:
-      limits->max_uniform_buffer_binding_size = val;
+      limits->maxUniformBufferBindingSize = val;
       return;
     case Limit::MaxStorageBufferBindingSize:
-      limits->max_storage_buffer_binding_size = val;
+      limits->maxStorageBufferBindingSize = val;
       return;
     case Limit::MinUniformBufferOffsetAlignment:
-      limits->min_uniform_buffer_offset_alignment = val;
+      limits->minUniformBufferOffsetAlignment = val;
       return;
     case Limit::MinStorageBufferOffsetAlignment:
-      limits->min_storage_buffer_offset_alignment = val;
+      limits->minStorageBufferOffsetAlignment = val;
       return;
     case Limit::MaxVertexBuffers:
-      limits->max_vertex_buffers = val;
+      limits->maxVertexBuffers = val;
       return;
     case Limit::MaxBufferSize:
-      limits->max_buffer_size = val;
+      limits->maxBufferSize = val;
       return;
     case Limit::MaxVertexAttributes:
-      limits->max_vertex_attributes = val;
+      limits->maxVertexAttributes = val;
       return;
     case Limit::MaxVertexBufferArrayStride:
-      limits->max_vertex_buffer_array_stride = val;
+      limits->maxVertexBufferArrayStride = val;
       return;
     case Limit::MaxInterStageShaderVariables:
-      limits->max_inter_stage_shader_variables = val;
+      limits->maxInterStageShaderVariables = val;
       return;
     case Limit::MaxColorAttachments:
-      limits->max_color_attachments = val;
+      limits->maxColorAttachments = val;
       return;
     case Limit::MaxColorAttachmentBytesPerSample:
-      limits->max_color_attachment_bytes_per_sample = val;
+      limits->maxColorAttachmentBytesPerSample = val;
       return;
     case Limit::MaxComputeWorkgroupStorageSize:
-      limits->max_compute_workgroup_storage_size = val;
+      limits->maxComputeWorkgroupStorageSize = val;
       return;
     case Limit::MaxComputeInvocationsPerWorkgroup:
-      limits->max_compute_invocations_per_workgroup = val;
+      limits->maxComputeInvocationsPerWorkgroup = val;
       return;
     case Limit::MaxComputeWorkgroupSizeX:
-      limits->max_compute_workgroup_size_x = val;
+      limits->maxComputeWorkgroupSizeX = val;
       return;
     case Limit::MaxComputeWorkgroupSizeY:
-      limits->max_compute_workgroup_size_y = val;
+      limits->maxComputeWorkgroupSizeY = val;
       return;
     case Limit::MaxComputeWorkgroupSizeZ:
-      limits->max_compute_workgroup_size_z = val;
+      limits->maxComputeWorkgroupSizeZ = val;
       return;
     case Limit::MaxComputeWorkgroupsPerDimension:
-      limits->max_compute_workgroups_per_dimension = val;
+      limits->maxComputeWorkgroupsPerDimension = val;
       return;
   }
   MOZ_CRASH("Bad Limit");
+}
+
+WGPULimits DefaultLimits() {
+  WGPULimits limits = WGPU_LIMITS_INIT;
+  limits.maxTextureDimension1D = 8192;
+  limits.maxTextureDimension2D = 8192;
+  limits.maxTextureDimension3D = 2048;
+  limits.maxTextureArrayLayers = 256;
+  limits.maxBindGroups = 4;
+  limits.maxBindGroupsPlusVertexBuffers = 24;
+  limits.maxBindingsPerBindGroup = 1000;
+  limits.maxDynamicUniformBuffersPerPipelineLayout = 8;
+  limits.maxDynamicStorageBuffersPerPipelineLayout = 4;
+  limits.maxSampledTexturesPerShaderStage = 16;
+  limits.maxSamplersPerShaderStage = 16;
+  limits.maxStorageBuffersPerShaderStage = 8;
+  limits.maxStorageTexturesPerShaderStage = 4;
+  limits.maxUniformBuffersPerShaderStage = 12;
+  limits.maxUniformBufferBindingSize = 65536;
+  limits.maxStorageBufferBindingSize = 128ull * 1024 * 1024;
+  limits.minUniformBufferOffsetAlignment = 256;
+  limits.minStorageBufferOffsetAlignment = 256;
+  limits.maxVertexBuffers = 8;
+  limits.maxBufferSize = 256ull * 1024 * 1024;
+  limits.maxVertexAttributes = 16;
+  limits.maxVertexBufferArrayStride = 2048;
+  limits.maxInterStageShaderVariables = 16;
+  limits.maxColorAttachments = 8;
+  limits.maxColorAttachmentBytesPerSample = 32;
+  limits.maxComputeWorkgroupStorageSize = 16384;
+  limits.maxComputeInvocationsPerWorkgroup = 256;
+  limits.maxComputeWorkgroupSizeX = 256;
+  limits.maxComputeWorkgroupSizeY = 256;
+  limits.maxComputeWorkgroupSizeZ = 64;
+  limits.maxComputeWorkgroupsPerDimension = 65535;
+  return limits;
 }
 
 }  // namespace mozilla::webgpu

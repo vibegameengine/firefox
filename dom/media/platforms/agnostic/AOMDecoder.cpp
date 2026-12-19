@@ -329,6 +329,9 @@ bool AOMDecoder::IsMainProfile(const MediaByteBuffer* aBox) {
 
 /* static */
 bool AOMDecoder::IsKeyframe(Span<const uint8_t> aBuffer) {
+  if (!IsGkCodecsAvailable()) {
+    return false;
+  }
   aom_codec_stream_info_t info;
   PodZero(&info);
 
@@ -345,6 +348,9 @@ bool AOMDecoder::IsKeyframe(Span<const uint8_t> aBuffer) {
 
 /* static */
 gfx::IntSize AOMDecoder::GetFrameSize(Span<const uint8_t> aBuffer) {
+  if (!IsGkCodecsAvailable()) {
+    return gfx::IntSize(0, 0);
+  }
   aom_codec_stream_info_t info;
   PodZero(&info);
 

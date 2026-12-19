@@ -6,11 +6,35 @@
 #define GPU_OBJECT_MODEL_H_
 
 #include "mozilla/webgpu/WebGPUTypes.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
+#include <functional>
+
 #include "nsString.h"
 #include "nsWrapperCache.h"
 
 class nsIGlobalObject;
+
+struct WGPUAdapterImpl;
+struct WGPUBindGroupImpl;
+struct WGPUBindGroupLayoutImpl;
+struct WGPUBufferImpl;
+struct WGPUCommandBufferImpl;
+struct WGPUCommandEncoderImpl;
+struct WGPUComputePassEncoderImpl;
+struct WGPUComputePipelineImpl;
+struct WGPUDeviceImpl;
+struct WGPUExternalTextureImpl;
+struct WGPUInstanceImpl;
+struct WGPUPipelineLayoutImpl;
+struct WGPUQuerySetImpl;
+struct WGPUQueueImpl;
+struct WGPURenderBundleImpl;
+struct WGPURenderBundleEncoderImpl;
+struct WGPURenderPassEncoderImpl;
+struct WGPURenderPipelineImpl;
+struct WGPUSamplerImpl;
+struct WGPUShaderModuleImpl;
+struct WGPUTextureImpl;
+struct WGPUTextureViewImpl;
 
 namespace mozilla::webgpu {
 class WebGPUChild;
@@ -27,37 +51,49 @@ class ChildOf {
   nsIGlobalObject* GetParentObject() const;
 };
 
-/// This class is used to interface with the WebGPUChild IPDL actor.
-///
-/// WebGPU DOM objects that have equivalents in wgpu-core need to
-/// communicate with the parent actor and should inherit from this class.
-///
-/// It provides access to the WebGPUChild, rust Client, object ID,
-/// and automatically sends a drop message on object destruction.
 class ObjectBase {
  protected:
   virtual ~ObjectBase();
 
  public:
-  ObjectBase(WebGPUChild* const aChild, RawId aId,
-             void (*aDropFnPtr)(const struct ffi::WGPUClient* aClient,
-                                RawId aId));
+  template <typename Handle>
+  ObjectBase(WebGPUChild* const aChild, Handle aHandle,
+             void (*aRelease)(Handle))
+      : ObjectBase(aChild) {
+    SetHandle(aHandle, aRelease);
+  }
+
+  explicit ObjectBase(WebGPUChild* const aChild);
 
   void GetLabel(nsAString& aValue) const;
   void SetLabel(const nsAString& aLabel);
-
   auto CLabel() const { return NS_ConvertUTF16toUTF8(mLabel); }
 
   WebGPUChild* GetChild() const;
-  ffi::WGPUClient* GetClient() const;
-  RawId GetId() const { return mId; };
+
+  template <typename Handle>
+  Handle GetHandle() const {
+    return static_cast<Handle>(mHandle);
+  }
+
+ protected:
+  template <typename Handle>
+  void SetHandle(Handle aHandle, void (*aRelease)(Handle)) {
+    ReleaseHandle();
+    mHandle = aHandle;
+    mReleaseFunction = reinterpret_cast<void (*)()>(aRelease);
+    mReleaseThunk = [](void (*aFunction)(), void* aRaw) {
+      reinterpret_cast<void (*)(Handle)>(aFunction)(static_cast<Handle>(aRaw));
+    };
+  }
+
+  void ReleaseHandle();
 
  private:
   RefPtr<WebGPUChild> mChild;
-  RawId mId;
-  void (*mDropFnPtr)(const struct ffi::WGPUClient* aClient, RawId aId);
-
-  // Object label, initialized from GPUObjectDescriptorBase.label.
+  void* mHandle = nullptr;
+  void (*mReleaseFunction)() = nullptr;
+  void (*mReleaseThunk)(void (*)(), void*) = nullptr;
   nsString mLabel;
 };
 

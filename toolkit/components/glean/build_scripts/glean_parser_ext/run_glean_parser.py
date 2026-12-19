@@ -283,13 +283,67 @@ def main(cpp_fd, *args):
     return get_deps()
 
 
+SLIM_GLEAN_CATEGORIES = {
+    "wr",
+    "netwerk",
+    "networking",
+    "data_storage",
+    "gecko_trace",
+    "fog",
+    "fog_ipc",
+    "glean",
+    "tags",
+    "pings",
+}
+
+
+def _strip_slim_flag(args):
+    args = list(args)
+    slim = "--slim-glean" in args
+    if slim:
+        args.remove("--slim-glean")
+    return tuple(args), slim
+
+
+def _filter_slim_objs(all_objs):
+    kept = {}
+    seen_types = set()
+    seen_labeled_types = set()
+    for cat, metrics_map in all_objs.items():
+        if cat.replace(".", "_") in SLIM_GLEAN_CATEGORIES:
+            kept[cat] = metrics_map
+            if cat not in ("tags", "pings"):
+                for m in metrics_map.values():
+                    seen_types.add(m.type)
+                    if getattr(m, "labeled", False):
+                        seen_labeled_types.add(m.type)
+    # Keep 1 representative metric per unused type so rust.jinja2 emits every
+    # required *_MAP and labeled_* helper referenced by firefox-on-glean FFI.
+    for cat, metrics_map in all_objs.items():
+        if cat.replace(".", "_") in SLIM_GLEAN_CATEGORIES or cat in ("tags", "pings"):
+            continue
+        for name, m in metrics_map.items():
+            is_labeled = getattr(m, "labeled", False)
+            need = (m.type not in seen_types) or (
+                is_labeled and m.type not in seen_labeled_types
+            )
+            if need:
+                seen_types.add(m.type)
+                if is_labeled:
+                    seen_labeled_types.add(m.type)
+                kept.setdefault(cat, {})[name] = m
+    return kept
+
+
 def js_metrics(js_cpp_fd, *args):
     def open_output(filename):
         return FileAvoidWrite(os.path.join(os.path.dirname(js_cpp_fd.name), filename))
 
     js_h_path = args[-1]
-    args = args[:-1]
+    args, slim = _strip_slim_flag(args[:-1])
     all_objs, options = parse(args)
+    if slim:
+        all_objs = _filter_slim_objs(all_objs)
 
     with open_output(js_h_path) as js_fd:
         js.output_js(all_objs, js_fd, js_cpp_fd, options)
@@ -298,7 +352,10 @@ def js_metrics(js_cpp_fd, *args):
 
 
 def rust_metrics(rust_fd, *args):
+    args, slim = _strip_slim_flag(args)
     all_objs, options = parse(args)
+    if slim:
+        all_objs = _filter_slim_objs(all_objs)
 
     # We only need this info if we're dealing with pings.
     ping_names_by_app_id = {}

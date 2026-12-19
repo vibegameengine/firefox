@@ -47,11 +47,14 @@
 #include "mozilla/media/MediaTaskUtils.h"
 #include "nsAppDirectoryServiceDefs.h"
 #include "nsArray.h"
+#include "nsContentPermissionHelper.h"
 #include "nsContentUtils.h"
 #include "nsGlobalWindowInner.h"
 #include "nsHashPropertyBag.h"
 #include "nsIEventTarget.h"
+#include "nsIMediaDevice.h"
 #include "nsIPermissionManager.h"
+#include "nsISimpleEnumerator.h"
 #include "nsIUUIDGenerator.h"
 #include "nsJSUtils.h"
 #include "nsNetCID.h"
@@ -157,6 +160,9 @@ using camera::CamerasAccessStatus;
 using dom::BFCacheStatus;
 using dom::CallerType;
 using dom::ConstrainDOMStringParameters;
+using dom::ContentPermissionRequestBase;
+using dom::ContentPermissionType;
+using dom::GetUserMediaRequestType;
 using dom::ConstrainDoubleRange;
 using dom::ConstrainLongRange;
 using dom::DisplayMediaStreamConstraints;
@@ -197,6 +203,185 @@ using media::Refcountable;
 // Whether main thread actions of MediaManager shutdown (except for clearing
 // of sSingleton) have completed.
 static bool sHasMainThreadShutdown;
+
+namespace {
+
+class GumContentPermissionRequest final : public ContentPermissionRequestBase {
+ public:
+  NS_DECL_ISUPPORTS_INHERITED
+  NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(GumContentPermissionRequest,
+                                           ContentPermissionRequestBase)
+
+  GumContentPermissionRequest(nsIPrincipal* aPrincipal,
+                              nsPIDOMWindowInner* aWindow,
+                              const nsAString& aCallID,
+                              nsTArray<nsCString>&& aPermTypes,
+                              nsTArray<RefPtr<nsIMediaDevice>>&& aDevices)
+      : ContentPermissionRequestBase(aPrincipal, aWindow, ""_ns,
+                                     aPermTypes[0]),
+        mCallID(aCallID),
+        mPermTypes(std::move(aPermTypes)),
+        mDevices(std::move(aDevices)) {}
+
+  NS_IMETHOD GetTypes(nsIArray** aTypes) override {
+    nsCOMPtr<nsIMutableArray> types = nsArray::Create();
+    nsTArray<nsString> emptyOptions;
+    for (const nsCString& pt : mPermTypes) {
+      RefPtr<ContentPermissionType> cpt =
+          new ContentPermissionType(pt, emptyOptions);
+      types->AppendElement(cpt);
+    }
+    types.forget(aTypes);
+    return NS_OK;
+  }
+
+  NS_IMETHOD Allow(JS::Handle<JS::Value>) override {
+    if (mResponded) {
+      return NS_OK;
+    }
+    mResponded = true;
+    nsCOMPtr<nsIMutableArray> allowed = nsArray::Create();
+    for (const RefPtr<nsIMediaDevice>& dev : mDevices) {
+      allowed->AppendElement(dev);
+    }
+    if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+      obs->NotifyObservers(allowed, "getUserMedia:response:allow",
+                           mCallID.get());
+    }
+    return NS_OK;
+  }
+
+  NS_IMETHOD Cancel() override {
+    if (mResponded) {
+      return NS_OK;
+    }
+    mResponded = true;
+    if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
+      obs->NotifyObservers(nullptr, "getUserMedia:response:deny",
+                           mCallID.get());
+    }
+    return NS_OK;
+  }
+
+ private:
+  ~GumContentPermissionRequest() = default;
+
+  nsString mCallID;
+  nsTArray<nsCString> mPermTypes;
+  nsTArray<RefPtr<nsIMediaDevice>> mDevices;
+  bool mResponded = false;
+};
+
+NS_IMPL_CYCLE_COLLECTION_INHERITED(GumContentPermissionRequest,
+                                   ContentPermissionRequestBase)
+NS_IMPL_ISUPPORTS_CYCLE_COLLECTION_INHERITED_0(GumContentPermissionRequest,
+                                               ContentPermissionRequestBase)
+
+void DispatchGUMRequest(GetUserMediaRequest* aReq) {
+  if (!aReq) {
+    return;
+  }
+  nsCOMPtr<nsIObserverService> obs = services::GetObserverService();
+  if (!obs) {
+    return;
+  }
+  nsCOMPtr<nsISimpleEnumerator> enumerator;
+  bool hasObservers = false;
+  if (NS_SUCCEEDED(obs->EnumerateObservers("getUserMedia:request",
+                                           getter_AddRefs(enumerator))) &&
+      enumerator && NS_SUCCEEDED(enumerator->HasMoreElements(&hasObservers)) &&
+      hasObservers) {
+    obs->NotifyObservers(aReq, "getUserMedia:request", nullptr);
+    return;
+  }
+
+  nsString callID;
+  aReq->GetCallID(callID);
+  auto* win = nsGlobalWindowInner::GetInnerWindowWithId(aReq->InnerWindowID());
+  nsTArray<RefPtr<nsIMediaDevice>> allDevices;
+  aReq->GetDevices(allDevices);
+
+  nsTArray<RefPtr<nsIMediaDevice>> selectedDevices;
+  nsTArray<nsCString> permTypes;
+
+  const GetUserMediaRequestType reqType = aReq->Type();
+  if (reqType == GetUserMediaRequestType::Selectaudiooutput) {
+    for (const RefPtr<nsIMediaDevice>& dev : allDevices) {
+      nsString devType;
+      if (dev && NS_SUCCEEDED(dev->GetType(devType)) &&
+          devType.EqualsLiteral("audiooutput")) {
+        selectedDevices.AppendElement(dev);
+        permTypes.AppendElement("speaker"_ns);
+        break;
+      }
+    }
+  } else if (reqType == GetUserMediaRequestType::Getusermedia) {
+    MediaStreamConstraints constraints;
+    aReq->GetConstraints(constraints);
+    const bool wantVideo = constraints.mVideo.IsMediaTrackConstraints() ||
+                           (constraints.mVideo.IsBoolean() &&
+                            constraints.mVideo.GetAsBoolean());
+    const bool wantAudio = constraints.mAudio.IsMediaTrackConstraints() ||
+                           (constraints.mAudio.IsBoolean() &&
+                            constraints.mAudio.GetAsBoolean());
+    const bool sharingScreen =
+        constraints.mVideo.IsMediaTrackConstraints() &&
+        constraints.mVideo.GetAsMediaTrackConstraints()
+            .mMediaSource.WasPassed() &&
+        !constraints.mVideo.GetAsMediaTrackConstraints()
+             .mMediaSource.Value()
+             .EqualsLiteral("camera");
+    const bool sharingAudio =
+        constraints.mAudio.IsMediaTrackConstraints() &&
+        constraints.mAudio.GetAsMediaTrackConstraints()
+            .mMediaSource.WasPassed() &&
+        !constraints.mAudio.GetAsMediaTrackConstraints()
+             .mMediaSource.Value()
+             .EqualsLiteral("microphone");
+
+    bool pickedVideo = false;
+    bool pickedAudio = false;
+    for (const RefPtr<nsIMediaDevice>& dev : allDevices) {
+      if (!dev) {
+        continue;
+      }
+      nsString devType;
+      nsString src;
+      if (NS_FAILED(dev->GetType(devType)) ||
+          NS_FAILED(dev->GetMediaSource(src))) {
+        continue;
+      }
+      if (!pickedVideo && wantVideo && devType.EqualsLiteral("videoinput") &&
+          (src.EqualsLiteral("camera") != sharingScreen)) {
+        selectedDevices.AppendElement(dev);
+        permTypes.AppendElement(sharingScreen ? "screen"_ns : "camera"_ns);
+        pickedVideo = true;
+      } else if (!pickedAudio && wantAudio &&
+                 devType.EqualsLiteral("audioinput") &&
+                 (src.EqualsLiteral("microphone") != sharingAudio)) {
+        selectedDevices.AppendElement(dev);
+        permTypes.AppendElement("microphone"_ns);
+        pickedAudio = true;
+      }
+    }
+  }
+
+  if (!win || !win->GetPrincipal() || selectedDevices.IsEmpty() ||
+      permTypes.IsEmpty()) {
+    obs->NotifyObservers(nullptr, "getUserMedia:response:deny", callID.get());
+    return;
+  }
+
+  RefPtr<GumContentPermissionRequest> permReq =
+      new GumContentPermissionRequest(win->GetPrincipal(), win, callID,
+                                      std::move(permTypes),
+                                      std::move(selectedDevices));
+  if (NS_FAILED(dom::nsContentPermissionUtils::AskPermission(permReq, win))) {
+    obs->NotifyObservers(nullptr, "getUserMedia:response:deny", callID.get());
+  }
+}
+
+}
 
 struct DeviceState {
   DeviceState(RefPtr<LocalMediaDevice> aDevice,
@@ -3409,9 +3594,7 @@ RefPtr<MediaManager::StreamPromise> MediaManager::GetUserMedia(
                 // request
                 self->mPendingGUMRequest.AppendElement(req.forget());
               } else {
-                nsCOMPtr<nsIObserverService> obs =
-                    services::GetObserverService();
-                obs->NotifyObservers(req, "getUserMedia:request", nullptr);
+                DispatchGUMRequest(req);
               }
             }
 #ifdef MOZ_WEBRTC
@@ -3636,9 +3819,7 @@ RefPtr<LocalDevicePromise> MediaManager::SelectAudioOutput(
                 // there is at least 1 pending gUM request
                 self->mPendingGUMRequest.AppendElement(req.forget());
               } else {
-                nsCOMPtr<nsIObserverService> obs =
-                    services::GetObserverService();
-                obs->NotifyObservers(req, "getUserMedia:request", nullptr);
+                DispatchGUMRequest(req);
               }
             }
             return p;
@@ -4010,10 +4191,9 @@ void MediaManager::Shutdown() {
 
 void MediaManager::SendPendingGUMRequest() {
   if (mPendingGUMRequest.Length() > 0) {
-    nsCOMPtr<nsIObserverService> obs = services::GetObserverService();
-    obs->NotifyObservers(mPendingGUMRequest[0], "getUserMedia:request",
-                         nullptr);
+    RefPtr<GetUserMediaRequest> req = std::move(mPendingGUMRequest[0]);
     mPendingGUMRequest.RemoveElementAt(0);
+    DispatchGUMRequest(req);
   }
 }
 

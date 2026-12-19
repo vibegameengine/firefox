@@ -8,10 +8,13 @@
 #include <string.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "GLLibraryEGL.h"
@@ -35,6 +38,36 @@ using SetBlobCacheFuncs = void(GLAPIENTRY*)(EGLDisplay, SetBlobFunc,
 
 constexpr uint64_t kMaxCacheBytes = 512ull * 1024 * 1024;
 constexpr uint32_t kFormatVersion = 1;
+constexpr size_t kMaxMemoryEntries = 512;
+
+std::wstring Utf8ToWidePath(const char* aUtf8) {
+  if (!aUtf8 || !*aUtf8) {
+    return {};
+  }
+  int len = MultiByteToWideChar(CP_UTF8, 0, aUtf8, -1, nullptr, 0);
+  if (len <= 1) {
+    return {};
+  }
+  std::wstring out(static_cast<size_t>(len - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, aUtf8, -1, out.data(), len - 1);
+  return out;
+}
+
+bool EnsureDirectoryPath(const std::wstring& aDir) {
+  if (aDir.empty()) {
+    return false;
+  }
+  if (CreateDirectoryW(aDir.c_str(), nullptr) ||
+      GetLastError() == ERROR_ALREADY_EXISTS) {
+    return true;
+  }
+  size_t pos = aDir.find_last_of(L"\\/");
+  if (pos != std::wstring::npos && pos > 2) {
+    EnsureDirectoryPath(aDir.substr(0, pos));
+  }
+  return CreateDirectoryW(aDir.c_str(), nullptr) ||
+         GetLastError() == ERROR_ALREADY_EXISTS;
+}
 
 uint64_t Fnv1a(const uint8_t* aData, size_t aSize, uint64_t aSeed) {
   uint64_t hash = aSeed;
@@ -67,9 +100,19 @@ class ShaderDiskCache {
                        static_cast<const uint8_t*>(aValue) + aValueSize);
     {
       std::lock_guard<std::mutex> lock(mMutex);
-      mEntries.erase(name);
+      if (mEntries.size() >= kMaxMemoryEntries &&
+          mEntries.find(name) == mEntries.end()) {
+        mEntries.erase(mEntries.begin());
+      }
+      mEntries[name] = entry;
     }
-    Write(name, entry);
+    {
+      std::lock_guard<std::mutex> lock(mWriteMutex);
+      if (mWriteQueue.size() < 2048) {
+        mWriteQueue.emplace_back(std::move(name), std::move(entry));
+        mWriteCv.notify_one();
+      }
+    }
   }
 
   BlobSize GetBlob(const void* aKey, BlobSize aKeySize, void* aValue,
@@ -85,6 +128,9 @@ class ShaderDiskCache {
       if (!Read(name, entry)) {
         return 0;
       }
+      if (mEntries.size() >= kMaxMemoryEntries) {
+        mEntries.erase(mEntries.begin());
+      }
       it = mEntries.emplace(name, std::move(entry)).first;
     }
     const Entry& entry = it->second;
@@ -96,7 +142,6 @@ class ShaderDiskCache {
     BlobSize size = BlobSize(entry.value.size());
     if (aValue && aValueSize >= size) {
       memcpy(aValue, entry.value.data(), entry.value.size());
-      mEntries.erase(it);
     }
     return size;
   }
@@ -111,20 +156,47 @@ class ShaderDiskCache {
     if (PR_GetEnv("VGE_NO_SHADER_CACHE")) {
       return;
     }
-    wchar_t temp[MAX_PATH];
-    DWORD length = GetTempPathW(MAX_PATH, temp);
-    if (!length || length >= MAX_PATH) {
-      return;
+    std::wstring directory;
+    if (const char* cacheDir = PR_GetEnv("VGE_SHADER_CACHE_DIR")) {
+      if (_stricmp(cacheDir, "none") == 0) {
+        return;
+      }
+      std::wstring base = Utf8ToWidePath(cacheDir);
+      if (!base.empty()) {
+        while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+          base.pop_back();
+        }
+        directory = base + L"\\angle";
+      }
     }
-    std::wstring profile = std::wstring(temp) + L"vge-bedrock-profile";
-    CreateDirectoryW(profile.c_str(), nullptr);
-    std::wstring directory = profile + L"\\shader-cache";
-    if (!CreateDirectoryW(directory.c_str(), nullptr) &&
-        GetLastError() != ERROR_ALREADY_EXISTS) {
+    if (directory.empty()) {
+      wchar_t temp[MAX_PATH];
+      DWORD length = GetTempPathW(MAX_PATH, temp);
+      if (!length || length >= MAX_PATH) {
+        return;
+      }
+      std::wstring profile = std::wstring(temp) + L"vge-bedrock-profile";
+      directory = profile + L"\\shader-cache";
+    }
+    if (!EnsureDirectoryPath(directory)) {
       return;
     }
     mDirectory = directory;
+    std::thread([this]() { WriterLoop(); }).detach();
     std::thread([directory]() { Trim(directory); }).detach();
+  }
+
+  void WriterLoop() {
+    for (;;) {
+      std::pair<std::string, Entry> job;
+      {
+        std::unique_lock<std::mutex> lock(mWriteMutex);
+        mWriteCv.wait(lock, [this]() { return !mWriteQueue.empty(); });
+        job = std::move(mWriteQueue.front());
+        mWriteQueue.pop_front();
+      }
+      Write(job.first, job.second);
+    }
   }
 
   static std::string NameOf(const void* aKey, BlobSize aKeySize) {
@@ -177,10 +249,18 @@ class ShaderDiskCache {
     if (file == INVALID_HANDLE_VALUE) {
       return false;
     }
+    LARGE_INTEGER fileSize = {};
     uint32_t header[3] = {};
     DWORD read = 0;
-    bool ok = ReadFile(file, header, sizeof(header), &read, nullptr) &&
-              read == sizeof(header) && header[0] == kFormatVersion;
+    constexpr uint32_t kMaxEntryBytes = 32u * 1024u * 1024u;
+    bool ok = GetFileSizeEx(file, &fileSize) &&
+              fileSize.QuadPart >= static_cast<LONGLONG>(sizeof(header)) &&
+              ReadFile(file, header, sizeof(header), &read, nullptr) &&
+              read == sizeof(header) && header[0] == kFormatVersion &&
+              header[1] <= kMaxEntryBytes && header[2] <= kMaxEntryBytes &&
+              uint64_t(sizeof(header)) + uint64_t(header[1]) +
+                  uint64_t(header[2]) ==
+                  static_cast<uint64_t>(fileSize.QuadPart);
     if (ok) {
       aEntry.key.resize(header[1]);
       aEntry.value.resize(header[2]);
@@ -190,17 +270,6 @@ class ShaderDiskCache {
            read == header[2];
     }
     CloseHandle(file);
-    if (ok) {
-      FILETIME now;
-      GetSystemTimeAsFileTime(&now);
-      HANDLE touch = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
-                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-      if (touch != INVALID_HANDLE_VALUE) {
-        SetFileTime(touch, nullptr, &now, &now);
-        CloseHandle(touch);
-      }
-    }
     return ok;
   }
 
@@ -245,6 +314,9 @@ class ShaderDiskCache {
   std::wstring mDirectory;
   std::mutex mMutex;
   std::unordered_map<std::string, Entry> mEntries;
+  std::mutex mWriteMutex;
+  std::condition_variable mWriteCv;
+  std::deque<std::pair<std::string, Entry>> mWriteQueue;
 };
 
 void SetBlob(const void* aKey, BlobSize aKeySize, const void* aValue,

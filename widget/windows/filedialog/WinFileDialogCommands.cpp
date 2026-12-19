@@ -575,7 +575,14 @@ auto SpawnPickerT(HWND parent, FileDialogType type, ExtractorF&& extractor,
           advised = SUCCEEDED(dialog->Advise(protector.get(), &adviseCookie));
         }
 
-        HRESULT const rv = dialog->Show(parent);
+        HWND owner = parent;
+        if (owner && (::GetWindowLongPtrW(owner, GWL_STYLE) & WS_CHILD)) {
+          owner = ::GetAncestor(owner, GA_ROOT);
+        }
+        HRESULT rv = dialog->Show(owner);
+        if (FAILED(rv) && rv != HRESULT_FROM_WIN32(ERROR_CANCELLED) && owner) {
+          rv = dialog->Show(nullptr);
+        }
         if (advised) {
           dialog->Unadvise(adviseCookie);
         }

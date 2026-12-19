@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "AccessCheck.h"
+#include "VgeJsGlobalNames.h"
 #include "WorkerPrivate.h"
 #include "WorkerRunnable.h"
 #include "WrapperFactory.h"
@@ -81,6 +82,19 @@
 #include "nsWrapperCacheInlines.h"
 #include "nsXULElement.h"
 #include "xpcprivate.h"
+#include "VgeV8Direct.h"
+
+namespace vge::jsapi {
+JSObject* CreateDOMPrototypeObject(
+    JSContext* aCx, JS::Handle<JSObject*> aGlobal,
+    JS::Handle<JSObject*> aParentProto, const JSClass* aProtoClass,
+    const mozilla::dom::NativeProperties* aProperties,
+    JS::Handle<JSString*> aName);
+bool HasPrebakedWindowProperties(
+    JSContext* aCx, JS::Handle<JSObject*> aObj,
+    const mozilla::dom::NativeProperties* aProperties);
+bool HasPrebakedWindowUnforgeables(JSContext* aCx, JS::Handle<JSObject*> aObj);
+}
 
 namespace mozilla {
 namespace dom {
@@ -312,6 +326,7 @@ void TErrorResult<CleanupPolicy>::ThrowJSException(JSContext* cx,
     mResult = NS_ERROR_OUT_OF_MEMORY;
   } else {
     exc = exn;
+    mJSExceptionIsV8 = false;
     mResult = NS_ERROR_INTERNAL_ERRORRESULT_JS_EXCEPTION;
 #ifdef DEBUG
     mUnionState = HasJSException;
@@ -320,11 +335,34 @@ void TErrorResult<CleanupPolicy>::ThrowJSException(JSContext* cx,
 }
 
 template <typename CleanupPolicy>
+void TErrorResult<CleanupPolicy>::ThrowV8Exception(void* aException) {
+  AssertInOwningThread();
+  ClearUnionData();
+  new (&mExtra.mV8Exception) void*(aException);
+  mJSExceptionIsV8 = true;
+  mResult = NS_ERROR_INTERNAL_ERRORRESULT_JS_EXCEPTION;
+#ifdef DEBUG
+  mUnionState = HasJSException;
+#endif  // DEBUG
+}
+
+template <typename CleanupPolicy>
 void TErrorResult<CleanupPolicy>::SetPendingJSException(JSContext* cx) {
   AssertInOwningThread();
   MOZ_ASSERT(!mMightHaveUnreportedJSException,
              "Why didn't you tell us you planned to handle JS exceptions?");
   MOZ_ASSERT(mUnionState == HasJSException);
+
+  if (mJSExceptionIsV8) {
+    vge::jsapi::DirectV8ExceptionSetPending(cx, mExtra.mV8Exception);
+    mExtra.mV8Exception = nullptr;
+    mJSExceptionIsV8 = false;
+    mResult = NS_OK;
+#ifdef DEBUG
+    mUnionState = HasNothing;
+#endif  // DEBUG
+    return;
+  }
 
   JS::Rooted<JS::Value> exception(cx, mExtra.mJSException);
   if (JS_WrapValue(cx, &exception)) {
@@ -508,7 +546,14 @@ void TErrorResult<CleanupPolicy>::ClearDOMExceptionInfo() {
 template <typename CleanupPolicy>
 void TErrorResult<CleanupPolicy>::ClearUnionData() {
   AssertInOwningThread();
-  if (IsJSException()) {
+  if (IsJSException() && mJSExceptionIsV8) {
+    vge::jsapi::DirectV8ExceptionFree(mExtra.mV8Exception);
+    mExtra.mV8Exception = nullptr;
+    mJSExceptionIsV8 = false;
+#ifdef DEBUG
+    mUnionState = HasNothing;
+#endif  // DEBUG
+  } else if (IsJSException()) {
     JSContext* cx = dom::danger::GetJSContext();
     MOZ_ASSERT(cx);
     mExtra.mJSException.setUndefined();
@@ -550,6 +595,11 @@ TErrorResult<CleanupPolicy>& TErrorResult<CleanupPolicy>::operator=(
   if (aRHS.IsErrorWithMessage()) {
     InitMessage(aRHS.mExtra.mMessage);
     aRHS.mExtra.mMessage = nullptr;
+  } else if (aRHS.IsJSException() && aRHS.mJSExceptionIsV8) {
+    new (&mExtra.mV8Exception) void*(aRHS.mExtra.mV8Exception);
+    aRHS.mExtra.mV8Exception = nullptr;
+    mJSExceptionIsV8 = true;
+    aRHS.mJSExceptionIsV8 = false;
   } else if (aRHS.IsJSException()) {
     JSContext* cx = dom::danger::GetJSContext();
     MOZ_ASSERT(cx);
@@ -633,6 +683,12 @@ void TErrorResult<CleanupPolicy>::CloneTo(TErrorResult& aRv) const {
 #ifdef DEBUG
     aRv.mUnionState = HasJSException;
 #endif
+    if (mJSExceptionIsV8) {
+      aRv.mResult = NS_OK;
+      aRv.ThrowV8Exception(
+          vge::jsapi::DirectV8ExceptionClone(mExtra.mV8Exception));
+      return;
+    }
     JSContext* cx = dom::danger::GetJSContext();
     JS::Rooted<JS::Value> exception(cx, mExtra.mJSException);
     aRv.ThrowJSException(cx, exception);
@@ -719,6 +775,138 @@ void TErrorResult<CleanupPolicy>::EnsureUTF8Validity(nsCString& aValue,
   }
 }
 
+static void ThrowFormattedToV8(v8::Isolate* aIsolate,
+                               const JSErrorFormatString* aFormat,
+                               const nsTArray<nsCString>& aArgs) {
+  nsAutoCString message;
+  for (const char* cursor = aFormat->format; *cursor; cursor++) {
+    if (cursor[0] == '{' && cursor[1] >= '0' && cursor[1] <= '9' &&
+        cursor[2] == '}') {
+      uint32_t index = uint32_t(cursor[1] - '0');
+      if (index < aArgs.Length()) {
+        message.Append(aArgs[index]);
+      }
+      cursor += 2;
+      continue;
+    }
+    message.Append(*cursor);
+  }
+  v8::Local<v8::String> text;
+  if (!v8::String::NewFromUtf8(aIsolate, message.get(),
+                               v8::NewStringType::kNormal,
+                               int(message.Length()))
+           .ToLocal(&text)) {
+    return;
+  }
+  v8::Local<v8::Value> error;
+  switch (aFormat->exnType) {
+    case JSEXN_RANGEERR:
+      error = v8::Exception::RangeError(text);
+      break;
+    case JSEXN_REFERENCEERR:
+      error = v8::Exception::ReferenceError(text);
+      break;
+    case JSEXN_SYNTAXERR:
+      error = v8::Exception::SyntaxError(text);
+      break;
+    case JSEXN_TYPEERR:
+      error = v8::Exception::TypeError(text);
+      break;
+    default:
+      error = v8::Exception::Error(text);
+      break;
+  }
+  aIsolate->ThrowException(error);
+}
+
+static void ThrowExceptionToV8(JSContext* aCx, nsresult aRv,
+                               const nsACString& aMessage) {
+  CycleCollectedJSContext* context = CycleCollectedJSContext::Get();
+  RefPtr<dom::Exception> existing = context->GetPendingException();
+  context->SetPendingException(nullptr);
+  RefPtr<dom::Exception> exception;
+  if (aMessage.IsEmpty() && existing && aRv == existing->GetResult()) {
+    exception = existing;
+  } else {
+    exception = dom::CreateException(aRv, aMessage);
+  }
+  v8::Local<v8::Value> reflector;
+  if (!vge::jsapi::DirectReflectorToV8(aCx, exception, &reflector)) {
+    vge::jsapi::DirectThrowPending(aCx);
+    return;
+  }
+  aCx->isolate->ThrowException(reflector);
+}
+
+template <typename CleanupPolicy>
+void TErrorResult<CleanupPolicy>::ThrowDirect(JSContext* cx,
+                                              const char* context) {
+  AssertInOwningThread();
+  if (IsUncatchableException()) {
+    mResult = NS_OK;
+    if (!cx->isolate->IsExecutionTerminating()) {
+      cx->isolate->TerminateExecution();
+    }
+    return;
+  }
+  if (IsJSContextException()) {
+    mResult = NS_OK;
+    vge::jsapi::DirectThrowPending(cx);
+    return;
+  }
+  if (IsErrorWithMessage()) {
+    Message* message = mExtra.mMessage;
+    MOZ_RELEASE_ASSERT(message->HasCorrectNumberOfArguments());
+    if (dom::ErrorFormatHasContext[message->mErrorNumber] && context) {
+      message->mArgs[0].AssignASCII(context);
+      message->mArgs[0].AppendLiteral(": ");
+    }
+    ThrowFormattedToV8(cx->isolate,
+                       dom::GetErrorMessage(nullptr, message->mErrorNumber),
+                       message->mArgs);
+    ClearMessage();
+    mResult = NS_OK;
+    return;
+  }
+  if (IsJSException() && mJSExceptionIsV8) {
+    vge::jsapi::DirectV8ExceptionThrow(cx, mExtra.mV8Exception);
+    mExtra.mV8Exception = nullptr;
+    mJSExceptionIsV8 = false;
+    mResult = NS_OK;
+#ifdef DEBUG
+    mUnionState = HasNothing;
+#endif  // DEBUG
+    return;
+  }
+  if (IsJSException()) {
+    JS::Value exception = mExtra.mJSException;
+    mExtra.mJSException.setUndefined();
+    js::RemoveRawValueRoot(cx, &mExtra.mJSException);
+#ifdef DEBUG
+    mUnionState = HasNothing;
+#endif
+    mResult = NS_OK;
+    cx->isolate->ThrowException(vge::jsapi::ToV8(cx, exception));
+    return;
+  }
+  if (IsDOMException()) {
+    nsresult rv = mExtra.mDOMExceptionInfo->mRv;
+    nsCString text = mExtra.mDOMExceptionInfo->mMessage;
+    if (context && !text.IsEmpty()) {
+      nsAutoCString prefix(context);
+      prefix.AppendLiteral(": ");
+      text.Insert(prefix, 0);
+    }
+    ClearDOMExceptionInfo();
+    mResult = NS_OK;
+    ThrowExceptionToV8(cx, rv, text);
+    return;
+  }
+  nsresult rv = ErrorCode();
+  mResult = NS_OK;
+  ThrowExceptionToV8(cx, rv, ""_ns);
+}
+
 template class TErrorResult<JustAssertCleanupPolicy>;
 template class TErrorResult<AssertAndSuppressCleanupPolicy>;
 template class TErrorResult<JustSuppressCleanupPolicy>;
@@ -778,9 +966,88 @@ bool DefineLegacyUnforgeableMethods(
   return DefinePrefable(cx, obj, props);
 }
 
+bool DefinePrefableDisablersOnly(JSContext* cx, JS::Handle<JSObject*> obj,
+                                 const Prefable<const JSFunctionSpec>* props) {
+  MOZ_ASSERT(props);
+  MOZ_ASSERT(props->specs);
+  do {
+    if (props->disablers) {
+      if (props->isEnabled(cx, obj) && !Define(cx, obj, props->specs)) {
+        return false;
+      }
+    } else {
+      for (const JSFunctionSpec* fs = props->specs; fs->name; ++fs) {
+        if (fs->selfHostedName || (fs->flags & JSFUN_CONSTRUCTOR) ||
+            !fs->call.op || fs->name.isSymbol()) {
+          JSFunctionSpec pair[2] = {*fs, JS_FS_END};
+          if (!Define(cx, obj, pair)) {
+            return false;
+          }
+        }
+      }
+    }
+  } while ((++props)->specs);
+  return true;
+}
+
+bool DefinePrefableDisablersOnly(JSContext* cx, JS::Handle<JSObject*> obj,
+                                 const Prefable<const JSPropertySpec>* props) {
+  MOZ_ASSERT(props);
+  MOZ_ASSERT(props->specs);
+  do {
+    if (props->disablers) {
+      if (props->isEnabled(cx, obj) && !Define(cx, obj, props->specs)) {
+        return false;
+      }
+    } else {
+      for (const JSPropertySpec* ps = props->specs; ps->name; ++ps) {
+        const bool isPrebaked =
+            ps->isAccessor() && !ps->isSelfHosted() && !ps->name.isSymbol() &&
+            (ps->u.accessors.getter.native.op ||
+             ps->u.accessors.setter.native.op);
+        if (!isPrebaked) {
+          JSPropertySpec pair[2] = {*ps, JS_PS_END};
+          if (!Define(cx, obj, pair)) {
+            return false;
+          }
+        }
+      }
+    }
+  } while ((++props)->specs);
+  return true;
+}
+
+bool DefinePrefableDisablersOnly(JSContext* cx, JS::Handle<JSObject*> obj,
+                                 const Prefable<const ConstantSpec>* props) {
+  MOZ_ASSERT(props);
+  MOZ_ASSERT(props->specs);
+  do {
+    if (props->disablers) {
+      if (props->isEnabled(cx, obj) && !Define(cx, obj, props->specs)) {
+        return false;
+      }
+    } else {
+      for (const ConstantSpec* cs = props->specs; cs->name; ++cs) {
+        const bool isPrebaked = cs->value.isInt32() || cs->value.isDouble() ||
+                                cs->value.isBoolean() || cs->value.isNull();
+        if (!isPrebaked) {
+          ConstantSpec pair[2] = {*cs, {nullptr, JS::UndefinedValue()}};
+          if (!Define(cx, obj, pair)) {
+            return false;
+          }
+        }
+      }
+    }
+  } while ((++props)->specs);
+  return true;
+}
+
 bool DefineLegacyUnforgeableAttributes(
     JSContext* cx, JS::Handle<JSObject*> obj,
     const Prefable<const JSPropertySpec>* props) {
+  if (::vge::jsapi::HasPrebakedWindowUnforgeables(cx, obj)) {
+    return DefinePrefableDisablersOnly(cx, obj, props);
+  }
   return DefinePrefable(cx, obj, props);
 }
 
@@ -801,9 +1068,13 @@ bool LegacyFactoryFunctionJSNative(JSContext* cx, unsigned argc,
 static JSObject* CreateBuiltinFunctionForConstructor(
     JSContext* aCx, JSNative aNative, size_t aNativeReservedSlot,
     void* aNativeReserved, unsigned int aNargs, jsid aName,
-    JS::Handle<JSObject*> aProto) {
-  JSFunction* fun = js::NewFunctionByIdWithReservedAndProto(
-      aCx, aNative, aProto, aNargs, JSFUN_CONSTRUCTOR, aName);
+    JS::Handle<JSObject*> aProto,
+    void (*aDirect)(const vge::jsapi::DirectInfo&) = nullptr) {
+  JSFunction* fun =
+      aDirect ? vge::jsapi::NewDirectConstructor(aCx, aNative, aProto, aNargs,
+                                                 aName, aDirect)
+              : js::NewFunctionByIdWithReservedAndProto(
+                    aCx, aNative, aProto, aNargs, JSFUN_CONSTRUCTOR, aName);
   if (!fun) {
     return nullptr;
   }
@@ -978,7 +1249,7 @@ static JSObject* CreateInterfaceObject(
       cx, CreateBuiltinFunctionForConstructor(
               cx, InterfaceObjectJSNative, INTERFACE_OBJECT_INFO_RESERVED_SLOT,
               const_cast<DOMInterfaceInfo*>(interfaceInfo), ctorNargs, nameId,
-              interfaceProto));
+              interfaceProto, interfaceInfo->nativeHolder.mVgeDirect));
   if (!constructor) {
     return nullptr;
   }
@@ -1049,14 +1320,30 @@ static JSObject* CreateInterfacePrototypeObject(
     const NativeProperties* chromeOnlyProperties,
     const char* const* unscopableNames, JS::Handle<JSString*> name,
     bool isGlobal) {
-  JS::Rooted<JSObject*> ourProto(
-      cx, JS_NewObjectWithGivenProto(cx, protoClass, parentProto));
-  if (!ourProto ||
-      // We don't try to define properties on the global's prototype; those
-      // properties go on the global itself.
-      (!isGlobal &&
-       !DefineProperties(cx, ourProto, properties, chromeOnlyProperties))) {
-    return nullptr;
+  JS::Rooted<JSObject*> ourProto(cx);
+  bool hasToStringTag = false;
+  if (!isGlobal && properties) {
+    ourProto = ::vge::jsapi::CreateDOMPrototypeObject(
+        cx, global, parentProto, protoClass, properties, name);
+    if (ourProto) {
+      hasToStringTag = true;
+      if (chromeOnlyProperties &&
+          !DefineProperties(cx, ourProto, nullptr, chromeOnlyProperties)) {
+        return nullptr;
+      }
+    } else if (JS_IsExceptionPending(cx)) {
+      return nullptr;
+    }
+  }
+  if (!ourProto) {
+    ourProto = JS_NewObjectWithGivenProto(cx, protoClass, parentProto);
+    if (!ourProto ||
+        // We don't try to define properties on the global's prototype; those
+        // properties go on the global itself.
+        (!isGlobal &&
+         !DefineProperties(cx, ourProto, properties, chromeOnlyProperties))) {
+      return nullptr;
+    }
   }
 
   if (unscopableNames) {
@@ -1082,7 +1369,7 @@ static JSObject* CreateInterfacePrototypeObject(
     }
   }
 
-  if (!DefineToStringTag(cx, ourProto, name)) {
+  if (!hasToStringTag && !DefineToStringTag(cx, ourProto, name)) {
     return nullptr;
   }
 
@@ -1092,6 +1379,22 @@ static JSObject* CreateInterfacePrototypeObject(
 bool DefineProperties(JSContext* cx, JS::Handle<JSObject*> obj,
                       const NativeProperties* properties,
                       const NativeProperties* chromeOnlyProperties) {
+  if (properties && !chromeOnlyProperties &&
+      ::vge::jsapi::HasPrebakedWindowProperties(cx, obj, properties)) {
+    if (properties->HasMethods() &&
+        !DefinePrefableDisablersOnly(cx, obj, properties->Methods())) {
+      return false;
+    }
+    if (properties->HasAttributes() &&
+        !DefinePrefableDisablersOnly(cx, obj, properties->Attributes())) {
+      return false;
+    }
+    if (properties->HasConstants() &&
+        !DefinePrefableDisablersOnly(cx, obj, properties->Constants())) {
+      return false;
+    }
+    return true;
+  }
   if (properties) {
     if (properties->HasMethods() &&
         !DefinePrefable(cx, obj, properties->Methods())) {
@@ -1336,7 +1639,7 @@ void TryPreserveWrapper(JS::Handle<JSObject*> obj) {
   // We obviously can't preserve if we're not initialized, we don't want
   // to preserve if we don't have a wrapper or if the object is in the
   // process of being finalized.
-  if (cache && cache->GetWrapperPreserveColor()) {
+  if (cache && cache->HasWrapperMaybeDead()) {
     cache->PreserveWrapper(
         cache, reinterpret_cast<nsScriptObjectTracer*>(domClass->mParticipant));
   }
@@ -3297,6 +3600,22 @@ bool CreateGlobalOptionsWithXPConnect::PostCreateGlobal(
   NS_ENSURE_SUCCESS(rv, false);
 
   xpc::RealmPrivate::Init(aGlobal, site);
+  if (xpc::WindowOrNull(aGlobal)) {
+    JS::RootedVector<jsid> names(aCx);
+    if (!WebIDLGlobalNameHash::GetNames(aCx, aGlobal, WebIDLGlobalNameHash::AllNames,
+                                        &names)) {
+      return false;
+    }
+    XPCJSRuntime* runtime = XPCJSRuntime::Get();
+    if (!names.append(runtime->GetStringID(XPCJSContext::IDX_COMPONENTS)) ||
+        !names.append(runtime->GetStringID(XPCJSContext::IDX_CONTROLLERS)) ||
+        !names.append(runtime->GetStringID(XPCJSContext::IDX_CONTROLLERS_CLASS))) {
+      return false;
+    }
+    if (!vge::jsapi::InstallLazyGlobalNames(aCx, aGlobal, names)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -3935,6 +4254,171 @@ bool HTMLConstructor(JSContext* aCx, unsigned aArgc, JS::Value* aVp,
   }
 
   return GetOrCreateDOMReflector(aCx, element, args.rval(), desiredProto);
+}
+
+void V8DirectHTMLConstructor(const v8::FunctionCallbackInfo<v8::Value>& aInfo,
+                             constructors::id::ID aConstructorId,
+                             prototypes::id::ID aProtoId,
+                             CreateInterfaceObjectsMethod aCreator) {
+  if (!aInfo.IsConstructCall() || !aInfo.NewTarget()->IsObject()) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  vge::jsapi::DirectFrame frame(aInfo);
+  JSContext* cx = frame.cx();
+  vge::jsapi::ObjectCell* calleeCell = vge::jsapi::CalleeCell(cx, aInfo);
+  if (!calleeCell) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  JS::Rooted<JSObject*> callee(cx, calleeCell->asObject());
+  JS::Rooted<JSObject*> newTargetObj(
+      cx, vge::jsapi::ObjectFromV8(cx, aInfo.NewTarget().As<v8::Object>()));
+  if (!newTargetObj) {
+    vge::jsapi::DirectThrowPending(cx);
+    return;
+  }
+  JS::Rooted<JSObject*> newTarget(cx, js::CheckedUnwrapStatic(newTargetObj));
+  if (!newTarget || newTarget == callee) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  GlobalObject global(cx, callee);
+  if (global.Failed()) {
+    vge::jsapi::DirectThrowPending(cx);
+    return;
+  }
+  nsCOMPtr<nsPIDOMWindowInner> window =
+      do_QueryInterface(global.GetAsSupports());
+  if (!window) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  RefPtr<Document> doc = window->GetExtantDoc();
+  if (!doc) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  if (js::GetNonCCWObjectRealm(newTarget) != js::GetNonCCWObjectRealm(callee)) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  RefPtr<mozilla::dom::CustomElementRegistry> registry;
+  if (StaticPrefs::dom_scoped_custom_element_registries_enabled()) {
+    if (DocGroup* docGroup = doc->GetDocGroup()) {
+      registry = docGroup->GetActiveConstructorRegistry(newTarget);
+    }
+  }
+  if (!registry) {
+    registry = doc->GetCustomElementRegistry();
+    if (!registry) {
+      vge::jsapi::DirectSlowPath(aInfo);
+      return;
+    }
+  }
+  RefPtr<CustomElementDefinition> definition =
+      registry->LookupCustomElementDefinition(cx, newTarget);
+  if (!definition || definition->mNamespaceID != kNameSpaceID_XHTML ||
+      definition->IsCustomBuiltIn() ||
+      aConstructorId != constructors::id::HTMLElement) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  v8::Isolate* isolate = aInfo.GetIsolate();
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  static const vge::jsapi::DirectKey kPrototypeKey("prototype");
+  v8::Local<v8::Value> protoVal;
+  if (!aInfo.NewTarget()
+           .As<v8::Object>()
+           ->Get(ctx, vge::jsapi::DirectName(cx, kPrototypeKey))
+           .ToLocal(&protoVal)) {
+    return;
+  }
+  if (!protoVal->IsObject()) {
+    vge::jsapi::DirectSlowPath(aInfo);
+    return;
+  }
+  JS::Rooted<JSObject*> desiredProto(
+      cx, vge::jsapi::ObjectFromV8(cx, protoVal.As<v8::Object>()));
+  if (!desiredProto) {
+    vge::jsapi::DirectThrowPending(cx);
+    return;
+  }
+
+  nsTArray<RefPtr<Element>>& constructionStack =
+      definition->mConstructionStack;
+  const bool isDirectConstruction = constructionStack.IsEmpty();
+  RefPtr<Element> element;
+  if (isDirectConstruction) {
+    RefPtr<NodeInfo> nodeInfo = doc->NodeInfoManager()->GetNodeInfo(
+        definition->mLocalName, nullptr, kNameSpaceID_XHTML,
+        nsINode::ELEMENT_NODE);
+    element = NS_NewHTMLElement(nodeInfo.forget());
+    element->SetCustomElementData(MakeUnique<CustomElementData>(
+        definition->mType, CustomElementData::State::eCustom));
+    element->SetCustomElementDefinition(definition);
+    if (StaticPrefs::dom_scoped_custom_element_registries_enabled() &&
+        registry) {
+      element->SetCustomElementRegistry(registry);
+    }
+  } else {
+    element = constructionStack.LastElement();
+    if (element == ALREADY_CONSTRUCTED_MARKER) {
+      vge::jsapi::DirectSlowPath(aInfo);
+      return;
+    }
+    if (element->WrapperIsAnchor()) {
+      vge::jsapi::Anchor* anchor =
+          static_cast<vge::jsapi::Anchor*>(element->WrapperAnchor());
+      if (anchor && !anchor->Wrapper().IsEmpty()) {
+        v8::Local<v8::Object> wrapperObj = anchor->Wrapper().Get(isolate);
+        v8::Maybe<bool> set = wrapperObj->SetPrototype(ctx, protoVal);
+        if (set.IsNothing()) {
+          return;
+        }
+        PreserveWrapper(element.get());
+        constructionStack.LastElement() = ALREADY_CONSTRUCTED_MARKER;
+        aInfo.GetReturnValue().Set(wrapperObj);
+        return;
+      }
+    } else {
+      JS::Rooted<JSObject*> reflector(cx, element->GetWrapper());
+      if (reflector) {
+        JSAutoRealm ar(cx, reflector);
+        JS::Rooted<JSObject*> givenProto(cx, desiredProto);
+        if (!JS_WrapObject(cx, &givenProto) ||
+            !JS_SetPrototype(cx, reflector, givenProto)) {
+          vge::jsapi::DirectThrowPending(cx);
+          return;
+        }
+        PreserveWrapper(element.get());
+      }
+    }
+    constructionStack.LastElement() = ALREADY_CONSTRUCTED_MARKER;
+  }
+
+  if (!js::IsObjectInContextCompartment(desiredProto, cx) &&
+      !JS_WrapObject(cx, &desiredProto)) {
+    vge::jsapi::DirectThrowPending(cx);
+    return;
+  }
+  v8::Local<v8::Object> v8Obj;
+  JS::Realm* wrapRealm = nullptr;
+  JSObject* reflector = nullptr;
+  {
+    vge::jsapi::AutoV8WrapScope wrapScope(
+        static_cast<const nsWrapperCache*>(element.get()), &v8Obj, &wrapRealm);
+    reflector = element->WrapObject(cx, desiredProto);
+  }
+  if (!v8Obj.IsEmpty()) {
+    aInfo.GetReturnValue().Set(v8Obj);
+    return;
+  }
+  if (!reflector) {
+    vge::jsapi::DirectThrowPending(cx);
+    return;
+  }
+  aInfo.GetReturnValue().Set(vge::jsapi::DirectReflectorObject(cx, reflector));
 }
 }  // namespace binding_detail
 

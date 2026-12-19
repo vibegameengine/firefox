@@ -4,7 +4,7 @@ Status: next after parity with Chrome. User asked on 2026-11-17.
 
 ## Scope
 
-- Scene: `C:\projects\web-starter-kit-ue-bake\src\scenes\rts`, and the kit around it, as the
+- Scene: `<demo-dir>\src\scenes\rts`, and the kit around it, as the
   heavy WebGPU workload that runs at the edge of what the hardware can do.
 - Run it in the Bedrock runtime and in Chromium with the same bench tools (`bench.py --watch`,
   `chromebench.mjs` with `BENCH_URL`, visible frame rate from `windowwatch`, profiler, GC log,

@@ -46,6 +46,8 @@ class CachePromiseHandler;
 class CacheLoadHandler;
 class CacheCreator;
 class NetworkLoadHandler;
+class OffMainThreadLoadHandler;
+class OffMainThreadCSP;
 
 /*
  * [DOMDOC] WorkerScriptLoader
@@ -140,12 +142,16 @@ class WorkerScriptLoader : public JS::loader::ScriptLoaderInterface,
   friend class CacheLoadHandler;
   friend class CacheCreator;
   friend class NetworkLoadHandler;
+  friend class OffMainThreadLoadHandler;
   friend class WorkerModuleLoader;
 
   RefPtr<ThreadSafeWorkerRef> mWorkerRef;
   UniquePtr<SerializedStackHolder> mOriginStack;
   nsString mOriginStackJSON;
   nsCOMPtr<nsISerialEventTarget> mSyncLoopTarget;
+  nsCOMPtr<nsISerialEventTarget> mNetworkQueue;
+  RefPtr<OffMainThreadCSP> mOffMainThreadCSP;
+  bool mOffMainThreadCSPRead = false;
   ScriptLoadRequestList mLoadingRequests;
   ScriptLoadRequestList mLoadedRequests;
   Maybe<ServiceWorkerDescriptor> mController;
@@ -241,6 +247,10 @@ class WorkerScriptLoader : public JS::loader::ScriptLoaderInterface,
 
   nsresult LoadScript(ThreadSafeRequestHandle* aRequestHandle);
 
+  bool CanLoadOffMainThread(ThreadSafeRequestHandle* aRequestHandle);
+
+  nsresult LoadScriptOffMainThread(ThreadSafeRequestHandle* aRequestHandle);
+
   void ShutdownScriptLoader(bool aResult, bool aMutedError);
 
  private:
@@ -302,13 +312,20 @@ class ScriptLoaderRunnable final : public nsIRunnable, public nsINamed {
   nsTArrayView<RefPtr<ThreadSafeRequestHandle>> mLoadingRequests;
   Maybe<nsresult> mCancelMainThread;
   RefPtr<CacheCreator> mCacheCreator;
+  nsCOMPtr<nsISerialEventTarget> mLoaderTarget;
+  RefPtr<ScriptLoaderRunnable> mFallback;
 
  public:
   NS_DECL_THREADSAFE_ISUPPORTS
 
   explicit ScriptLoaderRunnable(
       WorkerScriptLoader* aScriptLoader,
-      nsTArray<RefPtr<ThreadSafeRequestHandle>> aLoadingRequests);
+      nsTArray<RefPtr<ThreadSafeRequestHandle>> aLoadingRequests,
+      nsISerialEventTarget* aLoaderTarget = nullptr);
+
+  bool IsOffMainThread() const { return !!mLoaderTarget; }
+  nsresult DispatchToLoaderThread(already_AddRefed<nsIRunnable> aRunnable);
+  void FallBackToMainThread();
 
   nsresult OnStreamComplete(ThreadSafeRequestHandle* aRequestHandle,
                             nsresult aStatus);

@@ -369,8 +369,8 @@ bool DescriptorFromV8(
     attrs |= JSPROP_READONLY;
   }
   JS::Rooted<JS::Value> v(aCx);
-  if (field("value", &value)) {
-    v = ValueFromV8(aCx, value);
+  if (field("value", &value) && !ValueFromV8(aCx, value, &v)) {
+    return false;
   }
   aResult.set(mozilla::Some(JS::PropertyDescriptor::Data(v, attrs)));
   return true;
@@ -449,8 +449,9 @@ void MarkForBarrier(const JS::Value& aValue) {
     return;
   }
   if (gc::IsVgeCell(aValue.toGCThing())) {
-    MarkManagedCell(TailOf(reinterpret_cast<js::gc::Cell*>(aValue.toGCThing()),
-                           aValue.traceKind()), 4);
+    RefOf(reinterpret_cast<js::gc::Cell*>(aValue.toGCThing()),
+          aValue.traceKind())
+        .MarkManaged(4);
   }
   JSRuntime* rt = Runtime();
   if (!rt || !rt->cppHeap ||
@@ -458,14 +459,14 @@ void MarkForBarrier(const JS::Value& aValue) {
     return;
   }
   JS::GCCellPtr thing = aValue.toGCCellPtr();
-  CellTail* tail = TailOf(thing.asCell(), thing.kind());
-  if (!tail) {
+  CellRef ref = RefOf(thing.asCell(), thing.kind());
+  if (!ref) {
     return;
   }
   if (rt->inGC) {
     gBarrierMarksInGC[2]++;
   }
-  MarkCellDuringMarking(rt->isolate, tail);
+  ref.MarkDuringMarking(rt->isolate);
 }
 
 }
@@ -583,9 +584,122 @@ bool DefineAccessorById(JSContext* aCx, JS::HandleObject aObj,
   return DefineStrict(aCx, aObj, aId, desc);
 }
 
+NativeTemplate* AccessorTemplate(JSContext* aCx, const JSNativeWrapper& aOp,
+                                 unsigned aNargs, JS::HandleId aId,
+                                 bool aGetter) {
+  unsigned kind = aGetter ? 1u : 2u;
+  if (NativeTemplate* found = FindNativeTemplate(aCx, aOp.op, aOp.info, aNargs,
+                                                 aId, kind)) {
+    return found;
+  }
+  if (!aId.isString() || !StringCell::from(aId.toString())->tail.pinned) {
+    return nullptr;
+  }
+  JS::Rooted<JSString*> name(
+      aCx, IdToFunctionName(aCx, aId, aGetter ? "get " : "set "));
+  if (!name) {
+    return nullptr;
+  }
+  return CreateNativeTemplate(aCx, aOp.op, aOp.info, aNargs, aId, kind, name);
+}
+
+NativeTemplate* MethodTemplate(JSContext* aCx, const JSFunctionSpec* aFs,
+                               JS::HandleId aId) {
+  if (aFs->selfHostedName || (aFs->flags & JSFUN_CONSTRUCTOR) ||
+      !aFs->call.op) {
+    return nullptr;
+  }
+  if (NativeTemplate* found = FindNativeTemplate(
+          aCx, aFs->call.op, aFs->call.info, aFs->nargs, aId, 0u)) {
+    return found;
+  }
+  if (!aId.isString() || !StringCell::from(aId.toString())->tail.pinned) {
+    return nullptr;
+  }
+  JS::Rooted<JSString*> name(aCx, aId.toString());
+  return CreateNativeTemplate(aCx, aFs->call.op, aFs->call.info, aFs->nargs,
+                              aId, 0u, name);
+}
+
+bool DefineTemplateMethodById(JSContext* aCx, JS::HandleObject aObj,
+                              JS::HandleId aId, NativeTemplate* aMethod,
+                              unsigned aAttrs) {
+  AutoNoResolve noResolve(aCx, aObj.get(), aId.get());
+  AutoV8 v8(aCx);
+  v8::Isolate* isolate = v8.isolate();
+  v8::TryCatch tc(isolate);
+  v8::Local<v8::Function> fn = NativeTemplateFunction(aCx, aMethod);
+  if (fn.IsEmpty()) {
+    v8.Check(tc);
+    return false;
+  }
+  v8::PropertyDescriptor desc(fn, !(aAttrs & JSPROP_READONLY));
+  desc.set_enumerable(aAttrs & JSPROP_ENUMERATE);
+  desc.set_configurable(!(aAttrs & JSPROP_PERMANENT));
+  v8::Maybe<bool> ok = ToV8(aCx, aObj.get())
+                           ->DefineProperty(v8.context(), NameOf(aCx, aId), desc);
+  if (ok.IsNothing()) {
+    v8.Check(tc);
+    return false;
+  }
+  if (!ok.FromJust()) {
+    return ReportOpFailure(aCx, aId, JSMSG_CANT_REDEFINE_PROP);
+  }
+  return true;
+}
+
+bool DefineTemplateAccessorById(JSContext* aCx, JS::HandleObject aObj,
+                                JS::HandleId aId, NativeTemplate* aGetter,
+                                NativeTemplate* aSetter, unsigned aAttrs) {
+  AutoNoResolve noResolve(aCx, aObj.get(), aId.get());
+  AutoV8 v8(aCx);
+  v8::Isolate* isolate = v8.isolate();
+  v8::TryCatch tc(isolate);
+  v8::Local<v8::Value> getter = v8::Undefined(isolate);
+  v8::Local<v8::Value> setter = v8::Undefined(isolate);
+  if (aGetter) {
+    v8::Local<v8::Function> fn = NativeTemplateFunction(aCx, aGetter);
+    if (fn.IsEmpty()) {
+      v8.Check(tc);
+      return false;
+    }
+    getter = fn;
+  }
+  if (aSetter) {
+    v8::Local<v8::Function> fn = NativeTemplateFunction(aCx, aSetter);
+    if (fn.IsEmpty()) {
+      v8.Check(tc);
+      return false;
+    }
+    setter = fn;
+  }
+  v8::PropertyDescriptor desc(getter, setter);
+  desc.set_enumerable(aAttrs & JSPROP_ENUMERATE);
+  desc.set_configurable(!(aAttrs & JSPROP_PERMANENT));
+  v8::Maybe<bool> ok = ToV8(aCx, aObj.get())
+                           ->DefineProperty(v8.context(), NameOf(aCx, aId), desc);
+  if (ok.IsNothing()) {
+    v8.Check(tc);
+    return false;
+  }
+  if (!ok.FromJust()) {
+    return ReportOpFailure(aCx, aId, JSMSG_CANT_REDEFINE_PROP);
+  }
+  return true;
+}
+
 bool DefineNativeAccessorById(JSContext* aCx, JS::HandleObject aObj,
                               JS::HandleId aId, const JSNativeWrapper& aGet,
                               const JSNativeWrapper& aSet, unsigned aAttrs) {
+  NativeTemplate* getterTemplate =
+      aGet.op ? AccessorTemplate(aCx, aGet, 0, aId, true) : nullptr;
+  NativeTemplate* setterTemplate =
+      aSet.op ? AccessorTemplate(aCx, aSet, 1, aId, false) : nullptr;
+  if ((aGet.op || aSet.op) && (!aGet.op || getterTemplate) &&
+      (!aSet.op || setterTemplate)) {
+    return DefineTemplateAccessorById(aCx, aObj, aId, getterTemplate,
+                                      setterTemplate, aAttrs);
+  }
   JS::Rooted<JSObject*> getter(aCx);
   JS::Rooted<JSObject*> setter(aCx);
   if (aGet.op) {
@@ -653,8 +767,7 @@ bool GetById(JSContext* aCx, JS::HandleObject aObj, JS::HandleId aId,
       return v8.Check(tc);
     }
   }
-  aVp.set(ValueFromV8(aCx, out));
-  return true;
+  return ValueFromV8(aCx, out, aVp);
 }
 
 bool SetById(JSContext* aCx, JS::HandleObject aObj, JS::HandleId aId,
@@ -1069,6 +1182,13 @@ JS_PUBLIC_API bool JS_DefineFunctions(JSContext* cx, JS::Handle<JSObject*> obj,
     if (!JS::PropertySpecNameToPermanentId(cx, fs->name, id.address())) {
       return false;
     }
+    if (NativeTemplate* tpl = MethodTemplate(cx, fs, id)) {
+      if (!DefineTemplateMethodById(cx, obj, id, tpl,
+                                    fs->flags & ~JSFUN_FLAGS_MASK)) {
+        return false;
+      }
+      continue;
+    }
     JSFunction* fun = JS::NewFunctionFromSpec(cx, fs, id);
     if (!fun) {
       return false;
@@ -1149,6 +1269,14 @@ JS_PUBLIC_API bool JS_AlreadyHasOwnPropertyById(JSContext* cx,
     return v8.Check(tc);
   }
   *foundp = found.FromJust();
+  if (*foundp && !id.isInt() && JS_IsGlobalObject(obj.get())) {
+    v8::Local<v8::Value> inner = v8::InnerGlobalOfProxy(v8.isolate(), target);
+    v8::Local<v8::Object> global =
+        inner.IsEmpty() || !inner->IsObject() ? target : inner.As<v8::Object>();
+    if (IsLazyGlobalName(ctx, global, NameOf(cx, id))) {
+      *foundp = false;
+    }
+  }
   return true;
 }
 
@@ -1206,8 +1334,7 @@ JS_PUBLIC_API bool JS_GetElement(JSContext* cx, JS::Handle<JSObject*> obj,
   if (!ToV8(cx, obj.get())->Get(v8.context(), index).ToLocal(&out)) {
     return v8.Check(tc);
   }
-  vp.set(ValueFromV8(cx, out));
-  return true;
+  return ValueFromV8(cx, out, vp);
 }
 
 JS_PUBLIC_API bool JS_SetPropertyById(JSContext* cx, JS::Handle<JSObject*> obj,
@@ -1384,7 +1511,7 @@ bool ConstructImpl(JSContext* cx, JS::HandleValue fun,
     }
   }
   objp.set(ObjectFromV8(cx, out.As<v8::Object>()));
-  return true;
+  return WrapCrossOriginForCaller(cx, objp);
 }
 
 }

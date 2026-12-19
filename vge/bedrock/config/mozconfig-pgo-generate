@@ -1,0 +1,9 @@
+. "$topsrcdir/vge/bedrock/config/mozconfig"
+. "$topsrcdir/vge/bedrock/config/profile-browser"
+
+ac_add_options --as-milestone=release
+ac_add_options --enable-optimize="-O2 /clang:-O3 /clang:-march=x86-64-v3"
+export RUSTC=${RUSTC:-rustc}
+export CARGO=${CARGO:-cargo}
+export RUSTFLAGS="-C target-cpu=x86-64-v3"
+ac_add_options --enable-profile-generate=cross

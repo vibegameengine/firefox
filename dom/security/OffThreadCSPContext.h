@@ -24,6 +24,13 @@ class OffThreadCSPContext final {
   bool IsEvalAllowed(bool& aReportViolation);
   bool IsWasmEvalAllowed(bool& aReportViolation);
 
+  static nsTArray<UniquePtr<const nsCSPPolicy>> ParsePolicies(
+      const mozilla::ipc::CSPInfo& aInfo);
+
+  static bool PermitsLoadWithoutViolation(
+      const nsTArray<UniquePtr<const nsCSPPolicy>>& aPolicies,
+      nsILoadInfo* aLoadInfo, nsIURI* aURI, bool aWasRedirected);
+
  private:
   void EnsureIPCPoliciesRead();
 

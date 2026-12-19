@@ -7,6 +7,7 @@
 #include "js/ColumnNumber.h"
 #include "js/Date.h"
 #include "js/DOMEventDispatch.h"
+#include "js/Initialization.h"
 #include "js/RootingAPI.h"
 #include "js/ScriptPrivate.h"
 #include "js/String.h"
@@ -15,6 +16,7 @@
 #include "jsfriendapi.h"
 #include "mozilla/TextUtils.h"
 #include "scripts/VgeJsScripts.h"
+#include "v8-vge.h"
 #include "unicode/uchar.h"
 
 namespace vge::jsapi {
@@ -27,16 +29,10 @@ namespace {
 JS::DispatchDOMEventCallback sDispatchDOMEventCallback = nullptr;
 JS::XrayJitInfo* sXrayJitInfo = nullptr;
 
-int CurrentFrameCount(v8::Isolate* aIsolate) {
-  v8::HandleScope scope(aIsolate);
-  return v8::StackTrace::CurrentStackTrace(aIsolate, 1 << 16,
-                                           v8::StackTrace::kScriptId)
-      ->GetFrameCount();
-}
-
 bool CallerIsHidden(JSContext* aCx) {
-  std::vector<int>& hidden = State(aCx).hiddenCallerDepths;
-  return !hidden.empty() && hidden.back() == CurrentFrameCount(aCx->isolate);
+  std::vector<uintptr_t>& hidden = State(aCx).hiddenCallerDepths;
+  return !hidden.empty() &&
+         hidden.back() == v8::vge::TopmostJavaScriptFrame(aCx->isolate);
 }
 
 v8::Local<v8::StackFrame> TopFrame(JSContext* aCx) {
@@ -632,12 +628,22 @@ bool JS::DescribeScriptedCaller(JS::AutoFilename* aFilename, JSContext* aCx,
 }
 
 JSObject* JS::GetScriptedCallerGlobal(JSContext* aCx) {
-  v8::HandleScope scope(aCx->isolate);
-  v8::Local<v8::StackFrame> frame = TopFrame(aCx);
-  if (frame.IsEmpty() || CallerIsHidden(aCx)) {
+  uintptr_t frame = v8::vge::TopmostJavaScriptFrame(aCx->isolate);
+  if (frame == 0) {
     return nullptr;
   }
-  if (ScriptData* data = ScriptDataByV8Id(frame->GetScriptId())) {
+  const std::vector<uintptr_t>& hidden = State(aCx).hiddenCallerDepths;
+  if (!hidden.empty() && hidden.back() == frame) {
+    return nullptr;
+  }
+  v8::HandleScope scope(aCx->isolate);
+  int scriptId = v8::StackTrace::CurrentScriptId(aCx->isolate);
+  if (scriptId == v8::Message::kNoScriptIdInfo) {
+    return nullptr;
+  }
+  JS::Realm* incumbent =
+      RealmOfV8Context(aCx, aCx->isolate->GetIncumbentContext());
+  if (ScriptData* data = ScriptDataByV8Id(scriptId, incumbent)) {
     if (data->realm && data->realm->global) {
       return data->realm->global;
     }
@@ -648,11 +654,16 @@ JSObject* JS::GetScriptedCallerGlobal(JSContext* aCx) {
 }
 
 void JS::HideScriptedCaller(JSContext* aCx) {
-  State(aCx).hiddenCallerDepths.push_back(CurrentFrameCount(aCx->isolate));
+  if (!aCx->isolate->InContext()) {
+    State(aCx).hiddenCallerDepths.push_back(0);
+    return;
+  }
+  State(aCx).hiddenCallerDepths.push_back(
+      v8::vge::TopmostJavaScriptFrame(aCx->isolate));
 }
 
 void JS::UnhideScriptedCaller(JSContext* aCx) {
-  std::vector<int>& hidden = State(aCx).hiddenCallerDepths;
+  std::vector<uintptr_t>& hidden = State(aCx).hiddenCallerDepths;
   if (!hidden.empty()) {
     hidden.pop_back();
   }
@@ -825,7 +836,8 @@ bool JS_DeepFreezeObject(JSContext* aCx, JS::HandleObject aObj) {
           !value->IsObject()) {
         continue;
       }
-      if (!values.append(ValueFromV8(aCx, value))) {
+      JS::RootedValue entry(aCx);
+      if (!ValueFromV8(aCx, value, &entry) || !values.append(entry)) {
         return false;
       }
     }
@@ -958,7 +970,7 @@ bool JS_GetPrototype(JSContext* aCx, JS::HandleObject aObj,
   v8::Local<v8::Value> proto = ScriptTarget(aCx, aObj)->GetPrototype();
   aResult.set(proto->IsObject() ? ObjectFromV8(aCx, proto.As<v8::Object>())
                                 : nullptr);
-  return true;
+  return WrapCrossOriginForCaller(aCx, aResult);
 }
 
 bool js::GetObjectProto(JSContext* aCx, JS::Handle<JSObject*> aObj,
@@ -970,7 +982,9 @@ JSObject* js::GetStaticPrototype(JSObject* aObj) {
   JSContext* cx = CurrentContext();
   v8::HandleScope scope(cx->isolate);
   v8::Local<v8::Value> proto = ScriptTarget(cx, aObj)->GetPrototype();
-  return proto->IsObject() ? ObjectFromV8(cx, proto.As<v8::Object>()) : nullptr;
+  JS::RootedObject result(
+      cx, proto->IsObject() ? ObjectFromV8(cx, proto.As<v8::Object>()) : nullptr);
+  return WrapCrossOriginForCaller(cx, &result) ? result.get() : nullptr;
 }
 
 bool JS_SetPrototype(JSContext* aCx, JS::HandleObject aObj,
@@ -1209,15 +1223,7 @@ JSString* JS_DecompileScript(JSContext* aCx, JS::HandleScript aScript) {
     }
     return StringFromV8(aCx, text);
   }
-  v8::Local<v8::String> text;
-  if (!v8::String::NewFromTwoByte(
-           aCx->isolate, reinterpret_cast<const uint16_t*>(data->source.data()),
-           v8::NewStringType::kNormal, int(data->source.size()))
-           .ToLocal(&text)) {
-    JS_ReportOutOfMemory(aCx);
-    return nullptr;
-  }
-  return StringFromV8(aCx, text);
+  return NewJSStringFromSource(aCx, data->source);
 }
 
 JS::Value JS::GetScriptPrivate(JSScript* aScript) {
@@ -1226,12 +1232,34 @@ JS::Value JS::GetScriptPrivate(JSScript* aScript) {
 
 JS::Value JS::GetScriptedCallerPrivate(JSContext* aCx) {
   v8::HandleScope scope(aCx->isolate);
-  v8::Local<v8::StackFrame> frame = TopFrame(aCx);
-  if (frame.IsEmpty()) {
+  int scriptId = v8::StackTrace::CurrentScriptId(aCx->isolate);
+  if (scriptId == v8::Message::kNoScriptIdInfo) {
     return JS::UndefinedValue();
   }
-  ScriptData* data = ScriptDataByV8Id(frame->GetScriptId());
+  ScriptData* data = ScriptDataByV8Id(
+      scriptId, RealmOfV8Context(aCx, aCx->isolate->GetIncumbentContext()));
   return data ? data->privateValue : JS::UndefinedValue();
+}
+
+void vge::jsapi::RetainScriptPrivate(JSContext* aCx, const JS::Value& aValue) {
+  if (aValue.isUndefined()) {
+    return;
+  }
+  MOZ_RELEASE_ASSERT(aCx);
+  if (auto addRef = State(aCx).scriptPrivateAddRef) {
+    addRef(aValue);
+  }
+}
+
+void vge::jsapi::ReleaseScriptPrivate(JSContext* aCx,
+                                      const JS::Value& aValue) {
+  if (aValue.isUndefined()) {
+    return;
+  }
+  MOZ_RELEASE_ASSERT(aCx);
+  if (auto release = State(aCx).scriptPrivateRelease) {
+    release(aValue);
+  }
 }
 
 void JS::SetScriptPrivateReferenceHooks(JSRuntime* aRt,
@@ -1303,24 +1331,171 @@ void JS_SetGlobalJitCompilerOption(JSContext* aCx, JSJitCompilerOption aOpt,
     default:
       break;
   }
-  if (flag) {
+  if (flag &&
+      JS::detail::libraryInitState == JS::detail::InitState::Uninitialized) {
     v8::V8::SetFlagsFromString(flag);
   }
 }
 
 void JS_SetOffthreadBaselineCompilationEnabled(JSContext* aCx, bool aEnabled) {
-  v8::V8::SetFlagsFromString(aEnabled ? "--concurrent-sparkplug"
-                                      : "--no-concurrent-sparkplug");
+  if (JS::detail::libraryInitState == JS::detail::InitState::Uninitialized) {
+    v8::V8::SetFlagsFromString(aEnabled ? "--concurrent-sparkplug"
+                                        : "--no-concurrent-sparkplug");
+  }
 }
 
 void JS_SetOffthreadIonCompilationEnabled(JSContext* aCx, bool aEnabled) {
-  v8::V8::SetFlagsFromString(aEnabled ? "--concurrent-recompilation"
-                                      : "--no-concurrent-recompilation");
+  if (JS::detail::libraryInitState == JS::detail::InitState::Uninitialized) {
+    v8::V8::SetFlagsFromString(aEnabled ? "--concurrent-recompilation"
+                                        : "--no-concurrent-recompilation");
+  }
 }
 
 bool JS::IsGCPoisoning() { return false; }
 
 bool JS::dbg::ShouldAvoidSideEffects(JSContext* aCx) { return false; }
+
+static bool CollectCopiedProperties(JSContext* aCx, v8::Local<v8::Context> ctx,
+                                    v8::Local<v8::Object> src,
+                                    CopiedProperties& aOut) {
+  v8::Isolate* isolate = aCx->isolate;
+  v8::Local<v8::Array> names;
+  if (!src->GetPropertyNames(ctx, v8::KeyCollectionMode::kOwnOnly,
+                             v8::ALL_PROPERTIES, v8::IndexFilter::kIncludeIndices,
+                             v8::KeyConversionMode::kConvertToString)
+           .ToLocal(&names)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < names->Length(); i++) {
+    v8::Local<v8::Value> key, descriptor;
+    if (!names->Get(ctx, i).ToLocal(&key) || !key->IsName()) {
+      return false;
+    }
+    if (!src->GetOwnPropertyDescriptor(ctx, key.As<v8::Name>())
+             .ToLocal(&descriptor)) {
+      return false;
+    }
+    v8::Local<v8::Object> d = descriptor.As<v8::Object>();
+    auto field = [&](const char* aName) {
+      v8::Local<v8::Value> v;
+      if (!d->Get(ctx, v8::String::NewFromUtf8(isolate, aName).ToLocalChecked())
+               .ToLocal(&v)) {
+        v = v8::Undefined(isolate);
+      }
+      return v;
+    };
+    CopiedProperty& property = aOut.properties.emplace_back();
+    property.name.Reset(isolate, key.As<v8::Name>());
+    property.accessor =
+        d->HasOwnProperty(ctx, v8::String::NewFromUtf8Literal(isolate, "get"))
+            .FromMaybe(false);
+    int attributes = v8::None;
+    if (!field("enumerable")->IsTrue()) {
+      attributes |= v8::DontEnum;
+    }
+    if (!field("configurable")->IsTrue()) {
+      attributes |= v8::DontDelete;
+    }
+    if (property.accessor) {
+      property.getter.Reset(isolate, field("get"));
+      property.setter.Reset(isolate, field("set"));
+    } else {
+      property.value.Reset(isolate, field("value"));
+      if (!field("writable")->IsTrue()) {
+        attributes |= v8::ReadOnly;
+      }
+    }
+    property.attributes = v8::PropertyAttribute(attributes);
+    property.name.SetWeak();
+    for (v8::Global<v8::Value>* slot :
+         {&property.getter, &property.setter, &property.value}) {
+      if (!slot->IsEmpty() && slot->Get(isolate)->IsObject()) {
+        slot->SetWeak();
+      }
+    }
+  }
+  return true;
+}
+
+static bool CopiedPropertiesAlive(v8::Isolate* isolate,
+                                  const CopiedProperties& copied,
+                                  v8::Local<v8::Object> src) {
+  if (copied.source.IsEmpty() || copied.source.Get(isolate) != src) {
+    return false;
+  }
+  for (const CopiedProperty& property : copied.properties) {
+    if (property.name.IsEmpty() ||
+        (property.accessor
+             ? property.getter.IsEmpty() || property.setter.IsEmpty()
+             : property.value.IsEmpty())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool InstallCopiedProperties(v8::Isolate* isolate,
+                                    v8::Local<v8::Context> ctx,
+                                    const CopiedProperties& copied,
+                                    v8::Local<v8::Object> dst) {
+  for (const CopiedProperty& property : copied.properties) {
+    v8::Local<v8::Name> name = property.name.Get(isolate);
+    if (property.accessor) {
+      v8::PropertyDescriptor desc(property.getter.Get(isolate),
+                                  property.setter.Get(isolate));
+      desc.set_enumerable(!(property.attributes & v8::DontEnum));
+      desc.set_configurable(!(property.attributes & v8::DontDelete));
+      if (dst->DefineProperty(ctx, name, desc).IsNothing()) {
+        return false;
+      }
+    } else if (dst->DefineOwnProperty(ctx, name, property.value.Get(isolate),
+                                      property.attributes)
+                   .IsNothing()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace vge::jsapi {
+bool CopyUnforgeablePropertiesToV8(JSContext* aCx, v8::Local<v8::Context> aCtx,
+                                   v8::Local<v8::Object> aDst, JSObject* aSrc) {
+  v8::Isolate* isolate = aCx->isolate;
+  v8::TryCatch tryCatch(isolate);
+  v8::Local<v8::Object> src = ScriptTarget(aCx, aSrc);
+  if (src.IsEmpty()) {
+    return false;
+  }
+  if (v8::vge::AdoptAccessorMap(aDst, src)) {
+    return true;
+  }
+  JS::Realm* srcRealm = ObjectCell::from(aSrc)->shape->base.realm;
+  if (srcRealm) {
+    CopiedProperties& copied = RealmData(srcRealm).copiedProperties[aSrc];
+    if (!CopiedPropertiesAlive(isolate, copied, src)) {
+      copied.source.Reset();
+      copied.properties.clear();
+      if (!CollectCopiedProperties(aCx, aCtx, src, copied)) {
+        copied.properties.clear();
+        if (tryCatch.HasCaught() && !tryCatch.HasTerminated()) {
+          aCx->setPending(tryCatch.Exception());
+        }
+        return false;
+      }
+      copied.source.Reset(isolate, src);
+      copied.source.SetWeak();
+    }
+    if (!InstallCopiedProperties(isolate, aCtx, copied, aDst)) {
+      if (tryCatch.HasCaught() && !tryCatch.HasTerminated()) {
+        aCx->setPending(tryCatch.Exception());
+      }
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+}  // namespace vge::jsapi
 
 bool JS_InitializePropertiesFromCompatibleNativeObject(JSContext* aCx,
                                                        JS::HandleObject aDst,
@@ -1331,6 +1506,27 @@ bool JS_InitializePropertiesFromCompatibleNativeObject(JSContext* aCx,
   v8::TryCatch tryCatch(isolate);
   v8::Local<v8::Object> src = ScriptTarget(aCx, aSrc);
   v8::Local<v8::Object> dst = ScriptTarget(aCx, aDst);
+  if (v8::vge::AdoptAccessorMap(dst, src)) {
+    return true;
+  }
+  JS::Realm* srcRealm = ObjectCell::from(aSrc)->shape->base.realm;
+  if (srcRealm) {
+    CopiedProperties& copied = RealmData(srcRealm).copiedProperties[aSrc.get()];
+    if (!CopiedPropertiesAlive(isolate, copied, src)) {
+      copied.source.Reset();
+      copied.properties.clear();
+      if (!CollectCopiedProperties(aCx, ctx, src, copied)) {
+        copied.properties.clear();
+        return v8.Check(tryCatch);
+      }
+      copied.source.Reset(isolate, src);
+      copied.source.SetWeak();
+    }
+    if (!InstallCopiedProperties(isolate, ctx, copied, dst)) {
+      return v8.Check(tryCatch);
+    }
+    return v8.Check(tryCatch);
+  }
   v8::Local<v8::Array> names;
   if (!src->GetPropertyNames(ctx, v8::KeyCollectionMode::kOwnOnly,
                              v8::ALL_PROPERTIES, v8::IndexFilter::kIncludeIndices,
@@ -1398,7 +1594,11 @@ static bool CollectEntries(JSContext* aCx, JS::HandleObject aObj, bool aKeysOnly
     if (!entries->Get(v8.context(), i).ToLocal(&value)) {
       return v8.Check(tryCatch);
     }
-    if (!aOut.append(ValueFromV8(aCx, value))) {
+    JS::RootedValue entry(aCx);
+    if (!ValueFromV8(aCx, value, &entry)) {
+      return false;
+    }
+    if (!aOut.append(entry)) {
       JS_ReportOutOfMemory(aCx);
       return false;
     }
@@ -1569,7 +1769,9 @@ bool js::GetElementsWithAdder(JSContext* aCx, JS::HandleObject aObj,
       if (!object->Get(v8.context(), i).ToLocal(&element)) {
         return v8.Check(tryCatch);
       }
-      val = ValueFromV8(aCx, element);
+      if (!ValueFromV8(aCx, element, &val)) {
+        return false;
+      }
     }
     if (!aAdder->append(aCx, val)) {
       return false;
@@ -1651,24 +1853,21 @@ bool js::SetPropertyIgnoringNamedGetter(
     if (!JS_GetPrototype(aCx, aObj, &proto)) {
       return false;
     }
+    JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> inherited(aCx);
     if (proto) {
-      AutoV8 v8(aCx);
-      v8::TryCatch tryCatch(aCx->isolate);
-      RealmExtra& extra = RealmData(aCx->realm());
-      v8::Local<v8::Value> args[] = {ToV8(aCx, proto), ToV8(aCx, aId),
-                                     ToV8(aCx, aV), ToV8(aCx, aReceiver)};
-      v8::Local<v8::Value> ok;
-      if (!extra.reflectSet.Get(aCx->isolate)
-               ->Call(v8.context(), v8::Undefined(aCx->isolate), 4, args)
-               .ToLocal(&ok)) {
-        return v8.Check(tryCatch);
+      JS::RootedObject holder(aCx);
+      if (!JS_GetPropertyDescriptorById(aCx, proto, aId, &inherited, &holder)) {
+        return false;
       }
-      return ok->IsTrue() ? aResult.succeed() : aResult.failReadOnly();
     }
-    ownDesc.set(JS::PropertyDescriptor::Data(
-        JS::UndefinedValue(),
-        {JS::PropertyAttribute::Configurable, JS::PropertyAttribute::Enumerable,
-         JS::PropertyAttribute::Writable}));
+    if (inherited.isSome()) {
+      ownDesc.set(*inherited);
+    } else {
+      ownDesc.set(JS::PropertyDescriptor::Data(
+          JS::UndefinedValue(),
+          {JS::PropertyAttribute::Configurable, JS::PropertyAttribute::Enumerable,
+           JS::PropertyAttribute::Writable}));
+    }
   } else {
     ownDesc.set(*aOwnDesc);
   }

@@ -34,9 +34,34 @@
 
 #ifdef XP_WIN
 #  include "WMFDecoderModule.h"
+#  include "prlink.h"
 #endif
 
 namespace mozilla {
+
+bool IsGkCodecsAvailable() {
+#ifdef XP_WIN
+  static const bool sAvailable = []() {
+    PRLibrary* lib = PR_LoadLibrary("gkcodecs.dll");
+    return lib != nullptr;
+  }();
+  return sAvailable;
+#else
+  return true;
+#endif
+}
+
+bool IsLgplLibsAvailable() {
+#ifdef XP_WIN
+  static const bool sAvailable = []() {
+    PRLibrary* lib = PR_LoadLibrary("lgpllibs.dll");
+    return lib != nullptr;
+  }();
+  return sAvailable;
+#else
+  return true;
+#endif
+}
 
 using gfx::ColorRange;
 using gfx::CICP::ColourPrimaries;

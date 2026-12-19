@@ -9,6 +9,7 @@
 #include "CookieDBWriteQueue.h"
 #include "CookieLogging.h"
 #include "CookieService.h"
+#include "CookieSitesIndex.h"
 #include "CookieValidation.h"
 #include "mozIStorageAsyncStatement.h"
 #include "mozIStorageBaseStatement.h"
@@ -2106,6 +2107,7 @@ void CookiePersistentStorage::InitDBConn() {
     AddCookieToList(tuple.key.mBaseDomain, tuple.key.mOriginAttributes,
                     tuple.cookie);
   }
+  CookieSitesIndex::MarkLoaded();
 
   if (NS_FAILED(InitDBConnInternal())) {
     COOKIE_LOGSTRING(LogLevel::Warning,

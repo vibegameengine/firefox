@@ -183,7 +183,7 @@ def scan(pid):
 out = {}
 for p in sys.argv[2:]:
     r = scan(int(p))
-    if r:
+    if r and "pws" in r.get("totals", {}):
         out[p] = r
 open(sys.argv[1], "w").write(json.dumps(out))
 for p, r in out.items():

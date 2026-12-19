@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>domain frame</title>
+<body>
+<script>
+window.addEventListener("message", (e) => {
+  if (e.data === "set-domain") {
+    document.domain = "localhost";
+    window.parent.postMessage("domain-set", "*");
+  }
+});
+</script>
+</body>

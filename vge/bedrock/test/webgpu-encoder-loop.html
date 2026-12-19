@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head><title>encoder loop</title></head>
+<body>
+<script type="module">
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+device.addEventListener("uncapturederror", () => {});
+const ops = {
+  encoder: () => device.createCommandEncoder(),
+  pass: () => { const e = device.createCommandEncoder(); e.beginRenderPass({ colorAttachments: [] }).end(); return e; },
+};
+const make = ops[location.hash.slice(1)] || ops.encoder;
+const end = performance.now() + 14000;
+let created = 0;
+function frame() {
+  const stop = performance.now() + 12;
+  const keep = [];
+  while (performance.now() < stop) {
+    keep.push(make());
+    created++;
+  }
+  if (performance.now() < end) {
+    requestAnimationFrame(frame);
+  } else {
+    console.log(`encoderloop ${created}`);
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

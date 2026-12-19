@@ -4444,6 +4444,14 @@ bool nsWindow::DispatchMouseEvent(EventMessage aEventMessage, WPARAM wParam,
   return result;
 }
 
+static bool IsEmbeddedInForeignWindow(HWND aWnd) {
+  if (!aWnd || !(::GetWindowLongPtrW(aWnd, GWL_STYLE) & WS_CHILD)) {
+    return false;
+  }
+  HWND parent = ::GetParent(aWnd);
+  return parent && !WinUtils::IsOurProcessWindow(parent);
+}
+
 HWND nsWindow::GetTopLevelForFocus(HWND aCurWnd) {
   // retrieve the toplevel window or dialogue
   HWND toplevelWnd = nullptr;
@@ -5784,6 +5792,14 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
       if (IsPopup() && IsOwnerForegroundWindow()) {
         *aRetValue = MA_NOACTIVATE;
         result = true;
+      } else if (IsEmbeddedInForeignWindow(mWnd)) {
+        HWND root = ::GetAncestor(mWnd, GA_ROOT);
+        if (root && ::GetForegroundWindow() != root) {
+          ::SetForegroundWindow(root);
+        }
+        if (::GetFocus() != mWnd) {
+          ::SetFocus(mWnd);
+        }
       }
       break;
 
@@ -5822,14 +5838,16 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
       if (!WinUtils::IsOurProcessWindow(HWND(wParam))) {
         RedirectedKeyDownMessageManager::Forget();
       }
-      if (sJustGotActivate) {
+      if (sJustGotActivate || IsEmbeddedInForeignWindow(mWnd)) {
         DispatchFocusToTopLevelWindow(true);
       }
       TaskbarConcealer::OnFocusAcquired(this);
     } break;
 
     case WM_KILLFOCUS:
-      if (sJustGotDeactivate) {
+      if (sJustGotDeactivate ||
+          (IsEmbeddedInForeignWindow(mWnd) &&
+           !WinUtils::IsOurProcessWindow(HWND(wParam)))) {
         DispatchFocusToTopLevelWindow(false);
       } else {
         mLastKillFocusWindow = mWnd;
@@ -7341,6 +7359,8 @@ void nsWindow::SetTransparencyMode(TransparencyMode aMode) {
   if (mCompositorWidgetDelegate) {
     mCompositorWidgetDelegate->UpdateTransparency(aMode);
   }
+
+  UpdateDefaultClearColor();
 }
 
 void nsWindow::UpdateOpaqueRegion(const LayoutDeviceIntRegion& aRegion) {
@@ -8856,6 +8876,7 @@ void nsWindow::MaybeUpdateNativeLockedRegion() {
   // edge.
   static constexpr int kRegionBorder = 5;
   LayoutDeviceIntRect lockedRegionRect = GetClientBounds();
+  lockedRegionRect.MoveTo(WidgetToScreenOffset());
   lockedRegionRect.Deflate(kRegionBorder, kRegionBorder);
 
   RECT winRect = WinUtils::ToWinRect(lockedRegionRect);

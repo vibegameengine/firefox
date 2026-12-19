@@ -2101,6 +2101,7 @@ class nsIWidget : public nsSupportsWeakReference {
   bool ComputeShouldAccelerate();
   virtual bool WidgetTypeSupportsAcceleration() { return true; }
   virtual bool WidgetTypeSupportsNativeCompositing() { return true; }
+  virtual bool RendersToTexture() const { return false; }
 
   /*
    * Call this method when a dialog is opened which has a default button.

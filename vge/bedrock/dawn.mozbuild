@@ -1,0 +1,3 @@
+CXXFLAGS += [
+    "-I%s/Inc" % CONFIG["VGE_DAWN_DIR"],
+]

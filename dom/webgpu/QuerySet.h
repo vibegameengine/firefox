@@ -28,7 +28,7 @@ class QuerySet final : public nsWrapperCache,
 
   QuerySet() = delete;
   QuerySet(Device* const aParent, const dom::GPUQuerySetDescriptor& aDesc,
-           RawId aId);
+           WGPUQuerySetImpl* aHandle);
 
   void Destroy();
 

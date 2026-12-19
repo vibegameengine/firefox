@@ -67,7 +67,7 @@ macro_rules! just_with_jog_metric {
             .expect("Read lock for dynamic metric map was poisoned");
         match map.get(&$id.into()) {
             Some($m) => $f,
-            None => panic!("No (dynamic) metric for id {}", $id),
+            None => return Default::default(),
         }
     }};
 }
@@ -93,7 +93,7 @@ macro_rules! just_with_metric {
         } else {
             match $crate::metrics::__glean_metric_maps::$map.get(&$id.into()) {
                 Some($m) => $f,
-                None => panic!("No metric for id {}", $id),
+                None => return Default::default(),
             }
         }
     };
@@ -145,7 +145,7 @@ macro_rules! just_labeled_with_metric {
             .expect("Read lock for labeled metric map was poisoned");
         match map.get(&$id.into()) {
             Some($m) => $f,
-            None => panic!("No submetric for id {}", $id),
+            None => return Default::default(),
         }
     }};
 }

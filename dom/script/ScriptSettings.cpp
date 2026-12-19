@@ -141,6 +141,14 @@ ScriptSettingsStackEntry::ScriptSettingsStackEntry(nsIGlobalObject* aGlobal,
       "No outer windows allowed");
 }
 
+void ScriptSettingsStackEntry::PushEntry(ScriptSettingsStackEntry* aEntry) {
+  ScriptSettingsStack::Push(aEntry);
+}
+
+void ScriptSettingsStackEntry::PopEntry(ScriptSettingsStackEntry* aEntry) {
+  ScriptSettingsStack::Pop(aEntry);
+}
+
 ScriptSettingsStackEntry::~ScriptSettingsStackEntry() {
   // We must have an actual JS global for the entire time this is on the stack.
   MOZ_ASSERT_IF(mGlobalObject, mGlobalObject->HasJSGlobal());
@@ -180,7 +188,20 @@ static nsIGlobalObject* ClampToSubject(nsIGlobalObject* aGlobalOrNull) {
 }
 
 nsIGlobalObject* GetEntryGlobal() {
-  return ClampToSubject(ScriptSettingsStack::EntryGlobal());
+  if (nsIGlobalObject* entry = ScriptSettingsStack::EntryGlobal()) {
+    return ClampToSubject(entry);
+  }
+  if (IsJSAPIActive()) {
+    JSContext* cx = danger::GetJSContext();
+    JSObject* global = JS::GetScriptedCallerGlobal(cx);
+    if (!global) {
+      global = JS::CurrentGlobalOrNull(cx);
+    }
+    if (global) {
+      return ClampToSubject(xpc::NativeGlobal(global));
+    }
+  }
+  return nullptr;
 }
 
 Document* GetEntryDocument() {
@@ -240,9 +261,7 @@ nsIPrincipal* GetWebIDLCallerPrincipal() {
   MOZ_ASSERT(NS_IsMainThread());
   ScriptSettingsStackEntry* entry = ScriptSettingsStack::EntryPoint();
 
-  // If we have an entry point that is not NoJSAPI, we know it must be an
-  // AutoEntryScript.
-  if (!entry || entry->NoJSAPI()) {
+  if (!entry || !entry->IsAutoEntryScript()) {
     return nullptr;
   }
   AutoEntryScript* aes = static_cast<AutoEntryScript*>(entry);

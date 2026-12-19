@@ -15,6 +15,10 @@
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "nsTHashSet.h"
 
+struct WGPUDeviceImpl;
+struct WGPUDeviceDescriptor;
+struct WGPUStringView;
+
 namespace mozilla {
 namespace dom {
 struct GPUExtensions;
@@ -40,6 +44,9 @@ struct GPURenderPipelineDescriptor;
 struct GPUCommandEncoderDescriptor;
 struct GPUCanvasConfiguration;
 struct GPUQuerySetDescriptor;
+struct GPUBlasDescriptor;
+struct GPUTlasDescriptor;
+struct GPUNeuralRendererDescriptor;
 
 class EventHandlerNonNull;
 class Promise;
@@ -51,18 +58,14 @@ enum class GPUErrorFilter : uint8_t;
 enum class GPUFeatureName : uint8_t;
 class GPULogCallback;
 }  // namespace dom
-namespace ipc {
-enum class ResponseRejectReason;
-}  // namespace ipc
 
 namespace webgpu {
-namespace ffi {
-struct WGPULimits;
-}
 class Adapter;
 class AdapterInfo;
 class BindGroup;
 class BindGroupLayout;
+class Blas;
+class NeuralRenderer;
 class Buffer;
 class CommandEncoder;
 class ComputePipeline;
@@ -78,6 +81,7 @@ class ShaderModule;
 class SupportedFeatures;
 class SupportedLimits;
 class Texture;
+class Tlas;
 class WebGPUChild;
 
 class Device final : public DOMEventTargetHelper,
@@ -88,46 +92,38 @@ class Device final : public DOMEventTargetHelper,
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(Device, DOMEventTargetHelper)
   GPU_DECL_JS_WRAP(Device)
 
+  RefPtr<Adapter> mAdapter;
   RefPtr<SupportedFeatures> mFeatures;
   RefPtr<SupportedLimits> mLimits;
   RefPtr<AdapterInfo> mAdapterInfo;
   const bool mSupportSharedTextureInSwapChain;
 
-  static CheckedInt<uint32_t> BufferStrideWithMask(
-      const gfx::IntSize& aSize, const gfx::SurfaceFormat& aFormat);
+  Device(Adapter* const aParent, const nsAString& aLabel,
+         RefPtr<dom::Promise> aLostPromise);
 
-  explicit Device(Adapter* const aParent, RawId aDeviceId, RawId aQueueId,
-                  RefPtr<SupportedFeatures> aFeatures,
-                  RefPtr<SupportedLimits> aLimits,
-                  RefPtr<AdapterInfo> aAdapterInfo,
-                  RefPtr<dom::Promise> aLostPromise);
+  void SetDescriptorCallbacks(WGPUDeviceDescriptor& aDesc);
+  void Initialize(WGPUDeviceImpl* aHandle, const nsAString& aQueueLabel);
 
-  already_AddRefed<Texture> InitSwapChain(
-      const dom::GPUCanvasConfiguration* const aConfig,
-      const layers::RemoteTextureOwnerId aOwnerId,
-      bool aUseSharedTextureInSwapChain, gfx::SurfaceFormat aFormat,
-      gfx::IntSize aCanvasSize);
   bool CheckNewWarning(const nsACString& aMessage);
 
   void TrackBuffer(Buffer* aBuffer);
   void UntrackBuffer(Buffer* aBuffer);
 
+  void InjectValidationError(const char* aMessage);
+
  private:
   virtual ~Device();
-  // Expires external textures in mExternalTexturesToExpire. Scheduled to run
-  // as a stable state task when an external texture is imported from an
-  // HTMLVideoElement.
   void ExpireExternalTextures();
+  void OnUncapturedError(uint32_t aType, const nsACString& aMessage);
+  void OnLost(uint32_t aReason, const nsACString& aMessage);
 
-  // Used to guard losing the device multiple times.
-  bool mLost;
+  bool mLost = false;
+  bool mDestroyed = false;
   RefPtr<dom::Promise> mLostPromise;
   RefPtr<Queue> mQueue;
   nsTHashSet<nsCString> mKnownWarnings;
   nsTHashSet<Buffer*> mTrackedBuffers;
   ExternalTextureCache mExternalTextureCache;
-  // List of external textures due to be expired in the next automatic expiry
-  // task.
   nsTArray<WeakPtr<ExternalTexture>> mExternalTexturesToExpire;
 
  public:
@@ -147,15 +143,8 @@ class Device final : public DOMEventTargetHelper,
   static dom::GPUTextureDescriptor SwapChainTextureDescriptor(
       const dom::GPUCanvasConfiguration& aConfig,
       const gfx::IntSize& aCanvasSize);
-  already_AddRefed<Texture> CreateTextureForSwapChain(
-      const dom::GPUCanvasConfiguration* const aConfig,
-      const gfx::IntSize& aCanvasSize,
-      const layers::RemoteTextureOwnerId aOwnerId);
   already_AddRefed<Texture> CreateTexture(
       const dom::GPUTextureDescriptor& aDesc);
-  already_AddRefed<Texture> CreateTexture(
-      const dom::GPUTextureDescriptor& aDesc,
-      Maybe<layers::RemoteTextureOwnerId> aOwnerId);
   already_AddRefed<ExternalTexture> ImportExternalTexture(
       const dom::GPUExternalTextureDescriptor& aDesc, ErrorResult& aRv);
   already_AddRefed<Sampler> CreateSampler(
@@ -168,6 +157,11 @@ class Device final : public DOMEventTargetHelper,
 
   already_AddRefed<QuerySet> CreateQuerySet(
       const dom::GPUQuerySetDescriptor& aDesc, ErrorResult& aRv);
+
+  already_AddRefed<Blas> CreateBlas(const dom::GPUBlasDescriptor& aDesc);
+  already_AddRefed<Tlas> CreateTlas(const dom::GPUTlasDescriptor& aDesc);
+  already_AddRefed<NeuralRenderer> CreateNeuralRenderer(
+      const dom::GPUNeuralRendererDescriptor& aDesc);
 
   already_AddRefed<BindGroupLayout> CreateBindGroupLayout(
       const dom::GPUBindGroupLayoutDescriptor& aDesc);
@@ -191,12 +185,11 @@ class Device final : public DOMEventTargetHelper,
   already_AddRefed<dom::Promise> PopErrorScope(ErrorResult& aRv);
 
   void Destroy();
+  void DisconnectFromOwner() override;
 
   IMPL_EVENT_HANDLER(uncapturederror)
 };
 
-// We can't use MOZ_CAN_RUN_SCRIPT since it's called by a function that has its
-// declaration generated by cbindgen.
 MOZ_CAN_RUN_SCRIPT_BOUNDARY
 void reportCompilationMessagesToConsole(
     const RefPtr<ShaderModule>& aShaderModule,

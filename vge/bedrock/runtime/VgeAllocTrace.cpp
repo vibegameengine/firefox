@@ -557,6 +557,9 @@ void WriteReport(const char* aPath) {
 }
 
 void InstallAllocTrace() {
+#if defined(RELEASE_OR_BETA) && !defined(VGE_ENABLE_DEBUG_HOOKS)
+  return;
+#else
   if (!PR_GetEnv("VGE_ALLOC_TRACE")) {
     return;
   }
@@ -567,11 +570,12 @@ void InstallAllocTrace() {
   sAllocateStub.Set(sNtdll, "NtAllocateVirtualMemory", &AllocateHook);
   sAllocateExStub.Set(sNtdll, "NtAllocateVirtualMemoryEx", &AllocateExHook);
   sFreeStub.Set(sNtdll, "NtFreeVirtualMemory", &FreeHook);
-  LoadLibraryW(L"win32u.dll");
+  LoadLibraryExW(L"win32u.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   sWin32u.Init("win32u.dll");
   sLock2Stub.Set(sWin32u, "NtGdiDdDDILock2", &Lock2Hook);
   sLockStub.Set(sWin32u, "NtGdiDdDDILock", &LockHook);
   InstallDdiHooks(DdiExports(), std::make_index_sequence<256>());
+#endif
 }
 
 void ScheduleAllocTraceReport() {

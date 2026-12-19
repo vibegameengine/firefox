@@ -53,6 +53,7 @@
 #include "js/TypeDecls.h"
 #include "js/Value.h"
 #include "js/Wrapper.h"
+#include "js/friend/MicroTask.h"
 #include "jsapi.h"
 #include "jsfriendapi.h"
 #include "mozAutoDocUpdate.h"
@@ -4905,6 +4906,10 @@ nsIPrincipal* nsContentUtils::SubjectPrincipal() {
   // release-mode assert during realm creation against using this principal on
   // an actual global.
   if (!realm) {
+    if (JS::Realm* microtaskRealm = JS::GetActiveNativeMicroTaskRealm(cx)) {
+      JSPrincipals* principals = JS::GetRealmPrincipals(microtaskRealm);
+      return nsJSPrincipals::get(principals);
+    }
     return sNullSubjectPrincipal;
   }
 

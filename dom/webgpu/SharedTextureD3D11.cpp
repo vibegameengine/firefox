@@ -5,47 +5,43 @@
 #include "SharedTextureD3D11.h"
 
 #include <d3d11.h>
-#include <d3d12.h>
 
-#include <atomic>
+#include <vector>
 
-#include "prenv.h"
-
+#include "dawn/dawn_proc_table.h"
+#include "dawn/webgpu.h"
 #include "mozilla/gfx/DeviceManagerDx.h"
 #include "mozilla/gfx/Logging.h"
+#include "mozilla/ipc/Shmem.h"
 #include "mozilla/layers/CompositeProcessFencesHolderMap.h"
 #include "mozilla/layers/FenceD3D11.h"
-#include "mozilla/webgpu/WebGPUParent.h"
+#include "vge/webgpu/VgeDawnWire.h"
 
 namespace mozilla::webgpu {
 
-static std::atomic<int> sLiveSharedTextures{0};
-static std::atomic<int> sCreatedSharedTextures{0};
+namespace {
 
-// static
-UniquePtr<SharedTextureD3D11> SharedTextureD3D11::Create(
-    WebGPUParent* aParent, const ffi::WGPUDeviceId aDeviceId,
-    const uint32_t aWidth, const uint32_t aHeight,
-    const struct ffi::WGPUTextureFormat aFormat,
-    const ffi::WGPUTextureUsages aUsage) {
+const DawnProcTable& SharedTexProcs() { return vge::webgpu::DawnServer::Procs(); }
+
+RefPtr<gfx::FileHandleWrapper> DuplicateFileHandle(HANDLE aHandle) {
+  HANDLE duplicated = nullptr;
+  if (!::DuplicateHandle(::GetCurrentProcess(), aHandle,
+                         ::GetCurrentProcess(), &duplicated, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS)) {
+    return nullptr;
+  }
+  return new gfx::FileHandleWrapper(UniqueFileHandle(duplicated));
+}
+
+}
+
+UniquePtr<SharedTextureD3D11> SharedTextureD3D11::Create(uint32_t aWidth,
+                                                         uint32_t aHeight,
+                                                         uint32_t aFormat,
+                                                         uint32_t aUsage) {
   auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
   if (!fencesHolderMap) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     gfxCriticalNoteOnce << "Failed to get FencesHolderMap";
-    return nullptr;
-  }
-
-  RefPtr<gfx::FileHandleWrapper> fenceHandle =
-      aParent->GetDeviceFenceHandle(aDeviceId);
-  if (!fenceHandle) {
-    gfxCriticalNoteOnce << "Failed to get fenceHandle";
-    return nullptr;
-  }
-
-  RefPtr<layers::FenceD3D11> fence =
-      layers::FenceD3D11::CreateFromHandle(fenceHandle, /* aDevice */ nullptr);
-  if (!fence) {
-    gfxCriticalNoteOnce << "Failed create FenceD3D11";
     return nullptr;
   }
 
@@ -56,19 +52,17 @@ UniquePtr<SharedTextureD3D11> SharedTextureD3D11::Create(
     return nullptr;
   }
 
-  if (aFormat.tag != ffi::WGPUTextureFormat_Bgra8Unorm) {
-    gfxCriticalNoteOnce << "Non supported format: " << aFormat.tag;
+  if (aFormat != WGPUTextureFormat_BGRA8Unorm || aWidth == 0 ||
+      aHeight == 0) {
     return nullptr;
   }
 
   CD3D11_TEXTURE2D_DESC desc(
       DXGI_FORMAT_B8G8R8A8_UNORM, aWidth, aHeight, 1, 1,
       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-
-  if (aUsage & WGPUTextureUsages_STORAGE_BINDING) {
+  if (aUsage & WGPUTextureUsage_StorageBinding) {
     desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
   }
-
   desc.MiscFlags =
       D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
@@ -104,89 +98,192 @@ UniquePtr<SharedTextureD3D11> SharedTextureD3D11::Create(
 
   return MakeUnique<SharedTextureD3D11>(aWidth, aHeight, aFormat, aUsage,
                                         texture, std::move(handle),
-                                        fencesHolderId, std::move(fence));
+                                        fencesHolderId);
 }
 
 SharedTextureD3D11::SharedTextureD3D11(
-    const uint32_t aWidth, const uint32_t aHeight,
-    const struct ffi::WGPUTextureFormat aFormat,
-    const ffi::WGPUTextureUsages aUsage, const RefPtr<ID3D11Texture2D> aTexture,
+    uint32_t aWidth, uint32_t aHeight, uint32_t aFormat, uint32_t aUsage,
+    const RefPtr<ID3D11Texture2D> aTexture,
     RefPtr<gfx::FileHandleWrapper>&& aSharedHandle,
-    const layers::CompositeProcessFencesHolderId aFencesHolderId,
-    RefPtr<layers::FenceD3D11>&& aWriteFence)
+    const layers::CompositeProcessFencesHolderId aFencesHolderId)
     : SharedTexture(aWidth, aHeight, aFormat, aUsage),
       mTexture(aTexture),
       mSharedHandle(std::move(aSharedHandle)),
-      mFencesHolderId(aFencesHolderId),
-      mWriteFence(std::move(aWriteFence)) {
+      mFencesHolderId(aFencesHolderId) {
   MOZ_ASSERT(mTexture);
-  int live = ++sLiveSharedTextures;
-  int created = ++sCreatedSharedTextures;
-  static const bool sLog = !!PR_GetEnv("VGE_WGPU_LOG");
-  if (sLog && created % 50 == 0) {
-    printf_stderr("VGEWGPU shared-textures created=%d live=%d\n", created,
-                  live);
-  }
 }
 
 SharedTextureD3D11::~SharedTextureD3D11() {
-  --sLiveSharedTextures;
+  if (mAccessTexture) {
+    EndAccess();
+  }
+  ReleaseMemory();
   auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
   if (fencesHolderMap) {
     fencesHolderMap->Unregister(mFencesHolderId);
-  } else {
-    gfxCriticalNoteOnce << "CompositeProcessFencesHolderMap does not exist";
   }
 }
 
-ID3D12Resource* SharedTextureD3D11::GetD3D12Resource(
-    ID3D12Device* aDevice, ID3D12CommandQueue* aQueue) {
-  auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
-  MOZ_ASSERT(fencesHolderMap);
-  auto fences = fencesHolderMap->TakeAllFencesAndForget(mFencesHolderId);
-  for (const auto& fence : fences) {
-    if (auto* fenceD3D11 = fence ? fence->AsFenceD3D11() : nullptr) {
-      fenceD3D11->WaitOnD3D12Queue(aDevice, aQueue);
-    }
+void SharedTextureD3D11::ReleaseMemory() {
+  if (mImportedFence) {
+    SharedTexProcs().sharedFenceRelease(mImportedFence);
+    mImportedFence = nullptr;
   }
-  if (!mD3D12Resource || mD3D12Device != aDevice) {
-    RefPtr<ID3D12Resource> resource;
-    HRESULT hr = aDevice->OpenSharedHandle(
-        mSharedHandle->GetHandle(), __uuidof(ID3D12Resource),
-        (void**)(ID3D12Resource**)getter_AddRefs(resource));
-    if (FAILED(hr) || !resource) {
-      gfxCriticalNoteOnce << "OpenSharedHandle for D3D12 failed: "
-                          << gfx::hexa(hr);
+  mImportedFenceHandle = nullptr;
+  mExportedFenceHandle = nullptr;
+  mWriteFence = nullptr;
+  if (mMemory) {
+    SharedTexProcs().sharedTextureMemoryRelease(mMemory);
+    mMemory = nullptr;
+  }
+  if (mDevice) {
+    SharedTexProcs().deviceRelease(mDevice);
+    mDevice = nullptr;
+  }
+}
+
+WGPUTexture SharedTextureD3D11::BeginAccess(WGPUDevice aDevice,
+                                            const WGPUTextureDescriptor& aDesc) {
+  MOZ_ASSERT(!mAccessTexture);
+  const DawnProcTable& procs = SharedTexProcs();
+
+  if (mDevice != aDevice) {
+    ReleaseMemory();
+    WGPUSharedTextureMemoryDXGISharedHandleDescriptor dxgi =
+        WGPU_SHARED_TEXTURE_MEMORY_DXGI_SHARED_HANDLE_DESCRIPTOR_INIT;
+    dxgi.handle = mSharedHandle->GetHandle();
+    dxgi.useKeyedMutex = false;
+    WGPUSharedTextureMemoryDescriptor desc =
+        WGPU_SHARED_TEXTURE_MEMORY_DESCRIPTOR_INIT;
+    desc.nextInChain = &dxgi.chain;
+    mMemory = procs.deviceImportSharedTextureMemory(aDevice, &desc);
+    if (!mMemory) {
       return nullptr;
     }
-    mD3D12Resource = std::move(resource);
-    mD3D12Device = aDevice;
+    procs.deviceAddRef(aDevice);
+    mDevice = aDevice;
   }
-  RefPtr<ID3D12Resource> result = mD3D12Resource;
-  return result.forget().take();
+
+  WGPUTexture texture = procs.sharedTextureMemoryCreateTexture(mMemory, &aDesc);
+  if (!texture) {
+    return nullptr;
+  }
+
+  std::vector<WGPUSharedFence> fences;
+  std::vector<uint64_t> values;
+  if (auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get()) {
+    for (const auto& fence :
+         fencesHolderMap->TakeAllFencesAndForget(mFencesHolderId)) {
+      auto* fenceD3D11 = fence ? fence->AsFenceD3D11() : nullptr;
+      if (!fenceD3D11 || !fenceD3D11->mHandle) {
+        continue;
+      }
+      WGPUSharedFence imported = nullptr;
+      HANDLE rawHandle = fenceD3D11->mHandle->GetHandle();
+      if (mImportedFence && mImportedFenceHandle &&
+          mImportedFenceHandle->GetHandle() == rawHandle) {
+        imported = mImportedFence;
+        procs.sharedFenceAddRef(imported);
+      } else {
+        WGPUSharedFenceDXGISharedHandleDescriptor dxgi =
+            WGPU_SHARED_FENCE_DXGI_SHARED_HANDLE_DESCRIPTOR_INIT;
+        dxgi.handle = rawHandle;
+        WGPUSharedFenceDescriptor desc = WGPU_SHARED_FENCE_DESCRIPTOR_INIT;
+        desc.nextInChain = &dxgi.chain;
+        imported = procs.deviceImportSharedFence(aDevice, &desc);
+        if (imported) {
+          if (mImportedFence) {
+            procs.sharedFenceRelease(mImportedFence);
+          }
+          mImportedFence = imported;
+          procs.sharedFenceAddRef(mImportedFence);
+          mImportedFenceHandle = fenceD3D11->mHandle;
+        }
+      }
+      if (imported) {
+        fences.push_back(imported);
+        values.push_back(fenceD3D11->GetFenceValue());
+      }
+    }
+  }
+
+  WGPUSharedTextureMemoryBeginAccessDescriptor begin =
+      WGPU_SHARED_TEXTURE_MEMORY_BEGIN_ACCESS_DESCRIPTOR_INIT;
+  begin.initialized = false;
+  begin.fenceCount = fences.size();
+  begin.fences = fences.data();
+  begin.signaledValueCount = values.size();
+  begin.signaledValues = values.data();
+  const WGPUStatus status =
+      procs.sharedTextureMemoryBeginAccess(mMemory, texture, &begin);
+  for (WGPUSharedFence fence : fences) {
+    procs.sharedFenceRelease(fence);
+  }
+  if (status != WGPUStatus_Success) {
+    procs.textureRelease(texture);
+    return nullptr;
+  }
+
+  mAccessTexture = texture;
+  mWritten = false;
+  procs.textureAddRef(texture);
+  return texture;
 }
 
-void* SharedTextureD3D11::GetSharedTextureHandle() {
-  RefPtr<ID3D11Device> device;
-  mTexture->GetDevice(getter_AddRefs(device));
-  auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
-  MOZ_ASSERT(fencesHolderMap);
+bool SharedTextureD3D11::EndAccess() {
+  if (!mAccessTexture) {
+    return false;
+  }
+  const DawnProcTable& procs = SharedTexProcs();
 
-  // XXX deliver fences to wgpu
-  auto fences = fencesHolderMap->TakeAllFencesAndForget(mFencesHolderId);
-  layers::FenceD3D11::WaitD3D11Fences(fences, device);
+  WGPUSharedTextureMemoryEndAccessState state =
+      WGPU_SHARED_TEXTURE_MEMORY_END_ACCESS_STATE_INIT;
+  const WGPUStatus status =
+      procs.sharedTextureMemoryEndAccess(mMemory, mAccessTexture, &state);
 
-  return mSharedHandle->GetHandle();
+  bool ok = status == WGPUStatus_Success;
+  if (ok && state.fenceCount > 0) {
+    WGPUSharedFenceDXGISharedHandleExportInfo dxgi =
+        WGPU_SHARED_FENCE_DXGI_SHARED_HANDLE_EXPORT_INFO_INIT;
+    WGPUSharedFenceExportInfo info = WGPU_SHARED_FENCE_EXPORT_INFO_INIT;
+    info.nextInChain = &dxgi.chain;
+    procs.sharedFenceExportInfo(state.fences[0], &info);
+    if (mWriteFence && dxgi.handle && dxgi.handle == mExportedFenceHandle) {
+      mWriteFence = mWriteFence->CloneFromHandle();
+    } else {
+      mWriteFence = nullptr;
+      mExportedFenceHandle = nullptr;
+      RefPtr<gfx::FileHandleWrapper> handle =
+          DuplicateFileHandle(static_cast<HANDLE>(dxgi.handle));
+      if (handle) {
+        mWriteFence = layers::FenceD3D11::CreateFromHandle(handle, nullptr);
+        if (mWriteFence) {
+          mExportedFenceHandle = dxgi.handle;
+        }
+      }
+    }
+    if (mWriteFence) {
+      mWriteFence->Update(state.signaledValues[0]);
+    } else {
+      ok = false;
+    }
+  }
+  procs.sharedTextureMemoryEndAccessStateFreeMembers(state);
+  procs.textureRelease(mAccessTexture);
+  mAccessTexture = nullptr;
+  mWritten = ok;
+  return ok;
 }
 
 Maybe<layers::SurfaceDescriptor> SharedTextureD3D11::ToSurfaceDescriptor() {
-  MOZ_ASSERT(mSubmissionIndex > 0);
-
-  mWriteFence->Update(mSubmissionIndex);
-
+  if (!mWritten) {
+    return Nothing();
+  }
   auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
   MOZ_ASSERT(fencesHolderMap);
-  fencesHolderMap->SetWriteFence(mFencesHolderId, mWriteFence);
+  if (mWriteFence) {
+    fencesHolderMap->SetWriteFence(mFencesHolderId, mWriteFence);
+  }
 
   const auto format = gfx::SurfaceFormat::B8G8R8A8;
   return Some(layers::SurfaceDescriptorD3D10(
@@ -204,22 +301,23 @@ void SharedTextureD3D11::GetSnapshot(const ipc::Shmem& aDestShmem,
   RefPtr<ID3D11Device> device;
   mTexture->GetDevice(getter_AddRefs(device));
   if (!device) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     gfxCriticalNoteOnce << "Failed to get ID3D11Device";
     return;
+  }
+
+  if (mWriteFence) {
+    mWriteFence->Wait(device);
   }
 
   RefPtr<ID3D11DeviceContext> deviceContext;
   device->GetImmediateContext(getter_AddRefs(deviceContext));
   if (!deviceContext) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     gfxCriticalNoteOnce << "Failed to get ID3D11DeviceContext";
     return;
   }
 
   D3D11_TEXTURE2D_DESC textureDesc = {0};
   mTexture->GetDesc(&textureDesc);
-
   textureDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   textureDesc.Usage = D3D11_USAGE_STAGING;
   textureDesc.BindFlags = 0;
@@ -230,7 +328,6 @@ void SharedTextureD3D11::GetSnapshot(const ipc::Shmem& aDestShmem,
   HRESULT hr = device->CreateTexture2D(&textureDesc, nullptr,
                                        getter_AddRefs(cpuTexture));
   if (FAILED(hr)) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     gfxCriticalNote << "Failed to create ID3D11Texture2D: " << gfx::hexa(hr);
     return;
   }
@@ -240,17 +337,15 @@ void SharedTextureD3D11::GetSnapshot(const ipc::Shmem& aDestShmem,
   D3D11_MAPPED_SUBRESOURCE map;
   hr = deviceContext->Map(cpuTexture, 0, D3D11_MAP_READ, 0, &map);
   if (FAILED(hr)) {
-    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
     gfxCriticalNote << "Failed to map ID3D11Texture2D: " << gfx::hexa(hr);
     return;
   }
 
   uint8_t* src = static_cast<uint8_t*>(map.pData);
   uint8_t* dst = aDestShmem.get<uint8_t>();
-
-  const size_t src_stride = static_cast<size_t>(map.RowPitch);
+  const size_t srcStride = static_cast<size_t>(map.RowPitch);
   const size_t bytesPerRow = static_cast<size_t>(mWidth) * 4;
-  MOZ_RELEASE_ASSERT(src_stride >= bytesPerRow);
+  MOZ_RELEASE_ASSERT(srcStride >= bytesPerRow);
   MOZ_RELEASE_ASSERT(aDestStride >= bytesPerRow);
 
   for (uint32_t y = 0; y < mHeight; y++) {
@@ -258,7 +353,7 @@ void SharedTextureD3D11::GetSnapshot(const ipc::Shmem& aDestShmem,
     if (bytesPerRow < aDestStride) {
       memset(dst + bytesPerRow, 0, aDestStride - bytesPerRow);
     }
-    src += src_stride;
+    src += srcStride;
     dst += aDestStride;
   }
   deviceContext->Unmap(cpuTexture, 0);

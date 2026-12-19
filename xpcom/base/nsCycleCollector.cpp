@@ -2629,6 +2629,11 @@ NS_IMPL_CYCLE_COLLECTION_TRACE_BEGIN(JSPurpleBuffer)
   NS_TRACE_SEGMENTED_ARRAY(mObjects, JSObject*)
 NS_IMPL_CYCLE_COLLECTION_TRACE_END
 
+namespace vge::jsapi {
+bool DirectHandleIsGray(const DirectHandle& aHandle);
+JSObject* DirectHandleNoteCC(const DirectHandle& aHandle);
+}  // namespace vge::jsapi
+
 class SnowWhiteKiller : public TraceCallbacks {
   struct SnowWhiteObject {
     void* mPointer;
@@ -2730,6 +2735,9 @@ class SnowWhiteKiller : public TraceCallbacks {
 
   virtual void Trace(nsWrapperCache* aWrapperCache, const char* aName,
                      void* aClosure) const override {
+    if (aWrapperCache->HasKnownLiveWrapper()) {
+      return;
+    }
     AppendJSObjectToPurpleBuffer(aWrapperCache->GetWrapperPreserveColor());
   }
 
@@ -2746,6 +2754,13 @@ class SnowWhiteKiller : public TraceCallbacks {
 
   virtual void Trace(JS::Heap<JSFunction*>* aFunction, const char* aName,
                      void* aClosure) const override {}
+
+  virtual void Trace(vge::jsapi::DirectHandle* aPtr, const char* aName,
+                     void* aClosure) const override {
+    if (vge::jsapi::DirectHandleIsGray(*aPtr)) {
+      AppendJSObjectToPurpleBuffer(vge::jsapi::DirectHandleNoteCC(*aPtr));
+    }
+  }
 
  private:
   RefPtr<nsCycleCollector> mCollector;
@@ -3054,6 +3069,8 @@ void nsCycleCollector::ScanIncrementalRoots() {
       hasJSRuntime ? mCCJSRuntime->GCThingParticipant() : nullptr;
   nsCycleCollectionParticipant* zoneParticipant =
       hasJSRuntime ? mCCJSRuntime->ZoneParticipant() : nullptr;
+  nsCycleCollectionParticipant* v8GrayNodeParticipant =
+      hasJSRuntime ? CycleCollectedJSRuntime::V8GrayNodeParticipant() : nullptr;
   bool hasLogger = !!mLogger;
 
   NodePool::Enumerator etor(mGraph.mNodes);
@@ -3083,6 +3100,11 @@ void nsCycleCollector::ScanIncrementalRoots() {
       } else if (pi->mParticipant == zoneParticipant) {
         JS::Zone* zone = static_cast<JS::Zone*>(pi->mPointer);
         if (js::ZoneGlobalsAreAllGray(zone)) {
+          continue;
+        }
+      } else if (pi->mParticipant == v8GrayNodeParticipant) {
+        if (js::VgeIsLazyGrayNodeStillGray(mCCJSRuntime->Runtime(),
+                                           pi->mPointer)) {
           continue;
         }
       } else {
@@ -3269,6 +3291,9 @@ bool nsCycleCollector::CollectWhite() {
     bool hasJSRuntime = !!mCCJSRuntime;
     nsCycleCollectionParticipant* zoneParticipant =
         hasJSRuntime ? mCCJSRuntime->ZoneParticipant() : nullptr;
+    nsCycleCollectionParticipant* v8GrayNodeParticipant =
+        hasJSRuntime ? CycleCollectedJSRuntime::V8GrayNodeParticipant()
+                     : nullptr;
 
     NodePool::Enumerator etor(mGraph.mNodes);
     while (!etor.IsDone()) {
@@ -3281,12 +3306,15 @@ bool nsCycleCollector::CollectWhite() {
           if (MOZ_UNLIKELY(pinfo->mParticipant == zoneParticipant)) {
             ++numWhiteJSZones;
             zone = static_cast<JS::Zone*>(pinfo->mPointer);
+            mCCJSRuntime->AddZoneWaitingForGC(zone);
+          } else if (MOZ_UNLIKELY(pinfo->mParticipant ==
+                                  v8GrayNodeParticipant)) {
           } else {
             JS::GCCellPtr ptr(pinfo->mPointer,
                               JS::GCThingTraceKind(pinfo->mPointer));
             zone = JS::GetTenuredGCThingZone(ptr);
+            mCCJSRuntime->AddZoneWaitingForGC(zone);
           }
-          mCCJSRuntime->AddZoneWaitingForGC(zone);
         } else {
           whiteNodes.InfallibleAppend(pinfo);
           pinfo->mParticipant->Root(pinfo->mPointer);

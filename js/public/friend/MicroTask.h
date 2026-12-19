@@ -317,6 +317,15 @@ JS_PUBLIC_API bool HasRegularMicroTasks(JSContext* cx);
 // Returns the length of the regular microtask queue.
 JS_PUBLIC_API size_t GetRegularMicroTaskCount(JSContext* cx);
 
+JS_PUBLIC_API bool EnqueueNativeMicroTask(JSContext* cx,
+                                          void (*callback)(void*),
+                                          void (*cleanup)(void*), void* data);
+JS_PUBLIC_API bool HasPendingNativeMicroTasks(JSContext* cx);
+JS_PUBLIC_API bool ShouldDrainNativeMicroTasksBeforeRegular(JSContext* cx);
+JS_PUBLIC_API bool DrainPendingNativeMicroTasks(JSContext* cx);
+JS_PUBLIC_API JS::Realm* GetActiveNativeMicroTaskRealm(JSContext* cx);
+JS_PUBLIC_API bool IsPromiseHookProtectorIntact(JSContext* cx);
+
 // To handle cases where the queue needs to be set aside for some reason
 // (mostly the Debugger API), we provide a Save and Restore API.
 //

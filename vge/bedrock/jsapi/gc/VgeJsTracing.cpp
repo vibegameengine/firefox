@@ -189,35 +189,39 @@ bool IsVgeCell(const void* aPtr) { return aPtr && IsCellAddress(aPtr); }
 
 js::gc::Cell* CellOf(JS::GCCellPtr aThing) { return aThing.asCell(); }
 
-CellTail* LiveTail(JS::GCCellPtr aThing) {
+CellRef LiveRef(JS::GCCellPtr aThing) {
   if (!aThing || !IsVgeCell(aThing.asCell())) {
-    return nullptr;
+    return CellRef{};
   }
-  CellTail* tail = TailOf(aThing.asCell(), aThing.kind());
+  CellRef ref = RefOf(aThing.asCell(), aThing.kind());
+  if (ref.anchor) {
+    return ref.HasV8() ? ref : CellRef{};
+  }
+  CellTail* tail = ref.tail;
   if (!tail) {
-    return nullptr;
+    return CellRef{};
   }
   if (tail->managed) {
     JSRuntime* rt = Runtime();
     if (rt && rt->sweepingManaged && !tail->marked) {
-      return nullptr;
+      return CellRef{};
     }
     if (tail->kind == CellKind::String) {
-      return tail;
+      return ref;
     }
   }
   if (!CellHasV8(tail)) {
-    return nullptr;
+    return CellRef{};
   }
-  return tail;
+  return ref;
 }
 
 v8::Local<v8::Value> HandleOf(v8::Isolate* aIsolate, JS::GCCellPtr aThing) {
-  CellTail* tail = LiveTail(aThing);
-  if (!tail) {
+  CellRef ref = LiveRef(aThing);
+  if (!ref) {
     return v8::Local<v8::Value>();
   }
-  return CellV8(aIsolate, tail);
+  return ref.V8(aIsolate);
 }
 
 JS::GCCellPtr CellForV8Value(JSContext* aCx, v8::Local<v8::Value> aValue) {
@@ -299,9 +303,9 @@ void TraceCellChildren(JSTracer* aTracer, JS::GCCellPtr aThing) {
     }
   } else {
     EnsureGrayBits(*state);
-    auto it = state->jsEdges.find(aThing.asCell());
-    if (it != state->jsEdges.end()) {
-      edges = it->second;
+    if (const std::vector<JS::GCCellPtr>* found =
+            GetJsEdgesFor(*state, aThing.asCell())) {
+      edges = *found;
     }
   }
   for (JS::GCCellPtr& edge : edges) {
@@ -327,16 +331,8 @@ void TraceBlackRoots(JSRuntime* aRuntime, JSTracer* aTracer) {
 }
 
 JS::TraceKind KindOfCell(const js::gc::Cell* aCell) {
-  JSRuntime* rt = Runtime();
-  if (rt) {
-    void* first = *reinterpret_cast<void* const*>(aCell);
-    for (auto& [clasp, list] : rt->shapes) {
-      for (Shape* s : list) {
-        if (first == s) {
-          return JS::TraceKind::Object;
-        }
-      }
-    }
+  if (CellChunkHoldsObjects(aCell)) {
+    return JS::TraceKind::Object;
   }
   const StringCell* asString = reinterpret_cast<const StringCell*>(aCell);
   switch (asString->tail.kind) {
@@ -427,7 +423,7 @@ JS_PUBLIC_API bool TraceWeakEdge(JSTracer* trc, JS::Heap<T>* thingp) {
   if (!thing) {
     return true;
   }
-  if (!LiveTail(JS::GCCellPtr(thing))) {
+  if (!LiveRef(JS::GCCellPtr(thing))) {
     thingp->unbarrieredSet(nullptr);
     return false;
   }
@@ -444,7 +440,7 @@ template JS_PUBLIC_API bool TraceWeakEdge<JSObject*>(JSTracer*,
 
 template <typename T>
 JS_PUBLIC_API bool EdgeNeedsSweepUnbarrieredSlow(T* thingp) {
-  return *thingp && !LiveTail(JS::GCCellPtr(*thingp));
+  return *thingp && !LiveRef(JS::GCCellPtr(*thingp));
 }
 
 template JS_PUBLIC_API bool EdgeNeedsSweepUnbarrieredSlow<JSObject*>(
@@ -458,7 +454,7 @@ JS_PUBLIC_API bool JS_UpdateWeakPointerAfterGC(JSTracer* trc,
   if (!obj) {
     return true;
   }
-  if (!LiveTail(JS::GCCellPtr(obj))) {
+  if (!LiveRef(JS::GCCellPtr(obj))) {
     objp->unbarrieredSet(nullptr);
     return false;
   }
@@ -470,7 +466,7 @@ JS_PUBLIC_API bool JS_UpdateWeakPointerAfterGCUnbarriered(JSTracer* trc,
   if (!*objp) {
     return true;
   }
-  if (!LiveTail(JS::GCCellPtr(*objp))) {
+  if (!LiveRef(JS::GCCellPtr(*objp))) {
     *objp = nullptr;
     return false;
   }
@@ -576,7 +572,7 @@ JS_PUBLIC_API const char* JS::GCTraceKindToAscii(JS::TraceKind kind) {
 JS_PUBLIC_API size_t JS::GCTraceKindSize(JS::TraceKind kind) {
   switch (kind) {
     case JS::TraceKind::Object:
-      return sizeof(ObjectCell);
+      return sizeof(CellTail) + ObjectCell::kMaxBytes;
     case JS::TraceKind::String:
     case JS::TraceKind::Symbol:
     case JS::TraceKind::BigInt:
@@ -615,6 +611,23 @@ JS_PUBLIC_API void JS_TraceShapeCycleCollectorChildren(JSTracer* trc,
   }
 }
 
+namespace {
+
+uint32_t* SerialSlot(JSObject* aObj) {
+  ObjectCell* cell = ObjectCell::from(aObj);
+  if (IsCompactCell(cell)) {
+    return CompactCellDead(cell) ? nullptr : &CompactAnchor(cell)->Serial();
+  }
+  return &cell->tail().serial;
+}
+
+uint32_t SerialOf(JSObject* aObj) {
+  uint32_t* slot = SerialSlot(aObj);
+  return slot ? *slot : 0;
+}
+
+}
+
 template <>
 JS_PUBLIC_API bool js::StableCellHasher<JSObject*>::maybeGetHash(
     JSObject* const& l, mozilla::HashNumber* hashOut) {
@@ -622,11 +635,11 @@ JS_PUBLIC_API bool js::StableCellHasher<JSObject*>::maybeGetHash(
     *hashOut = 0;
     return true;
   }
-  CellTail* tail = &ObjectCell::from(l)->tail;
-  if (!tail->serial) {
+  uint32_t serial = SerialOf(l);
+  if (!serial) {
     return false;
   }
-  *hashOut = mozilla::HashGeneric(tail->serial);
+  *hashOut = mozilla::HashGeneric(serial);
   return true;
 }
 
@@ -637,15 +650,16 @@ JS_PUBLIC_API bool js::StableCellHasher<JSObject*>::ensureHash(
     *hashOut = 0;
     return true;
   }
-  CellTail* tail = &ObjectCell::from(l)->tail;
-  if (!tail->serial) {
+  uint32_t* slot = SerialSlot(l);
+  MOZ_RELEASE_ASSERT(slot);
+  if (!*slot) {
     uint32_t serial = sNextSerial++;
     if (!serial) {
       serial = sNextSerial++;
     }
-    tail->serial = serial;
+    *slot = serial;
   }
-  *hashOut = mozilla::HashGeneric(tail->serial);
+  *hashOut = mozilla::HashGeneric(*slot);
   return true;
 }
 
@@ -666,8 +680,8 @@ JS_PUBLIC_API bool js::StableCellHasher<JSObject*>::match(JSObject* const& k,
   if (!k || !l) {
     return false;
   }
-  uint32_t ks = ObjectCell::from(k)->tail.serial;
-  uint32_t ls = ObjectCell::from(l)->tail.serial;
+  uint32_t ks = SerialOf(k);
+  uint32_t ls = SerialOf(l);
   return ks && ks == ls;
 }
 

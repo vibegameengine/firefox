@@ -1360,8 +1360,8 @@ bool EventListenerManager::HandleEventSingleListener(
     // Event::currentTarget is set in EventDispatcher.
     if (listenerHolder.HasWebIDLCallback()) {
       ErrorResult rv;
-      listenerHolder.GetWebIDLCallback()->HandleEvent(aCurrentTarget,
-                                                      *aDOMEvent, rv);
+      listenerHolder.GetWebIDLCallback()->HandleEventDirect(aCurrentTarget,
+                                                            *aDOMEvent, rv);
       result = rv.StealNSResult();
     } else {
       // listenerHolder is holding a stack ref here.

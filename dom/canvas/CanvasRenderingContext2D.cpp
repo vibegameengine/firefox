@@ -1945,10 +1945,14 @@ void CanvasRenderingContext2D::RegisterAllocation() {
 }
 
 void CanvasRenderingContext2D::AddZoneWaitingForGC() {
-  JSObject* wrapper = GetWrapperPreserveColor();
-  if (wrapper) {
-    CycleCollectedJSRuntime::Get()->AddZoneWaitingForGC(
-        JS::GetObjectZone(wrapper));
+  JS::Zone* zone = nullptr;
+  if (WrapperIsAnchor()) {
+    zone = vge::jsapi::AnchorPreserveZone(WrapperAnchor());
+  } else if (JSObject* wrapper = GetWrapperPreserveColor()) {
+    zone = JS::GetObjectZone(wrapper);
+  }
+  if (zone) {
+    CycleCollectedJSRuntime::Get()->AddZoneWaitingForGC(zone);
   }
 }
 
@@ -1964,7 +1968,8 @@ static WindowRenderer* WindowRendererFromCanvasElement(
 bool CanvasRenderingContext2D::TryAcceleratedTarget(
     RefPtr<gfx::DrawTarget>& aOutDT,
     RefPtr<layers::PersistentBufferProvider>& aOutProvider) {
-  if (!XRE_IsContentProcess()) {
+  if (!XRE_IsContentProcess() &&
+      !StaticPrefs::gfx_canvas_accelerated_allow_in_parent_AtStartup()) {
     // Only allow accelerated contexts to be created in a content process to
     // ensure it is remoted appropriately and run on the correct parent or
     // GPU process threads.
@@ -2142,17 +2147,15 @@ CanvasRenderingContext2D::SetDimensions(int32_t aWidth, int32_t aHeight) {
 }
 
 void CanvasRenderingContext2D::AddAssociatedMemory() {
-  JSObject* wrapper = GetWrapperMaybeDead();
-  if (wrapper) {
-    JS::AddAssociatedMemory(wrapper, BindingJSObjectMallocBytes(this),
+  if (HasWrapperMaybeDead()) {
+    JS::AddAssociatedMemory(nullptr, BindingJSObjectMallocBytes(this),
                             JS::MemoryUse::DOMBinding);
   }
 }
 
 void CanvasRenderingContext2D::RemoveAssociatedMemory() {
-  JSObject* wrapper = GetWrapperMaybeDead();
-  if (wrapper) {
-    JS::RemoveAssociatedMemory(wrapper, BindingJSObjectMallocBytes(this),
+  if (HasWrapperMaybeDead()) {
+    JS::RemoveAssociatedMemory(nullptr, BindingJSObjectMallocBytes(this),
                                JS::MemoryUse::DOMBinding);
   }
 }

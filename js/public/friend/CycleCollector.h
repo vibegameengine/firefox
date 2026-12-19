@@ -116,6 +116,19 @@ using IterateGCThingCallback = void (*)(void*, JS::GCCellPtr,
 extern JS_PUBLIC_API void IterateGrayObjects(
     JS::Zone* zone, IterateGCThingCallback cellCallback, void* data);
 
+using VgeGrayPureNodeCallback = void (*)(void* data, void* pureNodePtr);
+
+extern JS_PUBLIC_API bool VgeTraceLazyGrayCellChildren(
+    JSRuntime* rt, JS::GCCellPtr thing, JSTracer* trc,
+    VgeGrayPureNodeCallback onPureNode, void* data, bool wantAllTraces);
+
+extern JS_PUBLIC_API void VgeTraceLazyGrayPureNode(
+    JSRuntime* rt, void* pureNodePtr, JSTracer* trc,
+    VgeGrayPureNodeCallback onPureNode, void* data, bool wantAllTraces);
+
+extern JS_PUBLIC_API bool VgeIsLazyGrayNodeStillGray(JSRuntime* rt,
+                                                     const void* pureNodePtr);
+
 #if defined(JS_GC_ZEAL) || defined(DEBUG)
 // Trace the heap and check there are no black to gray edges. These are
 // not allowed since the cycle collector could throw away the gray thing and

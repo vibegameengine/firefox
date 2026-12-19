@@ -10,7 +10,10 @@
 #include "nsWrapperCache.h"
 
 inline JSObject* nsWrapperCache::GetWrapperPreserveColor() const {
-  JSObject* obj = GetWrapperMaybeDead();
+  JSObject* obj = WrapperIsAnchor()
+                      ? vge::jsapi::AnchorMaterializeCell(WrapperAnchor(),
+                                                          "preserve-color")
+                      : GetWrapperMaybeDead();
   if (obj && js::gc::EdgeNeedsSweepUnbarriered(&obj)) {
     // The object has been found to be dead and is in the process of being
     // finalized, so don't let the caller see it.
@@ -18,7 +21,6 @@ inline JSObject* nsWrapperCache::GetWrapperPreserveColor() const {
     // for this native or when the wrapper is finalized.
     return nullptr;
   }
-  MOZ_ASSERT(obj == mWrapper);
   return obj;
 }
 
@@ -31,6 +33,9 @@ inline JSObject* nsWrapperCache::GetWrapper() const {
 }
 
 inline bool nsWrapperCache::HasKnownLiveWrapper() const {
+  if (WrapperIsAnchor()) {
+    return vge::jsapi::AnchorIsKnownLive(WrapperAnchor());
+  }
   // If we have a wrapper and it's not gray in the GC-marking sense, that means
   // that we can't be cycle-collected.  That's because the wrapper is being kept
   // alive by the JS engine (and not just due to being traced from some
@@ -40,19 +45,78 @@ inline bool nsWrapperCache::HasKnownLiveWrapper() const {
   return o && !JS::ObjectIsMarkedGray(o);
 }
 
-static void SearchGray(JS::GCCellPtr aGCThing, const char* aName,
-                       void* aClosure) {
-  bool* hasGrayObjects = static_cast<bool*>(aClosure);
-  if (!*hasGrayObjects && aGCThing && JS::GCThingIsMarkedGray(aGCThing)) {
-    *hasGrayObjects = true;
+struct SearchGrayCallbacks final : public TraceCallbacks {
+  static void Check(JS::GCCellPtr aGCThing, void* aClosure) {
+    bool* hasGrayObjects = static_cast<bool*>(aClosure);
+    if (!*hasGrayObjects && aGCThing && JS::GCThingIsMarkedGray(aGCThing)) {
+      *hasGrayObjects = true;
+    }
   }
-}
+  virtual void Trace(JS::Heap<JS::Value>* aPtr, const char*,
+                     void* aClosure) const override {
+    if (aPtr->unbarrieredGet().isGCThing()) {
+      Check(aPtr->unbarrieredGet().toGCCellPtr(), aClosure);
+    }
+  }
+  virtual void Trace(JS::Heap<jsid>* aPtr, const char*,
+                     void* aClosure) const override {
+    if (aPtr->unbarrieredGet().isGCThing()) {
+      Check(aPtr->unbarrieredGet().toGCCellPtr(), aClosure);
+    }
+  }
+  virtual void Trace(JS::Heap<JSObject*>* aPtr, const char*,
+                     void* aClosure) const override {
+    if (*aPtr) {
+      Check(JS::GCCellPtr(aPtr->unbarrieredGet()), aClosure);
+    }
+  }
+  virtual void Trace(nsWrapperCache* aPtr, const char*,
+                     void* aClosure) const override {
+    bool* hasGrayObjects = static_cast<bool*>(aClosure);
+    if (*hasGrayObjects) {
+      return;
+    }
+    if (aPtr->WrapperIsAnchor()) {
+      if (!vge::jsapi::AnchorIsKnownLive(aPtr->WrapperAnchor())) {
+        *hasGrayObjects = true;
+      }
+      return;
+    }
+    if (JSObject* obj = aPtr->GetWrapperPreserveColor()) {
+      Check(JS::GCCellPtr(obj), aClosure);
+    }
+  }
+  virtual void Trace(JS::TenuredHeap<JSObject*>* aPtr, const char*,
+                     void* aClosure) const override {
+    if (*aPtr) {
+      Check(JS::GCCellPtr(aPtr->unbarrieredGetPtr()), aClosure);
+    }
+  }
+  virtual void Trace(JS::Heap<JSString*>* aPtr, const char*,
+                     void* aClosure) const override {
+    if (*aPtr) {
+      Check(JS::GCCellPtr(aPtr->unbarrieredGet()), aClosure);
+    }
+  }
+  virtual void Trace(JS::Heap<JSScript*>* aPtr, const char*,
+                     void* aClosure) const override {
+    if (*aPtr) {
+      Check(JS::GCCellPtr(aPtr->unbarrieredGet()), aClosure);
+    }
+  }
+  virtual void Trace(JS::Heap<JSFunction*>* aPtr, const char*,
+                     void* aClosure) const override {
+    if (*aPtr) {
+      Check(JS::GCCellPtr(aPtr->unbarrieredGet()), aClosure);
+    }
+  }
+};
 
 inline bool nsWrapperCache::HasNothingToTrace(nsISupports* aThis) {
   nsXPCOMCycleCollectionParticipant* participant = nullptr;
   CallQueryInterface(aThis, &participant);
   bool hasGrayObjects = false;
-  participant->Trace(aThis, TraceCallbackFunc(SearchGray), &hasGrayObjects);
+  participant->Trace(aThis, SearchGrayCallbacks(), &hasGrayObjects);
   return !hasGrayObjects;
 }
 
@@ -62,6 +126,10 @@ inline bool nsWrapperCache::HasKnownLiveWrapperAndDoesNotNeedTracing(
 }
 
 inline void nsWrapperCache::MarkWrapperLive() {
+  if (WrapperIsAnchor()) {
+    vge::jsapi::AnchorMarkLive(WrapperAnchor());
+    return;
+  }
   // Just call GetWrapper and ignore the return value.  It will do the
   // gray-unmarking for us.
   GetWrapper();

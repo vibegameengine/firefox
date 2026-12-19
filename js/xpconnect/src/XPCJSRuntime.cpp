@@ -521,6 +521,12 @@ bool Scriptability::AllowedIfExists(JSObject* aScope) {
 }
 
 /* static */
+bool Scriptability::AllowedIfExistsInRealm(JS::Realm* aRealm) {
+  RealmPrivate* realmPrivate = RealmPrivate::Get(aRealm);
+  return realmPrivate ? realmPrivate->scriptability.Allowed() : true;
+}
+
+/* static */
 Scriptability& Scriptability::Get(JSObject* aScope) {
   return RealmPrivate::Get(aScope)->scriptability;
 }

@@ -95,6 +95,11 @@ typedef mozilla::MozPromise<base::ProcessHandle, LaunchError, false>
 // REMOTETYPE line as the current one.
 extern LazyLogModule gChildProcessLifecycleLog;
 
+#ifdef XP_WIN
+bool TakeVgeCrashReport(uint64_t aChildId, std::string& aOut);
+void ReleaseVgeCrashReport(uint64_t aChildId);
+#endif
+
 class GeckoChildProcessHost
     : public SupportsThreadSafeWeakPtr<GeckoChildProcessHost> {
  protected:

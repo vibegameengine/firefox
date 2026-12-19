@@ -1,0 +1,113 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>window proxy</title>
+<iframe id="child" src="about:blank"></iframe>
+<script>
+const report = (name, ok, detail) =>
+  console.log("wpprobe " + (ok ? "PASS " : "FAIL ") + name + (detail === undefined ? "" : " " + detail));
+
+function identity() {
+  report("window-self-globalThis", window === self && self === globalThis && window === window.window);
+  report("this-at-top", (function () { return this; })() === window);
+  report("frames-is-window", window.frames === window);
+  report("global-lookup", typeof document === "object" && performance.now() > 0);
+  report("lazy-interface-bare", typeof TextDecoderStream === "function" &&
+         new TextEncoder().encode("a").length === 1);
+  report("lazy-interface-window", typeof window.CompressionStream === "function" &&
+         "DOMMatrixReadOnly" in window);
+  window.expando = 42;
+  report("expando-bare", expando === 42 && window.expando === 42 && globalThis.expando === 42);
+}
+
+function indexed(child) {
+  report("index-0-is-child", window[0] === child.contentWindow);
+  report("in-0", 0 in window);
+  report("keys-0", Object.keys(window).includes("0"));
+  window[5] = 1;
+  report("set-index-ignored", window[5] === undefined);
+  let threw = false;
+  try { (function () { "use strict"; window[0] = 1; })(); } catch (e) { threw = e instanceof TypeError; }
+  report("strict-set-index-throws", threw);
+  report("define-index-fails", Reflect.defineProperty(window, "7", { value: 1 }) === false);
+  report("length", window.length === 1);
+}
+
+function navigateChild(child) {
+  return new Promise((resolve) => {
+    const before = child.contentWindow;
+    child.contentWindow.oldMarker = "old";
+    child.addEventListener("load", function once() {
+      child.removeEventListener("load", once);
+      const after = child.contentWindow;
+      report("child-identity-kept", before === after);
+      report("child-sees-new-document", after.document.body.textContent.trim() === "second",
+             after.document.body.textContent.trim());
+      report("child-old-expando-gone", after.oldMarker === undefined);
+      resolve();
+    });
+    child.src = "window-proxy-child.html";
+  });
+}
+
+function loadChild(child, url) {
+  return new Promise((resolve) => {
+    child.addEventListener("load", function once() {
+      child.removeEventListener("load", once);
+      resolve();
+    });
+    child.src = url;
+  });
+}
+
+async function crossOrigin(child) {
+  const kept = child.contentWindow;
+  const other = location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1";
+  await loadChild(child, location.protocol + "//" + other + ":" + location.port + "/window-proxy-child.html");
+  report("cross-identity-kept", kept === child.contentWindow);
+  let blocked = false;
+  try { void kept.document.body; } catch (e) { blocked = e.name === "SecurityError"; }
+  report("cross-document-blocked", blocked);
+  let fresh = false;
+  try { void child.contentWindow.document.body; } catch (e) { fresh = e.name === "SecurityError"; }
+  report("cross-fresh-document-blocked", fresh);
+  let allowed = false;
+  try { allowed = kept.closed === false && kept.window === kept; kept.postMessage("ping", "*"); } catch (e) { allowed = false; }
+  report("cross-allowed-members", allowed);
+  let expando = false;
+  try { kept.stolen = 1; } catch (e) { expando = e.name === "SecurityError"; }
+  report("cross-set-blocked", expando);
+  await loadChild(child, "window-proxy-child.html");
+  report("back-same-origin-identity", kept === child.contentWindow);
+  let text = "";
+  try { text = kept.document.body.textContent.trim(); } catch (e) { text = e.name; }
+  report("back-same-origin-access", text === "second", text);
+}
+
+window.addEventListener("pageshow", (event) => {
+  if (sessionStorage.getItem("wpstage") !== "away") {
+    return;
+  }
+  sessionStorage.removeItem("wpstage");
+  report("bfcache-restored", event.persisted === true, String(event.persisted));
+  report("restored-expando", window.restoredMarker === "kept" && restoredMarker === "kept");
+  report("restored-identity", window === self && self === globalThis);
+  report("restored-globals", typeof document === "object" && document.title === "window proxy");
+  console.log("wpprobe DONE");
+});
+
+window.addEventListener("load", async () => {
+  if (sessionStorage.getItem("wpstage")) {
+    return;
+  }
+  const child = document.getElementById("child");
+  identity();
+  indexed(child);
+  await navigateChild(child);
+  await crossOrigin(child);
+  window.restoredMarker = "kept";
+  sessionStorage.setItem("wpstage", "away");
+  setTimeout(() => {
+    location.href = "window-proxy-away.html";
+  }, 100);
+});
+</script>

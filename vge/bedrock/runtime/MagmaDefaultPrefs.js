@@ -1,0 +1,11 @@
+pref("general.smoothScroll", true, sticky);
+pref("general.smoothScroll.mouseWheel", true);
+pref("general.smoothScroll.msdPhysics.enabled", true);
+pref("general.smoothScroll.msdPhysics.continuousMotionMaxDeltaMS", 220);
+pref("general.smoothScroll.msdPhysics.motionBeginSpringConstant", 950);
+pref("general.smoothScroll.msdPhysics.regularSpringConstant", 850);
+pref("general.smoothScroll.msdPhysics.slowdownSpringConstant", 1300);
+pref("general.smoothScroll.msdPhysics.slowdownMinDeltaMS", 20);
+pref("general.smoothScroll.msdPhysics.slowdownMinDeltaRatio", "1.6");
+pref("mousewheel.system_scroll_override.vertical.factor", 145);
+pref("mousewheel.min_line_scroll_amount", 10);

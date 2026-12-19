@@ -13,6 +13,7 @@
 
 #include "AccessCheck.h"
 #include "jsapi.h"
+#include "jsfriendapi.h"
 #include "nsDependentString.h"
 #include "nsGlobalWindowInner.h"
 #include "nsIConsoleService.h"
@@ -28,9 +29,11 @@
 #include "js/friend/WindowProxy.h"      // js::IsWindowProxy
 #include "js/friend/XrayJitInfo.h"      // JS::XrayJitInfo
 #include "js/Object.h"  // JS::GetClass, JS::GetCompartment, JS::GetReservedSlot, JS::SetReservedSlot
+#include "js/Promise.h"
 #include "js/PropertyAndElement.h"  // JS_AlreadyHasOwnPropertyById, JS_DefineProperty, JS_DefinePropertyById, JS_DeleteProperty, JS_DeletePropertyById, JS_HasProperty, JS_HasPropertyById
 #include "js/PropertyDescriptor.h"  // JS::PropertyDescriptor, JS_GetOwnPropertyDescriptorById, JS_GetPropertyDescriptorById
 #include "js/PropertySpec.h"
+#include "js/String.h"
 
 using namespace mozilla::dom;
 using namespace JS;
@@ -411,6 +414,386 @@ bool JSXrayTraits::getOwnPropertyFromTargetIfSafe(
 // fs is the relevant JSFunctionSpec*.
 // ps is the relevant JSPropertySpec*.
 // desc is the descriptor we're resolving into.
+static bool XrayBuiltinCall(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedValue fnVal(cx, js::GetFunctionNativeReserved(&args.callee(), 0));
+  const bool unwrapThis =
+      js::GetFunctionNativeReserved(&args.callee(), 1).toBoolean();
+  RootedValue thisVal(cx, args.thisv());
+  if (unwrapThis && thisVal.isObject()) {
+    RootedObject thisObj(cx, &thisVal.toObject());
+    if (JSObject* unwrapped = js::CheckedUnwrapDynamic(thisObj, cx)) {
+      thisVal.setObject(*unwrapped);
+    }
+  }
+  if (!JS::Call(cx, thisVal, fnVal, args, args.rval())) {
+    return false;
+  }
+  return JS_WrapValue(cx, args.rval());
+}
+
+static JSObject* WrapXrayBuiltinFunction(JSContext* cx, HandleObject fnObj,
+                                           bool unwrapThis) {
+  JSFunction* wrapper =
+      js::NewFunctionWithReserved(cx, XrayBuiltinCall, 0, 0, nullptr);
+  if (!wrapper) {
+    return nullptr;
+  }
+  JSObject* wrapperObj = JS_GetFunctionObject(wrapper);
+  js::SetFunctionNativeReserved(wrapperObj, 0, ObjectValue(*fnObj));
+  js::SetFunctionNativeReserved(wrapperObj, 1, BooleanValue(unwrapThis));
+  return wrapperObj;
+}
+
+static bool XrayPromiseReaction(JSContext* cx, unsigned argc, Value* vp);
+
+static bool SettleXrayPromise(JSContext* cx, HandleObject targetPromise,
+                              HandleValue val, bool isReject) {
+  RootedObject rawTarget(cx, js::CheckedUnwrapDynamic(targetPromise, cx));
+  if (!rawTarget) {
+    return false;
+  }
+  if (!isReject && val.isObject()) {
+    RootedObject valObj(cx, &val.toObject());
+    RootedObject unwrappedVal(cx, js::CheckedUnwrapDynamic(valObj, cx));
+    if (unwrappedVal && JS::IsPromiseObject(unwrappedVal) &&
+        JS::GetObjectRealmOrNull(unwrappedVal) !=
+            JS::GetObjectRealmOrNull(rawTarget)) {
+      RootedFunction fulfillFn(
+          cx,
+          js::NewFunctionWithReserved(cx, XrayPromiseReaction, 1, 0, nullptr));
+      RootedFunction rejectFn(
+          cx,
+          js::NewFunctionWithReserved(cx, XrayPromiseReaction, 1, 0, nullptr));
+      if (!fulfillFn || !rejectFn) {
+        return false;
+      }
+      RootedObject fulfillObj(cx, JS_GetFunctionObject(fulfillFn));
+      RootedObject rejectObj(cx, JS_GetFunctionObject(rejectFn));
+      js::SetFunctionNativeReserved(fulfillObj, 0, ObjectValue(*targetPromise));
+      js::SetFunctionNativeReserved(fulfillObj, 1, UndefinedValue());
+      js::SetFunctionNativeReserved(fulfillObj, 2, BooleanValue(false));
+      js::SetFunctionNativeReserved(rejectObj, 0, ObjectValue(*targetPromise));
+      js::SetFunctionNativeReserved(rejectObj, 1, UndefinedValue());
+      js::SetFunctionNativeReserved(rejectObj, 2, BooleanValue(true));
+      return JS::AddPromiseReactions(cx, unwrappedVal, fulfillObj, rejectObj);
+    }
+  }
+  JSAutoRealm ar(cx, rawTarget);
+  RootedValue wrapped(cx, val);
+  if (!JS_WrapValue(cx, &wrapped)) {
+    return false;
+  }
+  return isReject ? JS::RejectPromise(cx, rawTarget, wrapped)
+                  : JS::ResolvePromise(cx, rawTarget, wrapped);
+}
+
+static bool XrayPromiseReaction(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject targetPromise(
+      cx, &js::GetFunctionNativeReserved(&args.callee(), 0).toObject());
+  RootedValue handlerVal(cx,
+                         js::GetFunctionNativeReserved(&args.callee(), 1));
+  const bool isReject =
+      js::GetFunctionNativeReserved(&args.callee(), 2).toBoolean();
+  RootedValue val(cx, args.get(0));
+  if (!JS_WrapValue(cx, &val)) {
+    return false;
+  }
+  if (handlerVal.isObject() && JS::IsCallable(&handlerVal.toObject())) {
+    RootedValue res(cx);
+    if (!JS::Call(cx, UndefinedHandleValue, handlerVal, HandleValueArray(val),
+                  &res)) {
+      RootedValue exc(cx);
+      if (JS_GetPendingException(cx, &exc)) {
+        JS_ClearPendingException(cx);
+        if (!SettleXrayPromise(cx, targetPromise, exc, true)) {
+          return false;
+        }
+      }
+      args.rval().setUndefined();
+      return true;
+    }
+    if (!SettleXrayPromise(cx, targetPromise, res, false)) {
+      return false;
+    }
+    args.rval().setUndefined();
+    return true;
+  }
+  if (!SettleXrayPromise(cx, targetPromise, val, isReject)) {
+    return false;
+  }
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool XrayPromiseThenImpl(JSContext* cx, HandleValue thisVal,
+                                HandleValue onFulfilledVal,
+                                HandleValue onRejectedVal,
+                                MutableHandleValue rval) {
+  if (!thisVal.isObject()) {
+    JS_ReportErrorASCII(cx, "Value is not a Promise");
+    return false;
+  }
+  RootedObject thisObj(cx, &thisVal.toObject());
+  RootedObject unwrapped(cx, js::CheckedUnwrapDynamic(thisObj, cx));
+  if (!unwrapped || !JS::IsPromiseObject(unwrapped)) {
+    JS_ReportErrorASCII(cx, "Value is not a Promise");
+    return false;
+  }
+  RootedObject resultPromise(cx, JS::NewPromiseObject(cx, nullptr));
+  if (!resultPromise) {
+    return false;
+  }
+  RootedFunction fulfillFn(
+      cx, js::NewFunctionWithReserved(cx, XrayPromiseReaction, 1, 0, nullptr));
+  RootedFunction rejectFn(
+      cx, js::NewFunctionWithReserved(cx, XrayPromiseReaction, 1, 0, nullptr));
+  if (!fulfillFn || !rejectFn) {
+    return false;
+  }
+  RootedObject fulfillObj(cx, JS_GetFunctionObject(fulfillFn));
+  RootedObject rejectObj(cx, JS_GetFunctionObject(rejectFn));
+  RootedValue fulfillHandler(
+      cx,
+      onFulfilledVal.isObject() && JS::IsCallable(&onFulfilledVal.toObject())
+          ? onFulfilledVal
+          : UndefinedValue());
+  RootedValue rejectHandler(
+      cx,
+      onRejectedVal.isObject() && JS::IsCallable(&onRejectedVal.toObject())
+          ? onRejectedVal
+          : UndefinedValue());
+  js::SetFunctionNativeReserved(fulfillObj, 0, ObjectValue(*resultPromise));
+  js::SetFunctionNativeReserved(fulfillObj, 1, fulfillHandler);
+  js::SetFunctionNativeReserved(fulfillObj, 2, BooleanValue(false));
+  js::SetFunctionNativeReserved(rejectObj, 0, ObjectValue(*resultPromise));
+  js::SetFunctionNativeReserved(rejectObj, 1, rejectHandler);
+  js::SetFunctionNativeReserved(rejectObj, 2, BooleanValue(true));
+  if (!JS::AddPromiseReactions(cx, unwrapped, fulfillObj, rejectObj)) {
+    return false;
+  }
+  rval.setObject(*resultPromise);
+  return true;
+}
+
+static bool XrayPromiseThen(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return XrayPromiseThenImpl(cx, args.thisv(), args.get(0), args.get(1),
+                             args.rval());
+}
+
+static bool XrayPromiseCatch(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return XrayPromiseThenImpl(cx, args.thisv(), UndefinedHandleValue,
+                             args.get(0), args.rval());
+}
+
+static bool XrayPromiseResolve(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject targetCtor(cx);
+  if (args.thisv().isObject()) {
+    RootedObject thisObj(cx, &args.thisv().toObject());
+    targetCtor = js::CheckedUnwrapDynamic(thisObj, cx);
+  }
+  if (!targetCtor) {
+    JSObject* p = JS::CallOriginalPromiseResolve(cx, args.get(0));
+    if (!p) {
+      return false;
+    }
+    args.rval().setObject(*p);
+    return true;
+  }
+  if (args.get(0).isObject()) {
+    RootedObject argObj(cx, &args.get(0).toObject());
+    RootedObject rawArg(cx, js::CheckedUnwrapDynamic(argObj, cx));
+    if (rawArg && JS::IsPromiseObject(rawArg) &&
+        JS::GetObjectRealmOrNull(rawArg) ==
+            JS::GetObjectRealmOrNull(targetCtor)) {
+      args.rval().set(args.get(0));
+      return JS_WrapValue(cx, args.rval());
+    }
+  }
+  RootedObject targetPromise(cx);
+  {
+    JSAutoRealm ar(cx, targetCtor);
+    targetPromise = JS::NewPromiseObject(cx, nullptr);
+  }
+  if (!targetPromise || !JS_WrapObject(cx, &targetPromise)) {
+    return false;
+  }
+  if (!SettleXrayPromise(cx, targetPromise, args.get(0), false)) {
+    return false;
+  }
+  args.rval().setObject(*targetPromise);
+  return true;
+}
+
+static bool XrayPromiseReject(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject targetCtor(cx);
+  if (args.thisv().isObject()) {
+    RootedObject thisObj(cx, &args.thisv().toObject());
+    targetCtor = js::CheckedUnwrapDynamic(thisObj, cx);
+  }
+  if (!targetCtor) {
+    JSObject* p = JS::CallOriginalPromiseReject(cx, args.get(0));
+    if (!p) {
+      return false;
+    }
+    args.rval().setObject(*p);
+    return true;
+  }
+  RootedObject targetPromise(cx);
+  {
+    JSAutoRealm ar(cx, targetCtor);
+    targetPromise = JS::NewPromiseObject(cx, nullptr);
+  }
+  if (!targetPromise || !JS_WrapObject(cx, &targetPromise)) {
+    return false;
+  }
+  if (!SettleXrayPromise(cx, targetPromise, args.get(0), true)) {
+    return false;
+  }
+  args.rval().setObject(*targetPromise);
+  return true;
+}
+
+static bool TryResolvePropertyFromCallerBuiltin(
+    JSContext* cx, JSProtoKey key, bool isConstructor, HandleId id,
+    HandleObject holder, MutableHandle<Maybe<PropertyDescriptor>> desc) {
+  if (key == JSProto_Promise && id.isString()) {
+    JSString* idStr = id.toString();
+    bool match = false;
+    JSNative nativeFn = nullptr;
+    const char* fnName = nullptr;
+    unsigned nargs = 1;
+    if (isConstructor) {
+      if (JS_StringEqualsLiteral(cx, idStr, "resolve", &match) && match) {
+        nativeFn = XrayPromiseResolve;
+        fnName = "resolve";
+      } else if (JS_StringEqualsLiteral(cx, idStr, "reject", &match) && match) {
+        nativeFn = XrayPromiseReject;
+        fnName = "reject";
+      }
+    } else {
+      if (JS_StringEqualsLiteral(cx, idStr, "then", &match) && match) {
+        nativeFn = XrayPromiseThen;
+        fnName = "then";
+        nargs = 2;
+      } else if (JS_StringEqualsLiteral(cx, idStr, "catch", &match) && match) {
+        nativeFn = XrayPromiseCatch;
+        fnName = "catch";
+      }
+    }
+    if (nativeFn) {
+      RootedFunction fun(cx, JS_NewFunction(cx, nativeFn, nargs, 0, fnName));
+      if (!fun) {
+        return false;
+      }
+      RootedObject funObj(cx, JS_GetFunctionObject(fun));
+      return JS_DefinePropertyById(cx, holder, id, funObj, 0) &&
+             JS_GetOwnPropertyDescriptorById(cx, holder, id, desc);
+    }
+  }
+  RootedObject builtinObj(cx);
+  const bool gotBuiltin =
+      isConstructor ? JS_GetClassObject(cx, key, &builtinObj)
+                    : JS_GetClassPrototype(cx, key, &builtinObj);
+  if (!gotBuiltin || !builtinObj) {
+    JS_ClearPendingException(cx);
+    return true;
+  }
+  Rooted<Maybe<PropertyDescriptor>> bdesc(cx);
+  if (!JS_GetOwnPropertyDescriptorById(cx, builtinObj, id, &bdesc)) {
+    return false;
+  }
+  if (bdesc.isNothing()) {
+    return true;
+  }
+  unsigned attrs = 0;
+  if (bdesc->enumerable()) {
+    attrs |= JSPROP_ENUMERATE;
+  }
+  if (!bdesc->configurable()) {
+    attrs |= JSPROP_PERMANENT;
+  }
+  if (!bdesc->isAccessorDescriptor() && !bdesc->writable()) {
+    attrs |= JSPROP_READONLY;
+  }
+  if (bdesc->isAccessorDescriptor()) {
+    RootedObject getterObj(cx);
+    RootedObject setterObj(cx);
+    if (bdesc->hasGetter() && bdesc->getter()) {
+      RootedObject rawGetter(cx, bdesc->getter());
+      getterObj = WrapXrayBuiltinFunction(cx, rawGetter, !isConstructor);
+      if (!getterObj) {
+        return false;
+      }
+    }
+    if (bdesc->hasSetter() && bdesc->setter()) {
+      RootedObject rawSetter(cx, bdesc->setter());
+      setterObj = WrapXrayBuiltinFunction(cx, rawSetter, !isConstructor);
+      if (!setterObj) {
+        return false;
+      }
+    }
+    if (!JS_DefinePropertyById(cx, holder, id, getterObj, setterObj, attrs)) {
+      return false;
+    }
+  } else {
+    RootedValue v(cx, bdesc->value());
+    if (v.isObject() && JS::IsCallable(&v.toObject())) {
+      RootedObject fnObj(cx, &v.toObject());
+      JSObject* wrapped = WrapXrayBuiltinFunction(cx, fnObj, !isConstructor);
+      if (!wrapped) {
+        return false;
+      }
+      v.setObject(*wrapped);
+    }
+    if (!JS_DefinePropertyById(cx, holder, id, v, attrs)) {
+      return false;
+    }
+  }
+  return JS_GetOwnPropertyDescriptorById(cx, holder, id, desc);
+}
+
+static bool AppendNamesFromCallerBuiltin(JSContext* cx, JSProtoKey key,
+                                         bool isConstructor, unsigned flags,
+                                         MutableHandleIdVector props) {
+  RootedObject builtinObj(cx);
+  const bool gotBuiltin =
+      isConstructor ? JS_GetClassObject(cx, key, &builtinObj)
+                    : JS_GetClassPrototype(cx, key, &builtinObj);
+  if (!gotBuiltin || !builtinObj) {
+    JS_ClearPendingException(cx);
+    return true;
+  }
+  RootedIdVector ids(cx);
+  if (!js::GetPropertyKeys(cx, builtinObj, flags | JSITER_OWNONLY, &ids)) {
+    return false;
+  }
+  for (size_t i = 0; i < ids.length(); ++i) {
+    HandleId id = ids[i];
+    if (ShouldIgnorePropertyDefinition(cx, key, id)) {
+      continue;
+    }
+    if (!isConstructor && id == GetJSIDByIndex(cx, XPCJSContext::IDX_CONSTRUCTOR)) {
+      continue;
+    }
+    if (isConstructor &&
+        (id == GetJSIDByIndex(cx, XPCJSContext::IDX_PROTOTYPE) ||
+         id == GetJSIDByIndex(cx, XPCJSContext::IDX_LENGTH) ||
+         id == GetJSIDByIndex(cx, XPCJSContext::IDX_NAME))) {
+      continue;
+    }
+    if (!props.append(id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool TryResolvePropertyFromSpecs(
     JSContext* cx, HandleId id, HandleObject holder, const JSFunctionSpec* fs,
     const JSPropertySpec* ps, MutableHandle<Maybe<PropertyDescriptor>> desc) {
@@ -646,12 +1029,17 @@ bool JSXrayTraits::resolveOwnProperty(
 
           if (ShouldResolveStaticProperties(standardConstructor)) {
             const JSClass* clasp = js::ProtoKeyToClass(standardConstructor);
-            MOZ_ASSERT(clasp->specDefined());
-
-            if (!TryResolvePropertyFromSpecs(
-                    cx, id, holder, clasp->specConstructorFunctions(),
-                    clasp->specConstructorProperties(), desc)) {
-              return false;
+            if (!clasp || !clasp->specDefined()) {
+              if (!TryResolvePropertyFromCallerBuiltin(
+                      cx, standardConstructor, true, id, holder, desc)) {
+                return false;
+              }
+            } else {
+              if (!TryResolvePropertyFromSpecs(
+                      cx, id, holder, clasp->specConstructorFunctions(),
+                      clasp->specConstructorProperties(), desc)) {
+                return false;
+              }
             }
 
             if (desc.isSome()) {
@@ -776,10 +1164,11 @@ bool JSXrayTraits::resolveOwnProperty(
 
   // Grab the JSClass. We require all Xrayable classes to have a ClassSpec.
   const JSClass* clasp = JS::GetClass(target);
-  MOZ_ASSERT(clasp->specDefined());
+  if (!clasp || !clasp->specDefined()) {
+    return TryResolvePropertyFromCallerBuiltin(cx, key, false, id, holder,
+                                               desc);
+  }
 
-  // Indexed array properties are handled above, so we can just work with the
-  // class spec here.
   return TryResolvePropertyFromSpecs(cx, id, holder,
                                      clasp->specPrototypeFunctions(),
                                      clasp->specPrototypeProperties(), desc);
@@ -1041,11 +1430,14 @@ bool JSXrayTraits::enumerateNames(JSContext* cx, HandleObject wrapper,
 
         if (ShouldResolveStaticProperties(standardConstructor)) {
           const JSClass* clasp = js::ProtoKeyToClass(standardConstructor);
-          MOZ_ASSERT(clasp->specDefined());
-
-          if (!AppendNamesFromFunctionAndPropertySpecs(
-                  cx, key, clasp->specConstructorFunctions(),
-                  clasp->specConstructorProperties(), flags, props)) {
+          if (!clasp || !clasp->specDefined()) {
+            if (!AppendNamesFromCallerBuiltin(cx, standardConstructor, true,
+                                              flags, props)) {
+              return false;
+            }
+          } else if (!AppendNamesFromFunctionAndPropertySpecs(
+                         cx, key, clasp->specConstructorFunctions(),
+                         clasp->specConstructorProperties(), flags, props)) {
             return false;
           }
         }
@@ -1080,7 +1472,9 @@ bool JSXrayTraits::enumerateNames(JSContext* cx, HandleObject wrapper,
 
   // Grab the JSClass. We require all Xrayable classes to have a ClassSpec.
   const JSClass* clasp = JS::GetClass(target);
-  MOZ_ASSERT(clasp->specDefined());
+  if (!clasp || !clasp->specDefined()) {
+    return AppendNamesFromCallerBuiltin(cx, key, false, flags, props);
+  }
 
   return AppendNamesFromFunctionAndPropertySpecs(
       cx, key, clasp->specPrototypeFunctions(),

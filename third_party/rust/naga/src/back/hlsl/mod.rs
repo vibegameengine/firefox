@@ -782,6 +782,11 @@ pub struct Writer<'a, W> {
 
     function_task_payload_var:
         crate::FastHashMap<Handle<crate::Function>, Handle<crate::GlobalVariable>>,
+
+    /// Name of the second `SV_ClipDistance1` member of an entry point
+    /// interface struct, keyed by the struct name, when its clip distances
+    /// array has more than four elements.
+    clip_distance_second_names: crate::FastHashMap<String, String>,
 }
 
 pub fn supported_capabilities() -> crate::valid::Capabilities {
@@ -794,7 +799,7 @@ pub fn supported_capabilities() -> crate::valid::Capabilities {
         | Caps::STORAGE_TEXTURE_BINDING_ARRAY
         // No STORAGE_BUFFER_BINDING_ARRAY
         | Caps::ACCELERATION_STRUCTURE_BINDING_ARRAY
-        // No CLIP_DISTANCES
+        | Caps::CLIP_DISTANCES
         // No CULL_DISTANCE
         | Caps::STORAGE_TEXTURE_16BIT_NORM_FORMATS
         | Caps::MULTIVIEW

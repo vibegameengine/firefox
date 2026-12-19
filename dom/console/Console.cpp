@@ -74,6 +74,12 @@
 
 using namespace mozilla::dom::exceptions;
 
+namespace vge::bedrock {
+void VgeCdpOnConsoleApiCall(JSContext* aCx, uint64_t aInnerWindowId,
+                            const nsAString& aMethod, const JS::Value* aArgs,
+                            size_t aArgCount);
+}
+
 namespace mozilla::dom {
 
 struct ConsoleStructuredCloneData {
@@ -1331,6 +1337,23 @@ void Console::MethodInternal(JSContext* aCx, MethodName aMethodName,
 
   ConsoleCommon::ClearException ce(aCx);
 
+  if (aMethodName == MethodTimeStamp) {
+    if (profiler_thread_is_being_profiled_for_markers()) {
+      nsAutoJSString label;
+      if (!aData.IsEmpty()) {
+        JS::Rooted<JS::Value> name(aCx, aData[0]);
+        JS::Rooted<JSString*> jsString(aCx, JS::ToString(aCx, name));
+        if (!NS_WARN_IF(!jsString)) {
+          (void)NS_WARN_IF(!label.init(aCx, jsString));
+        }
+      }
+      profiler_add_marker("ConsoleTiming", geckoprofiler::category::DOM, {},
+                          ConsoleTimingMarker{}, NS_ConvertUTF16toUTF8(label),
+                          "timeStamp");
+    }
+    return;
+  }
+
   RefPtr<ConsoleCallData> callData =
       new ConsoleCallData(aMethodName, aMethodString, this);
 
@@ -1440,21 +1463,6 @@ void Console::MethodInternal(JSContext* aCx, MethodName aMethodName,
     callData->mLogTimerStatus =
         LogTimer(aCx, aData[0], monotonicTimer, callData->mLogTimerLabel,
                  &callData->mLogTimerDuration, false /* Cancel timer */);
-  }
-
-  else if (aMethodName == MethodTimeStamp &&
-           profiler_thread_is_being_profiled_for_markers()) {
-    nsAutoJSString label;
-    if (!aData.IsEmpty()) {
-      JS::Rooted<JS::Value> name(aCx, aData[0]);
-      JS::Rooted<JSString*> jsString(aCx, JS::ToString(aCx, name));
-      if (!NS_WARN_IF(!jsString)) {
-        (void)NS_WARN_IF(!label.init(aCx, jsString));
-      }
-    }
-    profiler_add_marker("ConsoleTiming", geckoprofiler::category::DOM, {},
-                        ConsoleTimingMarker{}, NS_ConvertUTF16toUTF8(label),
-                        "timeStamp");
   }
 
   else if (aMethodName == MethodCount) {
@@ -1625,6 +1633,11 @@ void MainThreadConsoleData::ProcessCallData(
   AssertIsOnMainThread();
   MOZ_ASSERT(aData);
   aData->mMutex.AssertCurrentThreadOwns();
+  if (aData->mIDType == ConsoleCallData::eNumber && aData->mInnerIDNumber != 0) {
+    ::vge::bedrock::VgeCdpOnConsoleApiCall(
+        aCx, aData->mInnerIDNumber, aData->mMethodString,
+        aArguments.Elements(), aArguments.Length());
+  }
 
   JS::Rooted<JS::Value> eventValue(aCx);
 
@@ -2873,11 +2886,40 @@ void Console::LogToMozLog(JSContext* aCx, MethodName aMethodName,
           ("%s", NS_ConvertUTF16toUTF8(message).get()));
 }
 
+ConsoleSink gConsoleSink = nullptr;
+
 void Console::MaybeExecuteDumpFunction(JSContext* aCx, MethodName aMethodName,
                                        const nsAString& aMethodString,
                                        const Sequence<JS::Value>& aData,
                                        nsIStackFrame* aStack,
                                        DOMHighResTimeStamp aMonotonicTimer) {
+  if (gConsoleSink && !mChromeInstance) {
+    const int level = aMethodName == MethodError || aMethodName == MethodException ||
+                              aMethodName == MethodAssert
+                          ? 3
+                      : aMethodName == MethodWarn ? 2
+                      : aMethodName == MethodInfo ? 1
+                                                  : 0;
+    nsAutoString text;
+    for (uint32_t i = 0; i < aData.Length(); ++i) {
+      JS::Rooted<JS::Value> value(aCx, aData[i]);
+      if (i != 0) {
+        text.AppendLiteral(" ");
+      }
+      Element* element = nullptr;
+      if (value.isObject() && NS_SUCCEEDED(UNWRAP_OBJECT(Element, &value, element))) {
+        StringifyElement(element, text);
+        continue;
+      }
+      JS::Rooted<JSString*> string(
+          aCx, value.isObject() ? JS_ValueToSource(aCx, value) : JS::ToString(aCx, value));
+      nsAutoJSString chars;
+      if (string && chars.init(aCx, string)) {
+        text.Append(chars);
+      }
+    }
+    gConsoleSink(level, text);
+  }
   if (!mDumpFunction && !mDumpToStdout) {
     return;
   }

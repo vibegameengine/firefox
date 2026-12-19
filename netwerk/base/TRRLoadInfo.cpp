@@ -11,6 +11,8 @@
 #include "nsContentUtils.h"
 #include "nsIRedirectHistoryEntry.h"
 
+#include <string_view>
+
 using namespace mozilla::dom;
 
 namespace mozilla {
@@ -24,9 +26,9 @@ TRRLoadInfo::TRRLoadInfo(nsIURI* aResultPrincipalURI,
       mInternalContentPolicyType(aContentPolicyType) {}
 
 already_AddRefed<nsILoadInfo> TRRLoadInfo::Clone() const {
-  nsCOMPtr<nsILoadInfo> loadInfo =
+  RefPtr<TRRLoadInfo> loadInfo =
       new TRRLoadInfo(mResultPrincipalURI, mInternalContentPolicyType);
-
+  loadInfo->mOriginAttributes = mOriginAttributes;
   return loadInfo.forget();
 }
 
@@ -236,9 +238,22 @@ nsContentPolicyType TRRLoadInfo::InternalContentPolicyType() {
   return mInternalContentPolicyType;
 }
 
+namespace {
+
+constexpr bool AnswersWithDefault(std::string_view aField) {
+  return aField == "ParserCreatedScript";
+}
+
+}  // namespace
+
 #define DEFINE_GETTER(type, name, _n, _d)               \
   NS_IMETHODIMP TRRLoadInfo::Get##name(type* a##name) { \
-    return NS_ERROR_NOT_IMPLEMENTED;                    \
+    if constexpr (AnswersWithDefault(#name)) {          \
+      *a##name = _d;                                    \
+      return NS_OK;                                     \
+    } else {                                            \
+      return NS_ERROR_NOT_IMPLEMENTED;                  \
+    }                                                   \
   }
 
 #define DEFINE_SETTER(type, name)                      \
@@ -302,7 +317,8 @@ nsresult TRRLoadInfo::GetOriginAttributes(
 
 nsresult TRRLoadInfo::SetOriginAttributes(
     const mozilla::OriginAttributes& aOriginAttributes) {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  mOriginAttributes = aOriginAttributes;
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -388,7 +404,8 @@ void TRRLoadInfo::SynthesizeServiceWorkerTainting(LoadTainting aTainting) {}
 
 NS_IMETHODIMP
 TRRLoadInfo::GetCspNonce(nsAString& aCspNonce) {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  aCspNonce.Truncate();
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -398,7 +415,8 @@ TRRLoadInfo::SetCspNonce(const nsAString& aCspNonce) {
 
 NS_IMETHODIMP
 TRRLoadInfo::GetIntegrityMetadata(nsAString& aIntegrityMetadata) {
-  return NS_ERROR_NOT_IMPLEMENTED;
+  aIntegrityMetadata.Truncate();
+  return NS_OK;
 }
 
 NS_IMETHODIMP

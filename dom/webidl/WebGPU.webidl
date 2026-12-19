@@ -159,6 +159,11 @@ enum GPUFeatureName {
     "dual-source-blending",
     "subgroups",
     "primitive-index",
+    "atomic-vec2u-min-max",
+    "texture-formats-tier1",
+    "texture-formats-tier2",
+    "ray-query",
+    "magma-neural-rendering",
 };
 
 [Func="mozilla::webgpu::Instance::PrefEnabled",
@@ -197,6 +202,10 @@ interface GPUDevice : EventTarget {
 
     [Throws]
     GPUQuerySet createQuerySet(GPUQuerySetDescriptor descriptor);
+
+    GPUBlas createBlas(GPUBlasDescriptor descriptor);
+    GPUTlas createTlas(GPUTlasDescriptor descriptor);
+    GPUNeuralRenderer createNeuralRenderer(GPUNeuralRendererDescriptor descriptor);
 };
 GPUDevice includes GPUObjectBase;
 
@@ -245,8 +254,9 @@ namespace GPUBufferUsage {
     const GPUFlagsConstant VERTEX        = 0x0020;
     const GPUFlagsConstant UNIFORM       = 0x0040;
     const GPUFlagsConstant STORAGE       = 0x0080;
-    const GPUFlagsConstant INDIRECT      = 0x0100;
-    const GPUFlagsConstant QUERY_RESOLVE = 0x0200;
+    const GPUFlagsConstant INDIRECT                     = 0x0100;
+    const GPUFlagsConstant QUERY_RESOLVE                = 0x0200;
+    const GPUFlagsConstant ACCELERATION_STRUCTURE_INPUT = 0x0800;
 };
 
 typedef [EnforceRange] unsigned long GPUMapModeFlags;
@@ -345,6 +355,8 @@ enum GPUTextureFormat {
     "r8sint",
 
     // 16-bit formats
+    "r16unorm",
+    "r16snorm",
     "r16uint",
     "r16sint",
     "r16float",
@@ -357,6 +369,8 @@ enum GPUTextureFormat {
     "r32uint",
     "r32sint",
     "r32float",
+    "rg16unorm",
+    "rg16snorm",
     "rg16uint",
     "rg16sint",
     "rg16float",
@@ -377,6 +391,8 @@ enum GPUTextureFormat {
     "rg32uint",
     "rg32sint",
     "rg32float",
+    "rgba16unorm",
+    "rgba16snorm",
     "rgba16uint",
     "rgba16sint",
     "rgba16float",
@@ -537,6 +553,7 @@ dictionary GPUBindGroupLayoutEntry {
     GPUTextureBindingLayout texture;
     GPUStorageTextureBindingLayout storageTexture;
     GPUExternalTextureBindingLayout externalTexture;
+    GPUAccelerationStructureBindingLayout accelerationStructure;
 };
 
 typedef [EnforceRange] unsigned long GPUShaderStageFlags;
@@ -599,6 +616,118 @@ dictionary GPUStorageTextureBindingLayout {
 dictionary GPUExternalTextureBindingLayout {
 };
 
+dictionary GPUAccelerationStructureBindingLayout {
+};
+
+[Func="mozilla::webgpu::Instance::PrefEnabled",
+ Exposed=(Window, Worker), SecureContext]
+interface GPUBlas {
+    undefined destroy();
+};
+GPUBlas includes GPUObjectBase;
+
+[Func="mozilla::webgpu::Instance::PrefEnabled",
+ Exposed=(Window, Worker), SecureContext]
+interface GPUTlas {
+    undefined destroy();
+};
+GPUTlas includes GPUObjectBase;
+
+dictionary GPUBlasTriangleGeometrySizeDescriptor {
+    required GPUVertexFormat vertexFormat;
+    required GPUSize32 maxVertexCount;
+    required GPUSize32 maxPrimitiveCount;
+    GPUIndexFormat indexFormat;
+    GPUFlagsConstant flags = 0;
+};
+
+dictionary GPUBlasDescriptor
+         : GPUObjectDescriptorBase {
+    GPUFlagsConstant flags = 0;
+    required sequence<GPUBlasTriangleGeometrySizeDescriptor> geometries;
+};
+
+dictionary GPUTlasDescriptor
+         : GPUObjectDescriptorBase {
+    GPUFlagsConstant flags = 0;
+    required GPUSize32 maxInstances;
+};
+
+dictionary GPUBlasTriangleGeometryBuildDescriptor {
+    required GPUBuffer vertexBuffer;
+    GPUSize64 vertexOffset = 0;
+    required GPUSize64 vertexStride;
+    required GPUSize32 vertexCount;
+    required GPUVertexFormat vertexFormat;
+    GPUBuffer indexBuffer;
+    GPUSize64 indexOffset = 0;
+    GPUSize32 indexCount = 0;
+    GPUIndexFormat indexFormat;
+    GPUBuffer transformBuffer;
+    GPUSize64 transformOffset = 0;
+    GPUFlagsConstant flags = 0;
+};
+
+dictionary GPUBlasBuildEntry {
+    required GPUBlas blas;
+    required sequence<GPUBlasTriangleGeometryBuildDescriptor> geometries;
+    GPUFlagsConstant flags = 0;
+};
+
+dictionary GPUTlasInstanceDescriptor {
+    required GPUBlas blas;
+    sequence<float> transform;
+    GPUIndex32 customIndex = 0;
+    octet mask = 0xFF;
+    GPUFlagsConstant flags = 0;
+};
+
+dictionary GPUTlasBuildEntry {
+    required GPUTlas tlas;
+    required sequence<GPUTlasInstanceDescriptor> instances;
+    GPUFlagsConstant flags = 0;
+};
+
+[Func="mozilla::webgpu::Instance::PrefEnabled",
+ Exposed=(Window, Worker), SecureContext]
+interface GPUNeuralRenderer {
+    undefined destroy();
+};
+GPUNeuralRenderer includes GPUObjectBase;
+
+dictionary GPUNeuralRendererDescriptor
+         : GPUObjectDescriptorBase {
+    required GPUIntegerCoordinate width;
+    required GPUIntegerCoordinate height;
+    GPUTextureFormat colorFormat = "rgba16float";
+    GPUTextureFormat outputFormat = "rgba16float";
+    GPUTextureFormat motionFormat;
+    long preset = 0;
+    USVString modelPath = "";
+};
+
+dictionary GPUNeuralRendererEvaluateDescriptor {
+    required GPUTexture color;
+    required GPUTexture output;
+    GPUTexture depth;
+    GPUTexture motionVectors;
+    float intensity = 1.0;
+    float localToneStrength = 1.0;
+    float localStructureStrength = 1.0;
+    float skinStructureStrength = -1.0;
+    long style = 0;
+    float paperWhite = 1.0;
+    float colorStrength = 1.0;
+    float motionVectorScaleX = 1.0;
+    float motionVectorScaleY = 1.0;
+    boolean enabled = true;
+    boolean autoMask = true;
+    boolean temporal = true;
+    boolean reset = false;
+    boolean depthInverted = true;
+    boolean outputSrgb = false;
+};
+
 [Func="mozilla::webgpu::Instance::PrefEnabled",
  Exposed=(Window, Worker), SecureContext]
 interface GPUBindGroup {
@@ -616,7 +745,8 @@ typedef (GPUSampler or
          GPUTextureView or
          GPUBuffer or
          GPUBufferBinding or
-         GPUExternalTexture) GPUBindingResource;
+         GPUExternalTexture or
+         GPUTlas) GPUBindingResource;
 
 dictionary GPUBindGroupEntry {
     required GPUIndex32 binding;
@@ -985,6 +1115,8 @@ dictionary GPUCopyExternalImageDestInfo
 
 typedef (ImageBitmap or
          HTMLImageElement or
+         HTMLVideoElement or
+         VideoFrame or
          HTMLCanvasElement or
          OffscreenCanvas) GPUCopyExternalImageSource;
 
@@ -1050,6 +1182,14 @@ interface GPUCommandEncoder {
         GPUSize32 queryCount,
         GPUBuffer destination,
         GPUSize64 destinationOffset);
+
+    undefined buildAccelerationStructures(
+        sequence<GPUBlasBuildEntry> blasBuilds,
+        optional sequence<GPUTlasBuildEntry> tlasBuilds = []);
+
+    undefined evaluateNeuralRenderer(
+        GPUNeuralRenderer neuralRenderer,
+        GPUNeuralRendererEvaluateDescriptor descriptor);
 
     GPUCommandBuffer finish(optional GPUCommandBufferDescriptor descriptor = {});
 };

@@ -1,8 +1,7 @@
-mk_add_options MOZ_OBJDIR=C:/Projects/gecko-obj-bedrock
+mk_add_options MOZ_OBJDIR=<gecko-objdir>
 ac_add_options --enable-project=vge/bedrock
-export VGE_V8_DIR=C:/Projects/v8-build/dist
+export VGE_V8_DIR=<v8-dist>
 
-ac_add_options --disable-webrtc
 ac_add_options --disable-accessibility
 ac_add_options --disable-crashreporter
 ac_add_options --disable-backgroundtasks
@@ -13,8 +12,10 @@ ac_add_options --disable-parental-controls
 ac_add_options --disable-necko-wifi
 ac_add_options --disable-geckodriver
 ac_add_options --disable-webdriver
-ac_add_options --disable-sandbox
 ac_add_options --disable-tests
 ac_add_options --disable-jit
+ac_add_options --disable-updater
+ac_add_options --without-onnx-runtime
+ac_add_options --without-wasm-sandboxed-libraries
 
 ac_add_options --with-ccache=sccache

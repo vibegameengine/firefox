@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head><title>render pass parts</title></head>
+<body>
+<script type="module">
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+device.addEventListener("uncapturederror", () => {});
+const texture = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+const view = texture.createView();
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1];
+}
+
+function measure(name, count, setup, body) {
+  const runs = [];
+  for (let run = 0; run < 9; run++) {
+    const state = setup();
+    const start = performance.now();
+    for (let i = 0; i < count; i++) body(state, i);
+    runs.push(((performance.now() - start) * 1e6) / count);
+  }
+  console.log(`passparts ${name} ${median(runs).toFixed(0)} ns/call`);
+}
+
+const N = 4000;
+const attachment = { view, loadOp: "clear", storeOp: "store" };
+const descriptor = { colorAttachments: [attachment] };
+const encoder = () => device.createCommandEncoder();
+
+measure("label-getter", N * 10, encoder, (e) => e.label);
+measure("createCommandEncoder", N, () => null, () => device.createCommandEncoder());
+measure("beginRenderPass-shared-descriptor-end", N, encoder, (e) => e.beginRenderPass(descriptor).end());
+measure("beginRenderPass-fresh-descriptor-end", N, encoder, (e) =>
+  e.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store" }] }).end());
+measure("beginRenderPass-clear-value-end", N, encoder, (e) =>
+  e.beginRenderPass({ colorAttachments: [{ view, clearValue: [0, 0, 0, 1], loadOp: "clear", storeOp: "store" }] }).end());
+measure("beginRenderPass-no-attachments-end", N, encoder, (e) => e.beginRenderPass({ colorAttachments: [] }).end());
+const passes = [];
+measure("beginRenderPass-only", N, () => {
+  passes.length = 0;
+  return encoder();
+}, (e) => passes.push(e.beginRenderPass(descriptor)));
+console.log("passparts done");
+</script>
+</body>
+</html>

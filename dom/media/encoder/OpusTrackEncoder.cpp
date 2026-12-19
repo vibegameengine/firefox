@@ -146,6 +146,9 @@ OpusTrackEncoder::~OpusTrackEncoder() {
 }
 
 nsresult OpusTrackEncoder::Init(int aChannels) {
+  if (!IsGkCodecsAvailable()) {
+    return NS_ERROR_FAILURE;
+  }
   NS_ENSURE_TRUE((aChannels <= MAX_SUPPORTED_AUDIO_CHANNELS) && (aChannels > 0),
                  NS_ERROR_FAILURE);
 

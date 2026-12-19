@@ -129,5 +129,6 @@ DIRS += [
     "/vge/bedrock/ittnotify",
     "/vge/bedrock/jsapi",
     "/vge/bedrock/runtime",
+    "/vge/bedrock/webgpu",
     "/vge/bedrock/app",
 ]

@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+<head><title>embed A</title></head>
+<body style="font: 20px sans-serif; background: #eef">
+<p>View A: alpha beta alpha.</p>
+<script>
+console.log("page A loaded");
+console.warn("page A warning");
+setTimeout(() => { throw new Error("page A uncaught"); }, 50);
+</script>
+</body>
+</html>

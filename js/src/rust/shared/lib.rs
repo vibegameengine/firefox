@@ -23,7 +23,7 @@ extern crate gluesmith;
 #[cfg(feature = "icu4x")]
 extern crate icu_capi;
 
-#[cfg(feature = "icu4x")]
+#[cfg(feature = "irregexp-icu4x")]
 extern crate properties_glue;
 
 #[cfg(feature = "icu4x")]

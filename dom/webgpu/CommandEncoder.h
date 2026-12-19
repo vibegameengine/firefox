@@ -12,7 +12,6 @@
 #include "mozilla/Span.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
 #include "nsTArrayForwardDeclare.h"
 #include "nsWrapperCache.h"
 
@@ -31,6 +30,9 @@ struct GPUTexelCopyTextureInfo;
 struct GPUImageBitmapCopyView;
 struct GPUTexelCopyBufferLayout;
 struct GPURenderPassDescriptor;
+struct GPUBlasBuildEntry;
+struct GPUTlasBuildEntry;
+struct GPUNeuralRendererEvaluateDescriptor;
 using GPUExtent3D = RangeEnforcedUnsignedLongSequenceOrGPUExtent3DDict;
 }  // namespace dom
 namespace webgpu {
@@ -42,6 +44,7 @@ class CommandBuffer;
 class ComputePassEncoder;
 class Device;
 class ExternalTexture;
+class NeuralRenderer;
 class RenderPassEncoder;
 class WebGPUChild;
 
@@ -52,14 +55,7 @@ class CommandEncoder final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(CommandEncoder)
   GPU_DECL_JS_WRAP(CommandEncoder)
 
-  CommandEncoder(Device* const aParent, RawId aId);
-
-  static void ConvertTextureDataLayoutToFFI(
-      const dom::GPUTexelCopyBufferLayout& aLayout,
-      ffi::WGPUFfiTexelCopyBufferLayout* aLayoutFFI);
-  static void ConvertTextureCopyViewToFFI(
-      const dom::GPUTexelCopyTextureInfo& aCopy,
-      ffi::WGPUTexelCopyTextureInfo_TextureId* aViewFFI);
+  CommandEncoder(Device* const aParent, WGPUCommandEncoderImpl* aHandle);
 
  private:
   virtual ~CommandEncoder();
@@ -70,12 +66,9 @@ class CommandEncoder final : public nsWrapperCache,
   void TrackPresentationContext(WeakPtr<CanvasContext> aTargetContext);
 
  public:
-  void EndComputePass(RawId aComputePassEncoderId,
-                      CanvasContextArray& aCanvasContexts,
-                      Span<RefPtr<ExternalTexture>> aExternalTextures);
-  void EndRenderPass(RawId aRenderPassEncoderId,
-                     CanvasContextArray& aCanvasContexts,
-                     Span<RefPtr<ExternalTexture>> aExternalTextures);
+  void EndPass(CanvasContextArray& aCanvasContexts,
+               Span<RefPtr<ExternalTexture>> aExternalTextures);
+  void InjectEndedPassError(const char* aMessage);
 
   void CopyBufferToBuffer(const Buffer& aSource, const Buffer& aDestination,
                           const dom::Optional<BufferAddress>& aSize) {
@@ -108,37 +101,16 @@ class CommandEncoder final : public nsWrapperCache,
   void ResolveQuerySet(QuerySet& aQuerySet, uint32_t aFirstQuery,
                        uint32_t aQueryCount, webgpu::Buffer& aDestination,
                        uint64_t aDestinationOffset);
+  void BuildAccelerationStructures(
+      const dom::Sequence<dom::GPUBlasBuildEntry>& aBlasBuilds,
+      const dom::Sequence<dom::GPUTlasBuildEntry>& aTlasBuilds);
+  void EvaluateNeuralRenderer(
+      NeuralRenderer& aNeuralRenderer,
+      const dom::GPUNeuralRendererEvaluateDescriptor& aDesc);
   already_AddRefed<CommandBuffer> Finish(
       const dom::GPUCommandBufferDescriptor& aDesc);
 };
 
-template <typename T>
-void AssignPassTimestampWrites(const T& src,
-                               ffi::WGPUPassTimestampWrites& dest) {
-  if (src.mBeginningOfPassWriteIndex.WasPassed()) {
-    dest.beginning_of_pass_write_index.tag = ffi::WGPUFfiOption_u32_Some_u32;
-    dest.beginning_of_pass_write_index.some =
-        src.mBeginningOfPassWriteIndex.Value();
-  } else {
-    dest.beginning_of_pass_write_index.tag = ffi::WGPUFfiOption_u32_None_u32;
-  }
-
-  if (src.mEndOfPassWriteIndex.WasPassed()) {
-    dest.end_of_pass_write_index.tag = ffi::WGPUFfiOption_u32_Some_u32;
-    dest.end_of_pass_write_index.some = src.mEndOfPassWriteIndex.Value();
-  } else {
-    dest.end_of_pass_write_index.tag = ffi::WGPUFfiOption_u32_None_u32;
-  }
-
-  dest.query_set = src.mQuerySet->GetId();
-}
-
-// Metal imposes a limit on the number of outstanding command buffers.
-// Attempting to create another command buffer after reaching that limit
-// will block, which can result in a deadlock if GC is required to
-// recover old command buffers. To encourage garbage collection of
-// command buffers before that happens, we associate some additional
-// memory with each command buffer.
 inline size_t BindingJSObjectMallocBytes(CommandEncoder* aEncoder) {
   return 16384;
 }

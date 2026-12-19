@@ -2389,6 +2389,24 @@ NS_IMETHODIMP nsExternalAppHandler::GetSuggestedFileName(
   return NS_OK;
 }
 
+NS_IMETHODIMP nsExternalAppHandler::GetRequestMethod(nsACString& aMethod) {
+  aMethod.Truncate();
+  if (nsCOMPtr<nsIHttpChannel> http = do_QueryInterface(mRequest)) {
+    (void)http->GetRequestMethod(aMethod);
+  }
+  return NS_OK;
+}
+
+NS_IMETHODIMP nsExternalAppHandler::GetReferrerSpec(nsACString& aReferrer) {
+  aReferrer.Truncate();
+  if (nsCOMPtr<nsIHttpChannel> http = do_QueryInterface(mRequest)) {
+    if (nsCOMPtr<nsIReferrerInfo> refInfo = http->GetReferrerInfo()) {
+      (void)refInfo->GetComputedReferrerSpec(aReferrer);
+    }
+  }
+  return NS_OK;
+}
+
 nsresult nsExternalAppHandler::CreateTransfer() {
   LOG("nsExternalAppHandler::CreateTransfer");
 

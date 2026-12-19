@@ -313,15 +313,22 @@ void WriteReport(const char* aPath) {
 }  // namespace
 
 void InstallGpuTrace() {
+#if defined(RELEASE_OR_BETA) && !defined(VGE_ENABLE_DEBUG_HOOKS)
+  return;
+#else
   if (!PR_GetEnv("VGE_GPU_TRACE")) {
     return;
   }
-  LoadLibraryW(L"d3d11.dll");
+  LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   sD3D11.Init("d3d11.dll");
   sCreateDeviceStub.Set(sD3D11, "D3D11CreateDevice", &CreateDeviceHook);
+#endif
 }
 
 void ScheduleGpuTraceReport() {
+#if defined(RELEASE_OR_BETA) && !defined(VGE_ENABLE_DEBUG_HOOKS)
+  return;
+#else
   const char* path = PR_GetEnv("VGE_GPU_TRACE");
   if (!path) {
     return;
@@ -332,6 +339,7 @@ void ScheduleGpuTraceReport() {
       NS_NewRunnableFunction("VgeGpuTraceReport",
                              [target] { WriteReport(target.c_str()); }),
       (delay ? atoi(delay) : 20) * 1000);
+#endif
 }
 
 }  // namespace vge::bedrock

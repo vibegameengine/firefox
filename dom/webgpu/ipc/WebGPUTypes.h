@@ -34,44 +34,48 @@ struct WebGPUCompilationMessage {
       WebGPUCompilationMessageType::Error;
 };
 
-/// A helper to reduce the boiler plate of turning the many Optional<nsAString>
-/// we get from the dom to the nullable nsACString* we pass to the wgpu ffi.
-class StringHelper {
- public:
-  explicit StringHelper(const nsString& aWide) {
-    if (!aWide.IsEmpty()) {
-      mNarrow = Some(NS_ConvertUTF16toUTF8(aWide));
-    }
-  }
-
-  const nsACString* Get() const {
-    if (mNarrow.isSome()) {
-      return mNarrow.ptr();
-    }
-    return nullptr;
-  }
-
- private:
-  Maybe<NS_ConvertUTF16toUTF8> mNarrow;
+struct WireHandle {
+  uint32_t mId = 0;
+  uint32_t mGeneration = 0;
 };
 
-// Used to create an ExternalTextureSourceHost.
-struct ExternalTextureSourceDescriptor {
-  std::array<RawId, 3> mTextureIds;
-  std::array<RawId, 3> mViewIds;
-  layers::SurfaceDescriptor mSurfaceDescriptor;
+struct SwapChainDescriptor {
+  WireHandle mDevice;
   gfx::IntSize mSize;
-  std::array<float, 6> mSampleTransform;
-  std::array<float, 6> mLoadTransform;
+  gfx::SurfaceFormat mSurfaceFormat = gfx::SurfaceFormat::UNKNOWN;
+  uint32_t mTextureFormat = 0;
+  uint32_t mUsage = 0;
+  nsTArray<uint32_t> mViewFormats;
+  bool mUseSharedTexture = false;
+};
+
+struct ExternalTextureSourceLayout {
+  bool mValid = false;
+  bool mRgbConverted = false;
+  uint32_t mTextureFormat = 0;
+  gfx::IntSize mTextureSize;
+  uint32_t mPlaneCount = 0;
+  std::array<uint32_t, 2> mViewFormats = {0, 0};
+  std::array<uint32_t, 2> mViewAspects = {0, 0};
+  gfx::YUVRangedColorSpace mColorSpace = gfx::YUVRangedColorSpace::GbrIdentity;
 };
 
 }  // namespace mozilla::webgpu
 
 namespace IPC {
 
-DEFINE_IPC_SERIALIZER_WITH_FIELDS(
-    mozilla::webgpu::ExternalTextureSourceDescriptor, mTextureIds, mViewIds,
-    mSurfaceDescriptor, mSize, mSampleTransform, mLoadTransform);
+DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::webgpu::WireHandle, mId,
+                                  mGeneration);
+
+DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::webgpu::SwapChainDescriptor,
+                                  mDevice, mSize, mSurfaceFormat,
+                                  mTextureFormat, mUsage, mViewFormats,
+                                  mUseSharedTexture);
+
+DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::webgpu::ExternalTextureSourceLayout,
+                                  mValid, mRgbConverted, mTextureFormat,
+                                  mTextureSize, mPlaneCount, mViewFormats,
+                                  mViewAspects, mColorSpace);
 
 }  // namespace IPC
 

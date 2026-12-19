@@ -20,7 +20,7 @@ class BindGroupLayout final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(BindGroupLayout)
   GPU_DECL_JS_WRAP(BindGroupLayout)
 
-  BindGroupLayout(Device* const aParent, RawId aId);
+  BindGroupLayout(Device* const aParent, WGPUBindGroupLayoutImpl* aHandle);
 
  private:
   virtual ~BindGroupLayout();

@@ -222,6 +222,23 @@ class ReferrerInfo : public nsIReferrerInfo {
   static ReferrerPolicyEnum GetDefaultThirdPartyReferrerPolicy(
       bool aPrivateBrowsing = false);
 
+  /**
+   * Whether the default referrer policy of a load is the one for third-party
+   * trackers. Main thread only.
+   */
+  static bool IsThirdPartyTrackerIsolated(nsIHttpChannel* aChannel,
+                                          nsIURI* aURI, bool aPrivateBrowsing);
+
+  /**
+   * ComputeReferrer for a load of aURI that is same-origin with its
+   * triggering principal and is not a document load, without a channel, on
+   * any thread. aTrackerIsolated is IsThirdPartyTrackerIsolated of the load's
+   * context, taken on the main thread.
+   */
+  nsresult ComputeSameOriginReferrerOffMainThread(
+      nsIURI* aURI, bool aTrackerIsolated, bool aPrivateBrowsing,
+      nsACString& aResult) const;
+
   /*
    * Helper function to parse ReferrerPolicy from meta tag referrer content.
    * For example: <meta name="referrer" content="origin">

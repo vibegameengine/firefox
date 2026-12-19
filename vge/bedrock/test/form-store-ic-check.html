@@ -1,0 +1,79 @@
+<!doctype html>
+<html>
+<head><title>form store ic</title></head>
+<body>
+<script>
+const results = [];
+const run = (name, makeForm, strict) => {
+  const set = strict
+    ? function (o, v) { "use strict"; o.anchor = v; return o.anchor; }
+    : function (o, v) { o.anchor = v; return o.anchor; };
+  const out = [];
+  const f = makeForm();
+  for (let i = 1; i <= 4; i++) {
+    try { out.push(set(f, i)); } catch (e) { out.push(`throws@${i} ${e.message}`); }
+  }
+  results.push(`${name} ${JSON.stringify(out)}`);
+};
+const plain = () => document.createElement("form");
+const named = () => { const f = document.createElement("form"); f.innerHTML = "<input id='a1'>"; return f; };
+run("strict-plain", plain, true);
+run("strict-named", named, true);
+run("sloppy-plain", plain, false);
+run("sloppy-named", named, false);
+const fresh = (strict) => {
+  const set = strict ? function (o, v) { "use strict"; o.anchor = v; return o.anchor; } : function (o, v) { o.anchor = v; return o.anchor; };
+  const out = [];
+  for (let i = 1; i <= 4; i++) {
+    try { out.push(set(plain(), i)); } catch (e) { out.push(`throws@${i} ${e.message}`); }
+  }
+  return out;
+};
+results.push(`strict-fresh-forms ${JSON.stringify(fresh(true))}`);
+results.push(`sloppy-fresh-forms ${JSON.stringify(fresh(false))}`);
+(() => {
+  "use strict";
+  const f = plain();
+  const out = [];
+  try { f.anchor = 1; out.push(f.anchor); } catch (e) { out.push("t1"); }
+  try { f.anchor = 2; out.push(f.anchor); } catch (e) { out.push("t2"); }
+  try { f.anchor = 3; out.push(f.anchor); } catch (e) { out.push("t3"); }
+  try { f.anchor = 4; out.push(f.anchor); } catch (e) { out.push("t4"); }
+  const d = Object.getOwnPropertyDescriptor(f, "anchor");
+  out.push(d ? [d.value, d.writable, d.configurable] : "nodesc");
+  results.push(`separate-sites ${JSON.stringify(out)}`);
+})();
+(() => {
+  const f = plain();
+  const set = function (o, v) { "use strict"; o.anchor = v; };
+  const out = [];
+  for (let i = 1; i <= 4; i++) {
+    try { set(f, i); } catch (e) { out.push("t" + i); }
+    const d = Object.getOwnPropertyDescriptor(f, "anchor");
+    out.push(d ? d.value : "nodesc");
+  }
+  results.push(`ic-with-desc ${JSON.stringify(out)}`);
+})();
+(() => {
+  const f = plain();
+  const out = [];
+  const snap = () => { const d = Object.getOwnPropertyDescriptor(f, "anchor"); return d ? [d.value, d.writable, d.enumerable, d.configurable] : "none"; };
+  f.anchor = 1; out.push(snap());
+  f.anchor = 2; out.push(snap());
+  results.push(`desc-after-sets ${JSON.stringify(out)}`);
+  const g = plain();
+  Object.defineProperty(g, "x", { value: 1, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(g, "x", { value: 2 });
+  const d = Object.getOwnPropertyDescriptor(g, "x");
+  results.push(`define-value-only ${JSON.stringify([d.value, d.writable, d.enumerable, d.configurable])}`);
+  const h = plain();
+  h.y = 1;
+  Reflect.defineProperty(h, "y", { value: 5 });
+  const e = Object.getOwnPropertyDescriptor(h, "y");
+  results.push(`set-then-define ${JSON.stringify([e.value, e.writable, e.enumerable, e.configurable])}`);
+})();
+for (const line of results) console.log(`fsic ${line}`);
+console.log("fsic done");
+</script>
+</body>
+</html>

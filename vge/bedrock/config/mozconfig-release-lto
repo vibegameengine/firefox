@@ -1,0 +1,6 @@
+. "$topsrcdir/vge/bedrock/config/mozconfig"
+
+ac_add_options --as-milestone=release
+export RUSTC=${RUSTC:-rustc}
+export CARGO=${CARGO:-cargo}
+export MOZ_LTO=cross

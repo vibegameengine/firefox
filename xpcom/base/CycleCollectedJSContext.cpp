@@ -1221,9 +1221,14 @@ bool CycleCollectedJSContext::PerformMicroTaskCheckPoint(bool aForce) {
   }
 
   if (!JS::HasAnyMicroTasks(cx)) {
-    // Nothing to do, return early.
-    AfterProcessMicrotasks();
-    return false;
+    if (!JS::HasPendingNativeMicroTasks(cx)) {
+      AfterProcessMicrotasks();
+      return false;
+    }
+    if (IsInSyncOperation() || mSuppressedMicroTaskList ||
+        mDebuggerRecursionDepth) {
+      return false;
+    }
   }
 
   uint32_t currentDepth = RecursionDepth();
@@ -1248,7 +1253,27 @@ bool CycleCollectedJSContext::PerformMicroTaskCheckPoint(bool aForce) {
 
   // Make sure we don't leak tasks into the Gecko MicroTask queues.
   JS::Rooted<MustConsumeMicroTask> job(cx);
-  while (JS::HasAnyMicroTasks(cx)) {
+  for (;;) {
+    if (!IsInSyncOperation() && !mSuppressedMicroTaskList &&
+        !mDebuggerRecursionDepth && !JS::HasDebuggerMicroTasks(cx) &&
+        JS::HasPendingNativeMicroTasks(cx) &&
+        (!JS::HasAnyMicroTasks(cx) ||
+         JS::ShouldDrainNativeMicroTasksBeforeRegular(cx))) {
+      StatefulMicroTask smt(this);
+      AutoAllowLegacyScriptExecution exemption;
+      Maybe<AutoJSAPI> jsapi;
+      if (!IsJSAPIActive()) {
+        jsapi.emplace();
+        jsapi->Init();
+      }
+      if (JS::DrainPendingNativeMicroTasks(cx)) {
+        didProcess = true;
+        continue;
+      }
+    }
+    if (!JS::HasAnyMicroTasks(cx)) {
+      break;
+    }
     job.set(DequeueNextMicroTask(cx));
 
     // To avoid us accidentally re-enqueing a SuppressionMicroTaskList in

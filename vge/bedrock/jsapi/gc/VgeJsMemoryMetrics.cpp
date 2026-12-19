@@ -1,9 +1,21 @@
 #include "VgeJsGcInternal.h"
+#include "v8-vge.h"
+#include "../../runtime/VgeColdMemory.h"
+
+#include <windows.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <thread>
 
+#include "cppgc/heap-statistics.h"
+
 #include "js/MemoryMetrics.h"
+
+namespace vge::jsapi {
+void GetWindowRealmInitTimingStats(uint64_t* aCount, double* aTotalMs,
+                                   double* aLastMs);
+}
 
 namespace vge::jsapi::gc {
 
@@ -162,21 +174,30 @@ size_t Measure(JSContext* aCx, const v8::HeapSnapshot* snapshot,
     }
   }
   if (aOpv && !aRealms.empty()) {
-    for (ObjectCell* cell : aCx->runtime->objectCells) {
-      if (!CellHasV8(&cell->tail)) {
-        continue;
+    auto addPrivate = [&](ObjectCell* aCell) {
+      CellRef ref = ObjectRef(aCell);
+      if (!ref.HasV8()) {
+        return;
       }
       nsISupports* iface = nullptr;
-      if (!aOpv->getISupports_(cell->asObject(), &iface) || !iface) {
-        continue;
+      if (!aOpv->getISupports_(aCell->asObject(), &iface) || !iface) {
+        return;
       }
       v8::HandleScope inner(isolate);
-      v8::Local<v8::Value> handle = CellV8(isolate, &cell->tail);
+      v8::Local<v8::Value> handle = ref.V8(isolate);
       const v8::HeapGraphNode* node =
           snapshot->GetNodeById(profiler->GetObjectId(handle));
       int32_t n = node ? index.Find(node) : -1;
       int32_t realmIndex = n >= 0 && owner[n] >= 0 ? owner[n] : 0;
       aRealmStats[realmIndex].objectsPrivate += aOpv->sizeOfIncludingThis(iface);
+    };
+    for (ObjectCell* cell : aCx->runtime->objectCells) {
+      addPrivate(cell);
+    }
+    for (Anchor* anchor : aCx->runtime->anchors) {
+      if (anchor->Cell() && IsCompactCell(anchor->Cell())) {
+        addPrivate(anchor->Cell());
+      }
     }
   }
   return gcThings;
@@ -336,3 +357,203 @@ JS_PUBLIC_API size_t JS::UserRealmCount(JSContext* cx) {
 }
 
 JS_PUBLIC_API size_t js::MemoryReportingSundriesThreshold() { return 8 * 1024; }
+
+namespace vge::jsapi {
+
+extern std::atomic<int64_t> gLiveStringCells;
+
+namespace {
+
+constexpr size_t kCppgcHeaderBytes = 8;
+
+void MemoryReport(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
+  v8::Isolate* isolate = aInfo.GetIsolate();
+  isolate->LowMemoryNotification();
+  JSRuntime* rt = Runtime();
+  const char* path = getenv("VGE_SHIM_MEMORY_REPORT");
+  if (!rt || !path) {
+    return;
+  }
+  size_t objectCells = 0, objectBytes = 0, proxyCells = 0, proxyBytes = 0,
+         slotArrayBytes = 0;
+  for (ObjectCell* cell : rt->objectCells) {
+    const size_t bytes = sizeof(CellTail) + cell->shape->cellBytes;
+    if (cell->shape->isProxy) {
+      proxyCells++;
+      proxyBytes += bytes;
+    } else {
+      objectCells++;
+      objectBytes += bytes;
+      if (cell->shape->reservedSlots > cell->shape->fixedSlots) {
+        slotArrayBytes += sizeof(JS::Value) * cell->shape->reservedSlots;
+      }
+    }
+  }
+  size_t compactCells = 0, compactBytes = 0, anchors = rt->anchors.size(),
+         anchorBytes = 0;
+  for (Anchor* anchor : rt->anchors) {
+    anchorBytes += kCppgcHeaderBytes + sizeof(Anchor);
+    ObjectCell* cell = anchor->Cell();
+    if (cell && IsCompactCell(cell)) {
+      compactCells++;
+      compactBytes += cell->shape->cellBytes;
+      if (cell->shape->anchorSlots) {
+        anchorBytes += sizeof(JS::Value) * cell->shape->reservedSlots;
+      }
+    } else if (!cell && anchor->ReflectorShape()) {
+      anchorBytes += sizeof(JS::Value) * anchor->ReflectorShape()->reservedSlots;
+    }
+  }
+  v8::HeapStatistics heap;
+  isolate->GetHeapStatistics(&heap);
+  cppgc::HeapStatistics cpp = isolate->GetCppHeap()->CollectStatistics(
+      cppgc::HeapStatistics::DetailLevel::kBrief);
+  cppgc::HeapStatistics detail = isolate->GetCppHeap()->CollectStatistics(
+      cppgc::HeapStatistics::DetailLevel::kDetailed);
+  size_t cppObjects = 0, cppObjectBytes = 0, cppFree = 0;
+  std::vector<std::pair<size_t, size_t>> byType(detail.type_names.size());
+  for (const auto& space : detail.space_stats) {
+    for (const auto& page : space.page_stats) {
+      for (size_t i = 0; i < page.object_statistics.size(); i++) {
+        const auto& entry = page.object_statistics[i];
+        cppObjects += entry.object_count;
+        cppObjectBytes += entry.allocated_bytes;
+        if (i < byType.size()) {
+          byType[i].first += entry.object_count;
+          byType[i].second += entry.allocated_bytes;
+        }
+      }
+    }
+    for (size_t bytes : space.free_list_stats.free_size) {
+      cppFree += bytes;
+    }
+  }
+  PROCESS_MEMORY_COUNTERS_EX counters = {};
+  counters.cb = sizeof(counters);
+  K32GetProcessMemoryInfo(GetCurrentProcess(),
+                          reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                          sizeof(counters));
+  FILE* out = fopen(path, "w");
+  if (!out) {
+    return;
+  }
+  fprintf(out, "process_private %zu\n", size_t(counters.PrivateUsage));
+  fprintf(out, "process_working_set %zu\n", size_t(counters.WorkingSetSize));
+  fprintf(out, "v8_used_heap %zu\n", heap.used_heap_size());
+  fprintf(out, "v8_total_heap %zu\n", heap.total_heap_size());
+  fprintf(out, "v8_malloced %zu\n", heap.malloced_memory());
+  fprintf(out, "v8_external %zu\n", heap.external_memory());
+  fprintf(out, "cppgc_used %zu\n", cpp.used_size_bytes);
+  fprintf(out, "cppgc_committed %zu\n", cpp.committed_size_bytes);
+  fprintf(out, "cppgc_objects %zu %zu\n", cppObjects, cppObjectBytes);
+  fprintf(out, "cppgc_free_list %zu\n", cppFree);
+  for (size_t i = 0; i < byType.size(); i++) {
+    if (byType[i].first) {
+      std::string name = detail.type_names[i];
+      for (char& c : name) {
+        if (c == ' ') {
+          c = '_';
+        }
+      }
+      fprintf(out, "cppgc_type_%s %zu %zu\n", name.c_str(), byType[i].first,
+              byType[i].second);
+    }
+  }
+  fprintf(out, "computed_cells_object %zu %zu\n", objectCells, objectBytes);
+  fprintf(out, "computed_cells_proxy %zu %zu\n", proxyCells, proxyBytes);
+  fprintf(out, "computed_cells_compact %zu %zu\n", compactCells, compactBytes);
+  fprintf(out, "computed_slot_arrays %zu\n", slotArrayBytes);
+  fprintf(out, "computed_anchors %zu %zu\n", anchors, anchorBytes);
+  if (gDirectPathStats) {
+    fprintf(out, "stats_cell_demand_masks %zu\n", CellDemandMaskCount());
+  }
+  fprintf(out, "computed_cells_string %lld %lld\n",
+          static_cast<long long>(gLiveStringCells.load()),
+          static_cast<long long>(gLiveStringCells.load()) *
+              static_cast<long long>(sizeof(StringCell)));
+  fprintf(out, "computed_cell_chunks %zu %zu\n", rt->cellChunks.size(),
+          rt->cellChunks.size() * size_t(js::gc::ChunkSize));
+  fclose(out);
+}
+
+void SharedV8StatsReport(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
+  v8::Isolate* isolate = aInfo.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  v8::vge::SharedMemoryStats sm = v8::vge::GetSharedMemoryStats(isolate);
+  vge::bedrock::ColdMemoryCounters cm = vge::bedrock::GetColdMemoryCounters();
+  v8::Local<v8::Object> obj = v8::Object::New(isolate);
+  auto setNum = [&](const char* k, double v) {
+    (void)obj->Set(ctx, v8::String::NewFromUtf8(isolate, k).ToLocalChecked(),
+                   v8::Number::New(isolate, v));
+  };
+  auto setHex = [&](const char* k, uintptr_t v) {
+    char buf[32] = {};
+    snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    (void)obj->Set(ctx, v8::String::NewFromUtf8(isolate, k).ToLocalChecked(),
+                   v8::String::NewFromUtf8(isolate, buf).ToLocalChecked());
+  };
+  auto setBool = [&](const char* k, bool v) {
+    (void)obj->Set(ctx, v8::String::NewFromUtf8(isolate, k).ToLocalChecked(),
+                   v8::Boolean::New(isolate, v));
+  };
+  setNum("pid", double(GetCurrentProcessId()));
+  setHex("codeRangeBase", sm.code_range_base);
+  setNum("codeRangeSize", double(sm.code_range_size));
+  setHex("embeddedBlobCode", sm.embedded_blob_code);
+  setNum("embeddedBlobCodeSize", double(sm.embedded_blob_code_size));
+  setBool("embeddedBlobInSharedImage", sm.embedded_blob_in_shared_image);
+  setHex("cageBase", sm.cage_base);
+  setHex("roSpaceBase", sm.ro_space_base);
+  setNum("roSpaceBytes", double(sm.ro_space_bytes));
+  setBool("roSpaceMappedShared", sm.ro_space_mapped_shared);
+  setNum("coldTotalPasses", double(cm.totalPasses));
+  setNum("coldSkippedActivePasses", double(cm.skippedActivePasses));
+  setNum("coldSweepPasses", double(cm.sweepPasses));
+  setNum("coldEvictedPages", double(cm.evictedPages));
+  uint64_t winCount = 0;
+  double winTotalMs = 0.0;
+  double winLastMs = 0.0;
+  vge::jsapi::GetWindowRealmInitTimingStats(&winCount, &winTotalMs, &winLastMs);
+  setNum("windowRealmInitCount", double(winCount));
+  setNum("windowRealmInitMeanMs",
+         winCount > 0 ? (winTotalMs / double(winCount)) : 0.0);
+  setNum("windowRealmInitLastMs", winLastMs);
+  aInfo.GetReturnValue().Set(obj);
+}
+
+}
+
+void InstallMemoryReport(v8::Isolate* aIsolate, v8::Local<v8::Context> aContext,
+                         v8::Local<v8::Object> aGlobal) {
+#if defined(RELEASE_OR_BETA) && !defined(VGE_ENABLE_DEBUG_HOOKS)
+  return;
+#else
+  static const bool sSharedReport = !!getenv("VGE_SHARED_V8_REPORT");
+  if (sSharedReport) {
+    v8::Local<v8::Function> statsFn;
+    if (v8::FunctionTemplate::New(aIsolate, SharedV8StatsReport)
+            ->GetFunction(aContext)
+            .ToLocal(&statsFn)) {
+      (void)aGlobal->Set(
+          aContext, v8::String::NewFromUtf8Literal(aIsolate, "vgeSharedV8Stats"),
+          statsFn);
+    }
+  }
+  static const bool sEnabled = !!getenv("VGE_SHIM_MEMORY_REPORT");
+  if (!sEnabled) {
+    return;
+  }
+  v8::Local<v8::Function> fn;
+  if (!v8::FunctionTemplate::New(aIsolate, MemoryReport)
+           ->GetFunction(aContext)
+           .ToLocal(&fn)) {
+    return;
+  }
+  (void)aGlobal->Set(aContext,
+                     v8::String::NewFromUtf8Literal(aIsolate, "vgeMemoryReport"),
+                     fn);
+#endif
+}
+
+}

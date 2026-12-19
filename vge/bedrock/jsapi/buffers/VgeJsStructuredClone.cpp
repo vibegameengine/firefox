@@ -20,6 +20,8 @@
 #include "v8-date.h"
 #include "v8-regexp.h"
 #include "v8-typed-array.h"
+#include "v8-value-serializer.h"
+#include "v8-wasm.h"
 
 using mozilla::NativeEndian;
 using namespace vge::jsapi;
@@ -527,6 +529,7 @@ enum class Kind : uint8_t {
   BigInt,
   TypedArray,
   DataView,
+  WasmMemory,
   Custom,
 };
 
@@ -579,12 +582,14 @@ Kind KindOfV8(v8::Local<v8::Object> aObj) {
   if (aObj->IsDataView()) {
     return Kind::DataView;
   }
+  if (aObj->IsWasmMemoryObject()) {
+    return Kind::WasmMemory;
+  }
   if (aObj->IsPromise() || aObj->IsMapIterator() || aObj->IsSetIterator() ||
       aObj->IsArgumentsObject() || aObj->IsFunction() || aObj->IsProxy() ||
-      aObj->IsSymbolObject() || aObj->IsWasmMemoryObject() ||
-      aObj->IsWasmModuleObject() || aObj->IsGeneratorObject() ||
-      aObj->IsWeakMap() || aObj->IsWeakSet() || aObj->IsWeakRef() ||
-      aObj->IsModuleNamespaceObject()) {
+      aObj->IsSymbolObject() || aObj->IsWasmModuleObject() ||
+      aObj->IsGeneratorObject() || aObj->IsWeakMap() || aObj->IsWeakSet() ||
+      aObj->IsWeakRef() || aObj->IsModuleNamespaceObject()) {
     return Kind::Custom;
   }
   return Kind::Object;
@@ -631,6 +636,7 @@ struct JSStructuredCloneWriter {
   bool writeTypedArray(v8::Local<v8::Object> aView);
   bool writeDataView(v8::Local<v8::Object> aView);
   bool writeSharedArrayBuffer(v8::Local<v8::Object> aBuffer);
+  bool writeSharedWasmMemory(v8::Local<v8::Object> aMemory);
   bool startObject(v8::Local<v8::Object> aObj, bool* aBackref);
   bool writePrimitive(v8::Local<v8::Value> aValue);
   bool startWrite(v8::Local<v8::Value> aValue);
@@ -830,6 +836,55 @@ bool JSStructuredCloneWriter::writeSharedArrayBuffer(
     return false;
   }
   return true;
+}
+
+bool JSStructuredCloneWriter::writeSharedWasmMemory(
+    v8::Local<v8::Object> aMemory) {
+  JSContext* cx = context();
+  v8::Isolate* iso = isolate();
+  struct Delegate final : v8::ValueSerializer::Delegate {
+    void ThrowDataCloneError(v8::Local<v8::String>) override {}
+    v8::Maybe<uint32_t> GetSharedArrayBufferId(
+        v8::Isolate* aIso, v8::Local<v8::SharedArrayBuffer> aSab) override {
+      sab.Reset(aIso, aSab);
+      return v8::Just<uint32_t>(0);
+    }
+    v8::Global<v8::SharedArrayBuffer> sab;
+  };
+  Delegate delegate;
+  v8::ValueSerializer serializer(iso, &delegate);
+  v8::TryCatch tryCatch(iso);
+  serializer.WriteHeader();
+  v8::Maybe<bool> wrote = serializer.WriteValue(ctx, aMemory);
+  auto [rawBytes, rawLen] = serializer.Release();
+  auto freeRaw = mozilla::MakeScopeExit([&] {
+    if (rawBytes) {
+      delegate.FreeBufferMemory(rawBytes);
+    }
+  });
+  if (!wrote.FromMaybe(false) || delegate.sab.IsEmpty() ||
+      rawLen > UINT32_MAX) {
+    return reportDataCloneError(JS_SCERR_UNSUPPORTED_TYPE);
+  }
+  if (!cloneDataPolicy.areSharedMemoryObjectsAllowed()) {
+    bool coop =
+        cx->realm() && cx->realm()->creationOptions.getCoopAndCoepEnabled();
+    return reportDataCloneError(
+        coop ? JS_SCERR_NOT_CLONABLE_WITH_COOP_COEP : JS_SCERR_NOT_CLONABLE,
+        "WebAssembly.Memory");
+  }
+  out.sameProcessScopeRequired();
+  if (out.scope() > JS::StructuredCloneScope::SameProcess) {
+    JS_ReportErrorNumberASCII(cx, js::GetErrorMessage, nullptr,
+                              JSMSG_SC_SHMEM_POLICY);
+    return false;
+  }
+  if (!out.writePair(SCTAG_SHARED_WASM_MEMORY_OBJECT, uint32_t(rawLen)) ||
+      !out.writeBytes(rawBytes, rawLen)) {
+    return false;
+  }
+  v8::Local<v8::SharedArrayBuffer> localSab = delegate.sab.Get(iso);
+  return startWrite(localSab);
 }
 
 bool JSStructuredCloneWriter::startObject(v8::Local<v8::Object> aObj,
@@ -1138,6 +1193,8 @@ bool JSStructuredCloneWriter::startWrite(v8::Local<v8::Value> aValue) {
       return writeTypedArray(target);
     case Kind::DataView:
       return writeDataView(target);
+    case Kind::WasmMemory:
+      return writeSharedWasmMemory(target);
     case Kind::Custom:
       break;
   }
@@ -1474,6 +1531,7 @@ struct JSStructuredCloneReader {
                          v8::Local<v8::Value>* aVp);
   bool readSharedArrayBuffer(StructuredDataType aType,
                              v8::Local<v8::Value>* aVp);
+  bool readSharedWasmMemory(uint32_t aByteLength, v8::Local<v8::Value>* aVp);
   bool readSavedFrameHeader(uint32_t aPrincipalsTag,
                             v8::Local<v8::Object>* aOut);
   bool readErrorHeader(uint32_t aType, v8::Local<v8::Object>* aOut);
@@ -1822,6 +1880,67 @@ bool JSStructuredCloneReader::readSharedArrayBuffer(StructuredDataType aType,
   }
   allObjs.push_back(sab);
   *aVp = sab;
+  return true;
+}
+
+bool JSStructuredCloneReader::readSharedWasmMemory(uint32_t aByteLength,
+                                                   v8::Local<v8::Value>* aVp) {
+  JSContext* cx = context();
+  v8::Isolate* iso = isolate();
+  if (allowedScope > JS::StructuredCloneScope::SameProcess ||
+      !cloneDataPolicy.areSharedMemoryObjectsAllowed()) {
+    bool coop =
+        cx->realm() && cx->realm()->creationOptions.getCoopAndCoepEnabled();
+    return ReportCloneError(
+        cx, callbacks,
+        coop ? JS_SCERR_NOT_CLONABLE_WITH_COOP_COEP : JS_SCERR_NOT_CLONABLE,
+        closure, "WebAssembly.Memory");
+  }
+  if (aByteLength == 0 || aByteLength > 4096) {
+    ReportBadData(cx, "shared wasm memory");
+    return false;
+  }
+  std::vector<uint8_t> bytes(aByteLength);
+  if (!in.readBytes(bytes.data(), aByteLength)) {
+    return in.reportTruncated();
+  }
+  size_t placeholderIndex = allObjs.size();
+  allObjs.push_back(v8::Undefined(iso));
+  v8::Local<v8::Value> sabVal;
+  if (!startRead(&sabVal) || !sabVal->IsSharedArrayBuffer()) {
+    ReportBadData(cx, "shared wasm memory");
+    return false;
+  }
+  struct Delegate final : v8::ValueDeserializer::Delegate {
+    explicit Delegate(v8::Local<v8::SharedArrayBuffer> aSab) : sab(aSab) {}
+    v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(
+        v8::Isolate*, uint32_t aCloneId) override {
+      if (aCloneId == 0) {
+        return sab;
+      }
+      return v8::MaybeLocal<v8::SharedArrayBuffer>();
+    }
+    v8::Local<v8::SharedArrayBuffer> sab;
+  };
+  Delegate delegate(sabVal.As<v8::SharedArrayBuffer>());
+  v8::ValueDeserializer deserializer(iso, bytes.data(), bytes.size(),
+                                     &delegate);
+  v8::TryCatch tryCatch(iso);
+  if (!deserializer.ReadHeader(ctx).FromMaybe(false)) {
+    ReportBadData(cx, "shared wasm memory");
+    return false;
+  }
+  v8::Local<v8::Value> memVal;
+  if (!deserializer.ReadValue(ctx).ToLocal(&memVal) ||
+      !memVal->IsWasmMemoryObject()) {
+    if (tryCatch.HasCaught() && !tryCatch.HasTerminated()) {
+      return checkV8(tryCatch);
+    }
+    ReportBadData(cx, "shared wasm memory");
+    return false;
+  }
+  allObjs[placeholderIndex] = memVal;
+  *aVp = memVal;
   return true;
 }
 
@@ -2351,8 +2470,7 @@ bool JSStructuredCloneReader::startReadUnchecked(v8::Local<v8::Value>* aVp,
     case SCTAG_GROWABLE_SHARED_ARRAY_BUFFER_OBJECT:
       return readSharedArrayBuffer(StructuredDataType(tag), aVp);
     case SCTAG_SHARED_WASM_MEMORY_OBJECT:
-      ReportBadData(cx, "shared wasm memory");
-      return false;
+      return readSharedWasmMemory(data, aVp);
     case SCTAG_TYPED_ARRAY_OBJECT_V2: {
       uint64_t arrayType;
       if (!in.read(&arrayType)) {

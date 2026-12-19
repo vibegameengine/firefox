@@ -4,6 +4,9 @@
 
 #include "nsGlobalWindowInner.h"
 
+#include "nsJSEnvironment.h"
+#include "nsMemoryReporterManager.h"
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1371,6 +1374,34 @@ void nsGlobalWindowInner::FreeInnerObjects() {
   mIntlUtils = nullptr;
 
   HintIsLoading(false);
+
+  if (!mIsChrome) {
+    static bool sHeavyUnloadGCPending = false;
+    static bool sHeavyUnloadGCDelayed = false;
+    constexpr int64_t kHeavyWindowBytes = 384LL * 1024 * 1024;
+    if (nsMemoryReporterManager::ResidentFast() >= kHeavyWindowBytes) {
+      if (!sHeavyUnloadGCPending) {
+        sHeavyUnloadGCPending = true;
+        NS_DispatchToCurrentThread(NS_NewRunnableFunction(
+            "HeavyWindowUnloadGC", []() {
+              sHeavyUnloadGCPending = false;
+              nsJSContext::DoLowMemoryGC();
+            }));
+      }
+      if (!sHeavyUnloadGCDelayed) {
+        sHeavyUnloadGCDelayed = true;
+        NS_DelayedDispatchToCurrentThread(
+            NS_NewRunnableFunction("HeavyWindowUnloadGCDelayed", []() {
+              sHeavyUnloadGCDelayed = false;
+              if (nsMemoryReporterManager::ResidentFast() >=
+                  384LL * 1024 * 1024) {
+                nsJSContext::DoLowMemoryGC();
+              }
+            }),
+            1500);
+      }
+    }
+  }
 }
 
 //*****************************************************************************

@@ -5,12 +5,9 @@
 #ifndef GPU_BUFFER_H_
 #define GPU_BUFFER_H_
 
-#include <memory>
-
 #include "ObjectModel.h"
 #include "js/RootingAPI.h"
 #include "mozilla/dom/Nullable.h"
-#include "mozilla/ipc/SharedMemoryMapping.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
 #include "nsTArray.h"
 
@@ -20,30 +17,8 @@ struct MappedView;
 }  // namespace webgpu
 }  // namespace mozilla
 
-// Give `nsTArray` some advice on how to handle `MappedInfo::mViews`.
-//
-// In the `mozilla::webgpu` namespace, `MappedInfo::mViews` is an
-// `nsTArray<MappedView>`, and `MappedView::mArrayBuffer` is a `JS::Heap`
-// pointer. This arrangement requires special handling.
-//
-// Normally, `nsTArray` wants its element type to be movable with simple byte
-// copies, so that an `nsTArray` can efficiently resize its element buffer.
-// However, `JS::Heap` is marked `MOZ_NON_MEMMOVABLE`, meaning that it cannot be
-// safely moved by a simple byte-by-byte copy. Normally, this would cause
-// `nsTArray` to reject `JS::Heap` as an element type, but `nsTArray.h`
-// specializes `nsTArray_RelocationStrategy` to indicate that `JS::Heap` can be
-// moved safely using its move constructor. This causes `nsTArray<JS::Heap<T>>`
-// to perform element buffer moves using element-by-element move constructor
-// application: slower, but safe for `JS::Heap`.
-//
-// However, while `MappedView` is automatically marked `MOZ_NON_MEMMOVABLE`
-// because of its `mArrayBuffer` member, the `nsTArray_RelocationStrategy`
-// specialization is not somehow similarly magically carried over from
-// `JS::Heap` to `MappedView`. To use `MappedView` in `nsTArray`, we must spell
-// out a relocation strategy for it.
 template <>
 struct nsTArray_RelocationStrategy<mozilla::webgpu::MappedView> {
-  // The default move constructors are fine for MappedView.
   using Type =
       nsTArray_RelocateUsingMoveConstructor<mozilla::webgpu::MappedView>;
 };
@@ -62,27 +37,13 @@ namespace webgpu {
 
 class Device;
 
-// A portion of the current mapped buffer range that is currently
-// visible to JS as an ArrayBuffer.
 struct MappedView {
-  BufferAddress mOffset;
-  BufferAddress mRangeEnd;
+  size_t mOffset;
+  size_t mRangeEnd;
   JS::Heap<JSObject*> mArrayBuffer;
 
-  MappedView(BufferAddress aOffset, BufferAddress aRangeEnd,
-             JSObject* aArrayBuffer)
+  MappedView(size_t aOffset, size_t aRangeEnd, JSObject* aArrayBuffer)
       : mOffset(aOffset), mRangeEnd(aRangeEnd), mArrayBuffer(aArrayBuffer) {}
-};
-
-struct MappedInfo {
-  // True if mapping is requested for writing.
-  bool mWritable = false;
-  // Populated by `GetMappedRange`.
-  nsTArray<MappedView> mViews;
-  BufferAddress mOffset;
-  BufferAddress mSize;
-  MappedInfo() = default;
-  MappedInfo(const MappedInfo&) = delete;
 };
 
 class Buffer final : public nsWrapperCache,
@@ -93,7 +54,7 @@ class Buffer final : public nsWrapperCache,
   NS_INLINE_DECL_CYCLE_COLLECTING_NATIVE_REFCOUNTING(Buffer)
   GPU_DECL_JS_WRAP(Buffer)
 
-  static already_AddRefed<Buffer> Create(Device* aDevice, RawId aDeviceId,
+  static already_AddRefed<Buffer> Create(Device* aDevice,
                                          const dom::GPUBufferDescriptor& aDesc,
                                          ErrorResult& aRv);
 
@@ -110,47 +71,17 @@ class Buffer final : public nsWrapperCache,
   uint32_t Usage() const { return mUsage; }
   dom::GPUBufferMapState MapState() const;
 
-  void ResolveMapRequest(dom::Promise* aPromise, BufferAddress aOffset,
-                         BufferAddress aSize, bool aWritable);
-  void RejectMapRequest(dom::Promise* aPromise, const nsACString& message);
-  void RejectMapRequestWithAbortError(dom::Promise* aPromise);
-
  private:
-  Buffer(Device* const aParent, RawId aId, BufferAddress aSize, uint32_t aUsage,
-         mozilla::ipc::SharedMemoryMapping&& aShmem);
+  Buffer(Device* const aParent, WGPUBufferImpl* aHandle, uint64_t aSize,
+         uint32_t aUsage);
   virtual ~Buffer();
   void Cleanup();
-  void UnmapArrayBuffers(JSContext* aCx, ErrorResult& aRv);
-  void AbortMapRequest();
-  void SetMapped(BufferAddress aOffset, BufferAddress aSize, bool aWritable);
+  void DetachArrayBuffers(JSContext* aCx, ErrorResult& aRv);
 
   bool mValid = true;
-  // Note: we can't map a buffer with the size that don't fit into `size_t`
-  // (which may be smaller than `BufferAddress`), but general not all buffers
-  // are mapped.
-  const BufferAddress mSize;
+  const uint64_t mSize;
   const uint32_t mUsage;
-  nsString mLabel;
-  // Information about the currently active mapping.
-  Maybe<MappedInfo> mMapped;
-  RefPtr<dom::Promise> mMapRequest;
-
-  // A shared memory mapping for the entire buffer, or a zero-length
-  // mapping.
-  //
-  // If `mUsage` contains `MAP_READ` or `MAP_WRITE`, this mapping is
-  // created at `Buffer` construction, and destroyed at `Buffer`
-  // destruction.
-  //
-  // If `mUsage` contains neither of those flags, but `this` is mapped
-  // at creation, this mapping is created at `Buffer` construction,
-  // and destroyed when we first unmap the buffer, by clearing this
-  // `shared_ptr`.
-  //
-  // Otherwise, this points to `SharedMemoryMapping()` (the default
-  // constructor), a zero-length mapping that doesn't point to any shared
-  // memory.
-  std::shared_ptr<mozilla::ipc::SharedMemoryMapping> mShmem;
+  nsTArray<MappedView> mViews;
 };
 
 }  // namespace webgpu

@@ -276,8 +276,12 @@ void CallDeclared(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
   JSContext* cx = CurrentContext();
   v8::Isolate* isolate = aInfo.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  if (aInfo.Data().IsEmpty() || !aInfo.Data()->IsExternal()) {
+    Throw(isolate, "ctypes: invalid function data");
+    return;
+  }
   Declared* declared =
-      static_cast<Declared*>(aInfo.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+      static_cast<Declared*>(aInfo.Data().As<v8::External>()->Value(kCTypesDeclaredExtTag));
   if (size_t(aInfo.Length()) != declared->argKinds.size()) {
     Throw(isolate, "ctypes: wrong number of arguments");
     return;
@@ -332,7 +336,7 @@ HMODULE LibraryOf(v8::Local<v8::Context> aContext, v8::Local<v8::Value> aThis) {
       !handle->IsExternal()) {
     return nullptr;
   }
-  return static_cast<HMODULE>(handle.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  return static_cast<HMODULE>(handle.As<v8::External>()->Value(kCTypesLibraryExtTag));
 }
 
 void LibraryClose(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
@@ -387,7 +391,7 @@ void LibraryDeclare(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
   }
   v8::Local<v8::Function> callable;
   if (!v8::Function::New(context, CallDeclared,
-                         v8::External::New(isolate, declared, v8::kExternalPointerTypeTagDefault),
+                         v8::External::New(isolate, declared, kCTypesDeclaredExtTag),
                          int(declared->argKinds.size()),
                          v8::ConstructorBehavior::kThrow)
            .ToLocal(&callable)) {
@@ -413,7 +417,7 @@ void CTypesOpen(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
     return;
   }
   v8::Local<v8::Object> library = v8::Object::New(isolate);
-  library->SetPrivate(context, HandleKey(isolate), v8::External::New(isolate, module, v8::kExternalPointerTypeTagDefault))
+  library->SetPrivate(context, HandleKey(isolate), v8::External::New(isolate, module, kCTypesLibraryExtTag))
       .Check();
   v8::Local<v8::Function> close;
   v8::Local<v8::Function> declare;
@@ -443,6 +447,10 @@ void CTypesLibraryName(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
 using namespace vge::jsapi;
 
 bool JS::InitCTypesClass(JSContext* cx, Handle<JSObject*> global) {
+  MOZ_RELEASE_ASSERT(cx && cx->realm() &&
+                     (cx->realm()->isSystem ||
+                      (cx->realm()->principals &&
+                       cx->realm()->principals->isSystemPrincipal())));
   AutoV8 scope(cx);
   v8::Isolate* isolate = cx->isolate;
   v8::Local<v8::Context> context = scope.context();

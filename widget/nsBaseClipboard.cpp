@@ -28,9 +28,11 @@
 #include "nsError.h"
 #include "nsFocusManager.h"
 #include "nsIClipboardOwner.h"
+#include "nsIContentPermissionPrompt.h"
 #include "nsIMutableArray.h"
 #include "nsIPromptService.h"
 #include "nsISupportsPrimitives.h"
+#include "nsIWritablePropertyBag2.h"
 #include "nsXPCOM.h"
 
 using mozilla::GenericPromise;
@@ -209,6 +211,130 @@ void UserConfirmationRequest::RejectedCallback(JSContext* aCx,
   sUserConfirmationRequest = nullptr;
   RejectPendingClipboardGetRequests(NS_ERROR_FAILURE);
 }
+
+class ClipboardPermType final : public nsIContentPermissionType {
+ public:
+  NS_DECL_ISUPPORTS
+
+  NS_IMETHOD GetType(nsACString& aType) override {
+    aType.AssignLiteral("clipboard-read");
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetOptions(nsIArray** aOptions) override {
+    nsCOMPtr<nsIMutableArray> options =
+        do_CreateInstance(NS_ARRAY_CONTRACTID);
+    options.forget(aOptions);
+    return NS_OK;
+  }
+
+ private:
+  ~ClipboardPermType() = default;
+};
+
+NS_IMPL_ISUPPORTS(ClipboardPermType, nsIContentPermissionType)
+
+class ClipboardPermRequest final : public nsIContentPermissionRequest {
+ public:
+  NS_DECL_ISUPPORTS
+
+  ClipboardPermRequest(nsIPrincipal* aPrincipal, nsIPrincipal* aTopPrincipal,
+                       mozilla::dom::Element* aElement,
+                       mozilla::dom::Promise* aPromise)
+      : mPrincipal(aPrincipal),
+        mTopPrincipal(aTopPrincipal),
+        mElement(aElement),
+        mPromise(aPromise) {}
+
+  NS_IMETHOD GetTypes(nsIArray** aTypes) override {
+    nsCOMPtr<nsIMutableArray> types = do_CreateInstance(NS_ARRAY_CONTRACTID);
+    NS_ENSURE_TRUE(types, NS_ERROR_FAILURE);
+    RefPtr<ClipboardPermType> item = new ClipboardPermType();
+    types->AppendElement(item);
+    types.forget(aTypes);
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetPrincipal(nsIPrincipal** aPrincipal) override {
+    NS_IF_ADDREF(*aPrincipal = mPrincipal);
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetTopLevelPrincipal(nsIPrincipal** aTopLevelPrincipal) override {
+    NS_IF_ADDREF(*aTopLevelPrincipal = mTopPrincipal);
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetWindow(mozIDOMWindow** aWindow) override {
+    *aWindow = nullptr;
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetElement(mozilla::dom::Element** aElement) override {
+    NS_IF_ADDREF(*aElement = mElement);
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetHasValidTransientUserGestureActivation(bool* aHas) override {
+    *aHas = true;
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetIsRequestDelegatedToUnsafeThirdParty(bool* aVal) override {
+    *aVal = false;
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetIgnoreAllowSitePermission(bool* aVal) override {
+    *aVal = true;
+    return NS_OK;
+  }
+
+  NS_IMETHOD GetDelegatePrincipal(const nsACString& aType,
+                                  nsIPrincipal** aRet) override {
+    NS_IF_ADDREF(*aRet = mPrincipal);
+    return NS_OK;
+  }
+
+  NS_IMETHOD NotifyShown() override { return NS_OK; }
+
+  NS_IMETHOD Cancel() override {
+    Settle(false);
+    return NS_OK;
+  }
+
+  NS_IMETHOD Allow(JS::Handle<JS::Value>) override {
+    Settle(true);
+    return NS_OK;
+  }
+
+ private:
+  ~ClipboardPermRequest() = default;
+
+  void Settle(bool aOk) {
+    if (mSettled || !mPromise) {
+      return;
+    }
+    mSettled = true;
+    nsCOMPtr<nsIWritablePropertyBag2> bag =
+        do_CreateInstance("@mozilla.org/hash-property-bag;1");
+    if (bag) {
+      bag->SetPropertyAsBool(u"ok"_ns, aOk);
+      mPromise->MaybeResolve(bag);
+    } else {
+      mPromise->MaybeReject(NS_ERROR_FAILURE);
+    }
+    mPromise = nullptr;
+  }
+
+  nsCOMPtr<nsIPrincipal> mPrincipal;
+  nsCOMPtr<nsIPrincipal> mTopPrincipal;
+  RefPtr<mozilla::dom::Element> mElement;
+  RefPtr<mozilla::dom::Promise> mPromise;
+  bool mSettled = false;
+};
+
+NS_IMPL_ISUPPORTS(ClipboardPermRequest, nsIContentPermissionRequest)
 
 }  // namespace
 
@@ -1358,19 +1484,47 @@ void nsBaseClipboard::RequestUserConfirmation(
     return;
   }
 
-  nsresult rv = NS_ERROR_FAILURE;
-  nsCOMPtr<nsIPromptService> promptService =
-      do_GetService("@mozilla.org/prompter;1", &rv);
-  if (NS_FAILED(rv)) {
-    aCallback->OnError(NS_ERROR_DOM_NOT_ALLOWED_ERR);
-    return;
-  }
-
   RefPtr<mozilla::dom::Promise> promise;
-  if (NS_FAILED(promptService->ConfirmUserPaste(aWindowContext->Canonical(),
-                                                getter_AddRefs(promise)))) {
-    aCallback->OnError(NS_ERROR_DOM_NOT_ALLOWED_ERR);
-    return;
+  if (!chromeDoc->GetL10n()) {
+    nsCOMPtr<nsIContentPermissionPrompt> permPrompt =
+        do_GetService(NS_CONTENT_PERMISSION_PROMPT_CONTRACTID);
+    mozilla::ErrorResult er;
+    promise = permPrompt
+                  ? mozilla::dom::Promise::Create(chromeDoc->GetScopeObject(), er)
+                  : nullptr;
+    if (!promise || er.Failed()) {
+      aCallback->OnError(NS_ERROR_DOM_NOT_ALLOWED_ERR);
+      return;
+    }
+    mozilla::dom::WindowGlobalParent* reqWgp = aWindowContext->Canonical();
+    nsCOMPtr<nsIPrincipal> principal =
+        aRequestingPrincipal
+            ? aRequestingPrincipal
+            : (reqWgp ? reqWgp->DocumentPrincipal() : nullptr);
+    mozilla::dom::WindowGlobalParent* topWgp =
+        cbc->Top()->GetCurrentWindowGlobal();
+    nsCOMPtr<nsIPrincipal> topPrincipal =
+        topWgp ? topWgp->DocumentPrincipal() : principal.get();
+    RefPtr<ClipboardPermRequest> req = new ClipboardPermRequest(
+        principal, topPrincipal, cbc->Top()->GetEmbedderElement(), promise);
+    if (NS_FAILED(permPrompt->Prompt(req))) {
+      aCallback->OnError(NS_ERROR_DOM_NOT_ALLOWED_ERR);
+      return;
+    }
+  } else {
+    nsresult rv = NS_ERROR_FAILURE;
+    nsCOMPtr<nsIPromptService> promptService =
+        do_GetService("@mozilla.org/prompter;1", &rv);
+    if (NS_FAILED(rv)) {
+      aCallback->OnError(NS_ERROR_DOM_NOT_ALLOWED_ERR);
+      return;
+    }
+
+    if (NS_FAILED(promptService->ConfirmUserPaste(aWindowContext->Canonical(),
+                                                  getter_AddRefs(promise)))) {
+      aCallback->OnError(NS_ERROR_DOM_NOT_ALLOWED_ERR);
+      return;
+    }
   }
 
   sUserConfirmationRequest = new UserConfirmationRequest(

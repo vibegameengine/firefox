@@ -43,6 +43,10 @@
 #include "nsISupportsImpl.h"
 #include "nsIVariant.h"
 #include "nsJSUtils.h"
+
+namespace vge::jsapi {
+JSObject* AnchorGlobal(void* aAnchor);
+}
 #include "nsWrapperCacheInlines.h"
 #include "xpcObjectHelper.h"
 #include "xpcpublic.h"
@@ -50,6 +54,10 @@
 class nsGlobalWindowInner;
 class nsGlobalWindowOuter;
 class nsIInterfaceRequestor;
+
+namespace vge::jsapi {
+void NoteProxyExpando(JSObject* aProxy, JSObject* aExpando);
+}
 
 namespace mozilla {
 
@@ -689,6 +697,7 @@ bool DefineConstants(JSContext* cx, JS::Handle<JSObject*> obj,
 struct JSNativeHolder {
   JSNative mNative;
   const NativePropertyHooks* mPropertyHooks;
+  void (*mVgeDirect)(const v8::FunctionCallbackInfo<v8::Value>&);
 };
 
 // Struct for holding information for WebIDL interface objects (which are
@@ -1851,15 +1860,21 @@ static inline JSObject* FindAssociatedGlobal(
     return JS::CurrentGlobalOrNull(cx);
   }
 
-  JSObject* obj = WrapNativeHelper<T>::Wrap(cx, p, cache);
-  if (!obj) {
-    return nullptr;
+  JSObject* obj = nullptr;
+  if (cache && cache->WrapperIsAnchor()) {
+    obj = ::vge::jsapi::AnchorGlobal(cache->WrapperAnchor());
   }
-  JS::AssertObjectIsNotGray(obj);
+  if (!obj) {
+    obj = WrapNativeHelper<T>::Wrap(cx, p, cache);
+    if (!obj) {
+      return nullptr;
+    }
+    JS::AssertObjectIsNotGray(obj);
 
-  // The object is never a CCW but it may not be in the current compartment of
-  // the JSContext.
-  obj = JS::GetNonCCWObjectGlobal(obj);
+    // The object is never a CCW but it may not be in the current compartment of
+    // the JSContext.
+    obj = JS::GetNonCCWObjectGlobal(obj);
+  }
 
   switch (scope) {
     case mozilla::dom::ReflectionScope::NAC: {

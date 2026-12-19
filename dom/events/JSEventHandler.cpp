@@ -192,14 +192,14 @@ nsresult JSEventHandler::HandleEvent(Event* aEvent) {
   MOZ_ASSERT(mTypedHandler.Type() == TypedEventHandler::eNormal);
   ErrorResult rv;
   RefPtr<EventHandlerNonNull> handler = mTypedHandler.NormalEventHandler();
-  JS::Rooted<JS::Value> retval(RootingCx());
-  handler->Call(target, *aEvent, &retval, rv);
+  bool returnedFalse = false;
+  handler->CallDirect(target, *aEvent, &returnedFalse, rv);
   if (rv.Failed()) {
     return rv.StealNSResult();
   }
 
   // If the handler returned false, then prevent default.
-  if (retval.isBoolean() && !retval.toBoolean()) {
+  if (returnedFalse) {
     aEvent->PreventDefaultInternal(isChromeHandler);
   }
 

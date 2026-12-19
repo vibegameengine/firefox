@@ -4,6 +4,11 @@
 
 #include "GeckoChildProcessHost.h"
 
+#ifdef XP_WIN
+#  include <mutex>
+#  include <unordered_map>
+#endif
+
 #include "base/command_line.h"
 #include "base/process.h"
 #include "base/process_util.h"
@@ -53,6 +58,10 @@
 #include "mozilla/glean/IpcMetrics.h"
 #include "mozilla/UniquePtrExtensions.h"
 #include "mozilla/ipc/IOThread.h"
+
+#ifdef XP_WIN
+extern "C" void* VgeJs_GetSharedV8SectionHandle();
+#endif
 #include "mozilla/ipc/EnvironmentMap.h"
 #include "mozilla/ipc/NodeController.h"
 #include "mozilla/net/SocketProcessHost.h"
@@ -418,8 +427,53 @@ GeckoChildProcessHost::GeckoChildProcessHost(GeckoProcessType aProcessType,
 #endif
 }
 
+#ifdef XP_WIN
+namespace {
+struct VgeCrashShmEntry {
+  HANDLE mapping = nullptr;
+  char* view = nullptr;
+};
+std::mutex gVgeCrashShmLock;
+std::unordered_map<uint64_t, VgeCrashShmEntry> gVgeCrashShm;
+}
+
+bool TakeVgeCrashReport(uint64_t aChildId, std::string& aOut) {
+  VgeCrashShmEntry entry;
+  {
+    std::lock_guard<std::mutex> lock(gVgeCrashShmLock);
+    auto it = gVgeCrashShm.find(aChildId);
+    if (it == gVgeCrashShm.end()) {
+      return false;
+    }
+    entry = it->second;
+    gVgeCrashShm.erase(it);
+  }
+  bool hasData = false;
+  if (entry.view) {
+    entry.view[4095] = '\0';
+    if (entry.view[0] != '\0') {
+      aOut.assign(entry.view);
+      hasData = true;
+    }
+    ::UnmapViewOfFile(entry.view);
+  }
+  if (entry.mapping) {
+    ::CloseHandle(entry.mapping);
+  }
+  return hasData;
+}
+
+void ReleaseVgeCrashReport(uint64_t aChildId) {
+  std::string ignored;
+  TakeVgeCrashReport(aChildId, ignored);
+}
+#endif
+
 GeckoChildProcessHost::~GeckoChildProcessHost() {
   MOZ_COUNT_DTOR(GeckoChildProcessHost);
+#ifdef XP_WIN
+  ReleaseVgeCrashReport(mChildID);
+#endif
 
   // Clean up the weak pointer from the global GeckoChildProcessHost array.
   {
@@ -1874,6 +1928,55 @@ Result<Ok, LaunchError> WindowsProcessLauncher::DoSetup() {
   // Add any files which need to be transferred to handles_to_inherit.
   for (auto& file : mChildArgs.mFiles) {
     mLaunchOptions->handles_to_inherit.push_back(file.get());
+  }
+
+  if (mProcessType == GeckoProcessType_Content) {
+    if (void* v8Section = VgeJs_GetSharedV8SectionHandle()) {
+      HANDLE dupSection = nullptr;
+      if (DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(v8Section),
+                          GetCurrentProcess(), &dupSection, FILE_MAP_READ, TRUE,
+                          0)) {
+        mChildArgs.mFiles.push_back(UniqueFileHandle(dupSection));
+        mLaunchOptions->handles_to_inherit.push_back(dupSection);
+        wchar_t hexBuf[32] = {};
+        swprintf_s(hexBuf, L"%llx",
+                   static_cast<unsigned long long>(
+                       reinterpret_cast<uintptr_t>(dupSection)));
+        mLaunchOptions->env_map[L"VGE_SHARED_V8_HANDLE"] = hexBuf;
+      }
+    }
+  }
+  if (mProcessType == GeckoProcessType_Content ||
+      mProcessType == GeckoProcessType_GPU) {
+    HANDLE crashMap = ::CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    if (crashMap) {
+      char* parentView = static_cast<char*>(
+          ::MapViewOfFile(crashMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 4096));
+      if (parentView) {
+        memset(parentView, 0, 4096);
+        HANDLE dupCrash = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), crashMap, GetCurrentProcess(),
+                            &dupCrash, FILE_MAP_WRITE, TRUE, 0)) {
+          {
+            std::lock_guard<std::mutex> lock(gVgeCrashShmLock);
+            gVgeCrashShm[mChildID] = {crashMap, parentView};
+          }
+          mChildArgs.mFiles.push_back(UniqueFileHandle(dupCrash));
+          mLaunchOptions->handles_to_inherit.push_back(dupCrash);
+          wchar_t hexBuf[32] = {};
+          swprintf_s(hexBuf, L"%llx",
+                     static_cast<unsigned long long>(
+                         reinterpret_cast<uintptr_t>(dupCrash)));
+          mLaunchOptions->env_map[L"VGE_CRASH_SHM_HANDLE"] = hexBuf;
+        } else {
+          ::UnmapViewOfFile(parentView);
+          ::CloseHandle(crashMap);
+        }
+      } else {
+        ::CloseHandle(crashMap);
+      }
+    }
   }
 
 #  ifdef MOZ_SANDBOX

@@ -513,6 +513,7 @@ class CycleCollectedJSRuntime {
 
   nsCycleCollectionParticipant* GCThingParticipant();
   nsCycleCollectionParticipant* ZoneParticipant();
+  static nsCycleCollectionParticipant* V8GrayNodeParticipant();
 
   nsresult TraverseRoots(nsCycleCollectionNoteRootCallback& aCb);
   virtual bool UsefulToMergeZones() const;

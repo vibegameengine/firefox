@@ -22,9 +22,12 @@
 #include "modules/audio_processing/include/aec_dump.h"
 #include "modules/audio_processing/include/audio_processing.h"
 #include "modules/rtp_rtcp/source/rtp_header_extensions.h"
+#include "mozilla/ErrorResult.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/UniquePtr.h"
+#include "mozilla/dom/BindingUtils.h"
+#include "mozilla/dom/CreateOfferRequestBinding.h"
 #include "mozilla/dom/RTCStatsReportBinding.h"
 #include "mozilla/glean/DomMediaWebrtcMetrics.h"
 #include "nsCRTGlue.h"
@@ -32,7 +35,10 @@
 #include "nsIIOService.h"
 #include "nsIObserver.h"
 #include "nsIObserverService.h"
+#include "nsISimpleEnumerator.h"
 #include "nsServiceManagerUtils.h"  // do_GetService
+#include "nsThreadUtils.h"
+#include "nsWrapperCache.h"
 #include "transport/runnable_utils.h"
 
 static const char* pccLogTag = "PeerConnectionCtx";
@@ -190,11 +196,52 @@ class PeerConnectionCtxObserver : public nsIObserver {
     rv = observerService->AddObserver(this, NS_IOSERVICE_OFFLINE_STATUS_TOPIC,
                                       false);
     MOZ_ALWAYS_SUCCEEDS(rv);
+    nsCOMPtr<nsISimpleEnumerator> enumerator;
+    bool hasObservers = false;
+    if (NS_SUCCEEDED(observerService->EnumerateObservers(
+            "PeerConnection:request", getter_AddRefs(enumerator))) &&
+        enumerator &&
+        NS_SUCCEEDED(enumerator->HasMoreElements(&hasObservers)) &&
+        !hasObservers) {
+      if (NS_SUCCEEDED(observerService->AddObserver(
+              this, "PeerConnection:request", false))) {
+        mObservingPeerRequest = true;
+      }
+    }
     (void)rv;
   }
 
   NS_IMETHOD Observe(nsISupports* aSubject, const char* aTopic,
                      const char16_t* aData) override {
+    if (strcmp(aTopic, "PeerConnection:request") == 0) {
+      nsWrapperCache* cache = nullptr;
+      if (aSubject &&
+          NS_SUCCEEDED(aSubject->QueryInterface(
+              NS_GET_IID(nsWrapperCache), reinterpret_cast<void**>(&cache))) &&
+          cache) {
+        if (JSObject* wrapper = cache->GetWrapperPreserveColor()) {
+          RefPtr<dom::CreateOfferRequest> req;
+          if (NS_SUCCEEDED(UNWRAP_OBJECT(CreateOfferRequest, wrapper, req)) &&
+              req) {
+            IgnoredErrorResult er;
+            nsString callID;
+            req->GetCallID(callID, er);
+            if (!er.Failed() && !callID.IsEmpty()) {
+              NS_DispatchToCurrentThread(NS_NewRunnableFunction(
+                  "PeerConnectionAutoAllow", [callID]() {
+                    if (nsCOMPtr<nsIObserverService> obs =
+                            services::GetObserverService()) {
+                      obs->NotifyObservers(nullptr,
+                                           "PeerConnection:response:allow",
+                                           callID.get());
+                    }
+                  }));
+            }
+          }
+        }
+      }
+      return NS_OK;
+    }
     if (strcmp(aTopic, NS_XPCOM_WILL_SHUTDOWN_OBSERVER_ID) == 0) {
       CSFLogDebug(LOGTAG, "Shutting down PeerConnectionCtx");
       PeerConnectionCtx::Destroy();
@@ -209,6 +256,10 @@ class PeerConnectionCtxObserver : public nsIObserver {
       rv = observerService->RemoveObserver(this,
                                            NS_XPCOM_WILL_SHUTDOWN_OBSERVER_ID);
       MOZ_ALWAYS_SUCCEEDS(rv);
+      if (mObservingPeerRequest) {
+        observerService->RemoveObserver(this, "PeerConnection:request");
+        mObservingPeerRequest = false;
+      }
 
       // Make sure we're not deleted while still inside ::Observe()
       RefPtr<PeerConnectionCtxObserver> kungFuDeathGrip(this);
@@ -236,8 +287,14 @@ class PeerConnectionCtxObserver : public nsIObserver {
     if (observerService) {
       observerService->RemoveObserver(this, NS_IOSERVICE_OFFLINE_STATUS_TOPIC);
       observerService->RemoveObserver(this, NS_XPCOM_WILL_SHUTDOWN_OBSERVER_ID);
+      if (mObservingPeerRequest) {
+        observerService->RemoveObserver(this, "PeerConnection:request");
+        mObservingPeerRequest = false;
+      }
     }
   }
+
+  bool mObservingPeerRequest = false;
 };
 
 NS_IMPL_ISUPPORTS(PeerConnectionCtxObserver, nsIObserver);

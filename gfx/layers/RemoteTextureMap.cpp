@@ -27,6 +27,9 @@
 #include "mozilla/layers/WebRenderTextureHost.h"
 #include "mozilla/webgpu/SharedTexture.h"
 #include "mozilla/webrender/RenderThread.h"
+#ifdef XP_WIN
+#include "MagmaAutoNR.h"
+#endif
 
 namespace mozilla::layers {
 
@@ -75,6 +78,9 @@ void RemoteTextureOwnerClient::UnregisterTextureOwner(
     return;
   }
   mOwnerIds.erase(it);
+#ifdef XP_WIN
+  MagmaAutoNR::Get().RemoveOwner(mForPid, aOwnerId);
+#endif
   RemoteTextureMap::Get()->UnregisterTextureOwner(aOwnerId, mForPid);
 }
 
@@ -82,6 +88,9 @@ void RemoteTextureOwnerClient::UnregisterAllTextureOwners() {
   if (mOwnerIds.empty()) {
     return;
   }
+#ifdef XP_WIN
+  MagmaAutoNR::Get().RemoveOwners(mForPid, mOwnerIds);
+#endif
   RemoteTextureMap::Get()->UnregisterTextureOwners(mOwnerIds, mForPid);
   mOwnerIds.clear();
   mSharedRecycleBin = nullptr;
@@ -163,6 +172,18 @@ void RemoteTextureOwnerClient::PushTexture(
     const SurfaceDescriptor& aDesc) {
   MOZ_ASSERT(IsRegistered(aOwnerId));
 
+#ifdef XP_WIN
+  UniquePtr<TextureData> autoNrData;
+  RefPtr<layers::TextureHost> autoNrHost;
+  if (MagmaAutoNR::Get().TryProcess(aOwnerId, mForPid, aSize, aFormat, aDesc,
+                                    1u, autoNrData, autoNrHost)) {
+    RemoteTextureMap::Get()->PushTexture(
+        aTextureId, aOwnerId, mForPid, std::move(autoNrData), autoNrHost,
+        SharedResourceWrapper::SharedSurface(aSharedSurface));
+    return;
+  }
+#endif
+
   UniquePtr<TextureData> textureData =
       MakeUnique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);
 
@@ -201,6 +222,18 @@ void RemoteTextureOwnerClient::PushTexture(
     const gfx::IntSize& aSize, gfx::SurfaceFormat aFormat,
     const SurfaceDescriptor& aDesc) {
   MOZ_ASSERT(IsRegistered(aOwnerId));
+
+#ifdef XP_WIN
+  UniquePtr<TextureData> autoNrData;
+  RefPtr<layers::TextureHost> autoNrHost;
+  if (MagmaAutoNR::Get().TryProcess(aOwnerId, mForPid, aSize, aFormat, aDesc,
+                                    2u, autoNrData, autoNrHost)) {
+    RemoteTextureMap::Get()->PushTexture(
+        aTextureId, aOwnerId, mForPid, std::move(autoNrData), autoNrHost,
+        SharedResourceWrapper::SharedTexture(aSharedTexture));
+    return;
+  }
+#endif
 
   UniquePtr<TextureData> textureData =
       MakeUnique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);

@@ -855,6 +855,14 @@ class WorkerPrivate final
 
   nsLoadFlags GetLoadFlags() const { return mLoadInfo.mLoadFlags; }
 
+  bool ReferrerTrackerIsolated() const {
+    return mLoadInfo.mReferrerTrackerIsolated;
+  }
+
+  nsLoadFlags LoadGroupFlagsOffMainThread() const {
+    return mLoadInfo.mLoadGroupFlags ? mLoadInfo.mLoadGroupFlags->Get() : 0;
+  }
+
   uint64_t WindowID() const { return mLoadInfo.mWindowID; }
 
   uint64_t AssociatedBrowsingContextID() const {

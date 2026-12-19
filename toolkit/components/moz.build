@@ -100,7 +100,7 @@ DIRS += [
     "xulstore",
 ]
 
-if CONFIG["MOZ_BUILD_APP"] != "mobile/android":
+if CONFIG["MOZ_BUILD_APP"] not in ("mobile/android", "vge/bedrock"):
     DIRS += [
         "aboutconfig",
         "aboutpdf",

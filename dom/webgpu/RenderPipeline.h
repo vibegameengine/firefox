@@ -21,7 +21,7 @@ class RenderPipeline final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(RenderPipeline)
   GPU_DECL_JS_WRAP(RenderPipeline)
 
-  RenderPipeline(Device* const aParent, RawId aId);
+  RenderPipeline(Device* const aParent, WGPURenderPipelineImpl* aHandle);
   already_AddRefed<BindGroupLayout> GetBindGroupLayout(uint32_t index) const;
 
  private:

@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+<head><title>writeBuffer check</title></head>
+<body>
+<script type="module">
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+const target = device.createBuffer({ size: 4096, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+const readback = device.createBuffer({ size: 4096, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+
+async function read(bytes) {
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(target, 0, readback, 0, 4096);
+  device.queue.submit([encoder.finish()]);
+  await readback.mapAsync(GPUMapMode.READ);
+  const copy = new Uint8Array(readback.getMappedRange().slice(0, bytes));
+  readback.unmap();
+  return copy;
+}
+
+async function check(name, write, bytes) {
+  device.queue.writeBuffer(target, 0, new Uint8Array(4096));
+  let outcome;
+  try {
+    write();
+    const data = await read(bytes);
+    let hash = 0;
+    for (const value of data) hash = (hash * 31 + value) >>> 0;
+    outcome = `bytes ${Array.from(data.slice(0, 12)).join(",")} hash ${hash}`;
+  } catch (error) {
+    outcome = `throws ${error.name}: ${error.message}`;
+  }
+  console.log(`wbcheck ${name} ${outcome}`);
+}
+
+const ramp = (Type, count, start = 1) => Type.from({ length: count }, (_, i) => start + i);
+await check("small-f32", () => device.queue.writeBuffer(target, 0, ramp(Float32Array, 4)), 16);
+await check("large-f32", () => device.queue.writeBuffer(target, 0, ramp(Float32Array, 1024)), 4096);
+await check("subarray", () => device.queue.writeBuffer(target, 0, ramp(Float32Array, 64).subarray(10, 18)), 32);
+await check("small-subarray", () => device.queue.writeBuffer(target, 0, ramp(Float32Array, 12).subarray(2, 6)), 16);
+await check("arraybuffer", () => device.queue.writeBuffer(target, 0, ramp(Uint8Array, 64).buffer), 64);
+await check("dataview", () => device.queue.writeBuffer(target, 0, new DataView(ramp(Uint8Array, 64).buffer, 8, 16)), 16);
+await check("offset-size-elements", () => device.queue.writeBuffer(target, 8, ramp(Float32Array, 16), 2, 4), 32);
+await check("u8-offset", () => device.queue.writeBuffer(target, 4, ramp(Uint8Array, 40), 4, 12), 24);
+await check("f64", () => device.queue.writeBuffer(target, 0, ramp(Float64Array, 4)), 32);
+await check("size-not-4", () => device.queue.writeBuffer(target, 0, ramp(Uint8Array, 8), 0, 3), 8);
+await check("too-large", () => device.queue.writeBuffer(target, 0, ramp(Float32Array, 4), 2, 4), 16);
+await check("bad-offset-type", () => device.queue.writeBuffer(target, -4, ramp(Float32Array, 4)), 16);
+await check("plain-array", () => device.queue.writeBuffer(target, 0, [1, 2, 3, 4]), 16);
+if (typeof SharedArrayBuffer !== "undefined") {
+  const shared = new SharedArrayBuffer(16);
+  new Uint8Array(shared).set(ramp(Uint8Array, 16, 100));
+  await check("shared", () => device.queue.writeBuffer(target, 0, shared), 16);
+}
+await check("resizable", () => device.queue.writeBuffer(target, 0, new ArrayBuffer(16, { maxByteLength: 64 })), 16);
+const detached = ramp(Uint8Array, 16).buffer;
+structuredClone(detached, { transfer: [detached] });
+await check("detached", () => device.queue.writeBuffer(target, 0, detached), 16);
+console.log("wbcheck done");
+</script>
+</body>
+</html>

@@ -3,10 +3,19 @@
 #include "v8-gray-marking.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 
+#include "cppgc/persistent.h"
 #include "js/RealmIterators.h"
+#include "js/Wrapper.h"
 #include "js/WrapperCallbacks.h"
+#include "js/friend/VgeSecurity.h"
 #include "jsfriendapi.h"
+
+namespace js {
+JS_PUBLIC_API bool AllowNewWrapper(JS::Compartment* target, JSObject* obj);
+}
 
 namespace vge::jsapi {
 
@@ -268,6 +277,10 @@ bool WrapObjectImpl(JSContext* aCx, JS::MutableHandleObject aObj) {
     aObj.set(JS_NewDeadWrapper(aCx, aObj));
     return !!aObj;
   }
+  if (!js::AllowNewWrapper(comp, aObj)) {
+    aObj.set(JS_NewDeadWrapper(aCx, aObj));
+    return !!aObj;
+  }
   const JSWrapObjectCallbacks* callbacks = aCx->runtime->wrapObjectCallbacks;
   if (callbacks && callbacks->preWrap) {
     JS::RootedObject global(aCx, aCx->realm()->global);
@@ -297,8 +310,8 @@ bool WrapObjectImpl(JSContext* aCx, JS::MutableHandleObject aObj) {
     return false;
   }
   v8::Global<v8::Object>& entry = extra.wrappers[target.get()];
-  ObjectCell::from(target.get())->tail.wrapperKey = true;
-  entry.Reset(aCx->isolate, ToV8(aCx, wrapper));
+  NoteWrapperKey(target.get());
+  entry.Reset(aCx->isolate, OwnV8(aCx, wrapper));
   entry.SetWeak();
   aObj.set(wrapper);
   return true;
@@ -365,8 +378,54 @@ void CaptureRealmIntrinsics(JSContext* aCx, JS::Realm* aRealm,
                             v8::Local<v8::Context> aContext) {
   v8::Isolate* isolate = aCx->isolate;
   v8::HandleScope scope(isolate);
-  v8::TryCatch tryCatch(isolate);
   RealmExtra& extra = RealmData(aRealm);
+  v8::Local<v8::Array> prebaked;
+  if (aContext->GetDataFromSnapshotOnce<v8::Array>(0).ToLocal(&prebaked) &&
+      prebaked->Length() >= 2 * JSProto_LIMIT + 17) {
+    auto at = [&](uint32_t i) -> v8::Local<v8::Value> {
+      v8::Local<v8::Value> v;
+      if (!prebaked->Get(aContext, i).ToLocal(&v)) {
+        return v8::Undefined(isolate);
+      }
+      return v;
+    };
+    for (size_t k = 1; k < JSProto_LIMIT; ++k) {
+      Store(isolate, extra.ctors[k], at(uint32_t(k)));
+      Store(isolate, extra.protos[k], at(uint32_t(JSProto_LIMIT + k)));
+    }
+    const uint32_t base = 2 * JSProto_LIMIT;
+    Store(isolate, extra.iteratorProto, at(base + 0));
+    Store(isolate, extra.asyncIteratorProto, at(base + 1));
+    Store(isolate, extra.mapIteratorProto, at(base + 2));
+    Store(isolate, extra.setIteratorProto, at(base + 3));
+    StoreFunction(isolate, extra.eval, at(base + 8));
+    StoreFunction(isolate, extra.functionCtor, at(base + 9));
+    StoreFunction(isolate, extra.isExtensible, at(base + 10));
+    StoreFunction(isolate, extra.reflectSet, at(base + 11));
+    v8::Local<v8::Value> arrValues = at(base + 12);
+    StoreFunction(isolate, extra.selfHosted["$ArrayValues"], arrValues);
+    StoreFunction(isolate, extra.selfHosted["ArrayValues"], arrValues);
+    StoreFunction(isolate, extra.selfHosted["ArrayKeys"], at(base + 13));
+    StoreFunction(isolate, extra.selfHosted["ArrayEntries"], at(base + 14));
+    StoreFunction(isolate, extra.selfHosted["ArrayForEach"], at(base + 15));
+    StoreFunction(isolate, extra.selfHosted["Object_valueOf"], at(base + 16));
+    if (extra.protos[JSProto_Iterator].IsEmpty() &&
+        !extra.iteratorProto.IsEmpty()) {
+      extra.protos[JSProto_Iterator].Reset(isolate,
+                                           extra.iteratorProto.Get(isolate));
+    }
+    if (!extra.protos[JSProto_Object].IsEmpty()) {
+      extra.objectProto =
+          PinCell(ObjectFromV8(aCx, extra.protos[JSProto_Object].Get(isolate)));
+    }
+    if (!extra.protos[JSProto_Function].IsEmpty()) {
+      extra.functionProto = PinCell(
+          ObjectFromV8(aCx, extra.protos[JSProto_Function].Get(isolate)));
+    }
+    KeepRealmIntrinsics(aCx, aRealm, aContext);
+    return;
+  }
+  v8::TryCatch tryCatch(isolate);
   v8::Local<v8::Object> global = extra.innerGlobal.Get(isolate);
   for (size_t k = 1; k < JSProto_LIMIT; k++) {
     const char* name = StandardClassName(JSProtoKey(k));
@@ -488,6 +547,16 @@ void KeepRealmIntrinsics(JSContext* aCx, JS::Realm* aRealm,
   extra.innerGlobal.SetWeak();
 }
 
+void KeepOnRealmGlobal(JSContext* aCx, JS::Realm* aRealm,
+                       v8::Local<v8::Context> aContext, const char* aName,
+                       v8::Local<v8::Value> aValue) {
+  v8::Isolate* isolate = aCx->isolate;
+  RealmData(aRealm)
+      .innerGlobal.Get(isolate)
+      ->SetPrivate(aContext, RealmPrivateKey(isolate, aName), aValue)
+      .Check();
+}
+
 v8::Local<v8::Private> RealmPrivateKey(v8::Isolate* aIsolate, const char* aName) {
   return v8::Private::ForApi(
       aIsolate, v8::String::NewFromUtf8(aIsolate, aName).ToLocalChecked());
@@ -501,6 +570,7 @@ void ForgetRealmClasses(JS::Realm* aRealm) {
   }
   delete found->second;
   state.realms.erase(found);
+  aRealm->classesExtra = nullptr;
 }
 
 void ForgetCompartmentClasses(JS::Compartment* aCompartment) {
@@ -602,14 +672,6 @@ JSProtoKey StandardKeyOf(JSContext* aCx, JSObject* aObj, bool* aIsPrototype) {
   return JSProto_Object;
 }
 
-JS::Realm* RealmOfV8Context(JSContext* aCx, v8::Local<v8::Context> aContext) {
-  if (aContext.IsEmpty() ||
-      aContext->GetNumberOfEmbedderDataFields() <= uint32_t(kRealmEmbedderIndex)) {
-    return nullptr;
-  }
-  return static_cast<JS::Realm*>(
-      aContext->GetAlignedPointerFromEmbedderData(kRealmEmbedderIndex, v8::kEmbedderDataTypeTagDefault));
-}
 
 }
 
@@ -618,10 +680,72 @@ using namespace vge::jsapi;
 const char js::Wrapper::family = 0;
 JSObject* const js::Wrapper::defaultProto = reinterpret_cast<JSObject*>(0x1);
 
+JS_PUBLIC_API void vge::jsapi::RealmDocumentDomainChanged(JS::Realm* aRealm) {
+  JSContext* cx = CurrentContext();
+  MOZ_RELEASE_ASSERT(cx && aRealm);
+  v8::Isolate* isolate = cx->isolate;
+  v8::HandleScope scope(isolate);
+  RealmExtra& extra = RealmData(aRealm);
+  if (extra.domainToken.IsEmpty()) {
+    extra.domainToken.Reset(
+        isolate, v8::Symbol::New(isolate, v8::String::NewFromUtf8Literal(
+                                              isolate, "vge.jsapi.domain")));
+  }
+  if (!aRealm->context.IsEmpty()) {
+    aRealm->context.Get(isolate)->SetSecurityToken(
+        extra.domainToken.Get(isolate));
+  }
+}
+
+v8::Local<v8::Value> vge::jsapi::RealmSecurityToken(JSContext* aCx,
+                                                    JS::Realm* aRealm) {
+  RealmExtra& realmExtra = RealmData(aRealm);
+  if (!realmExtra.domainToken.IsEmpty()) {
+    return realmExtra.domainToken.Get(aCx->isolate);
+  }
+  CompartmentExtra& extra =
+      CompartmentData(JS::GetCompartmentForRealm(aRealm));
+  if (extra.securityToken.IsEmpty()) {
+    extra.securityToken.Reset(
+        aCx->isolate,
+        v8::Symbol::New(aCx->isolate, v8::String::NewFromUtf8Literal(
+                                          aCx->isolate, "vge.jsapi.security")));
+  }
+  return extra.securityToken.Get(aCx->isolate);
+}
+
+namespace {
+
+std::atomic<uint64_t> gWinRealmInitCount{0};
+std::atomic<uint64_t> gWinRealmInitTotalNs{0};
+std::atomic<uint64_t> gWinRealmInitLastNs{0};
+
+}
+
+namespace vge::jsapi {
+
+void GetWindowRealmInitTimingStats(uint64_t* aCount, double* aTotalMs,
+                                   double* aLastMs) {
+  if (aCount) *aCount = gWinRealmInitCount.load(std::memory_order_relaxed);
+  if (aTotalMs) {
+    *aTotalMs = double(gWinRealmInitTotalNs.load(std::memory_order_relaxed)) /
+                1e6;
+  }
+  if (aLastMs) {
+    *aLastMs = double(gWinRealmInitLastNs.load(std::memory_order_relaxed)) /
+               1e6;
+  }
+}
+
+}
+
 JSObject* JS_NewGlobalObject(JSContext* aCx, const JSClass* aClass,
                              JSPrincipals* aPrincipals,
                              JS::OnNewGlobalHookOption aHookOption,
                              const JS::RealmOptions& aOptions) {
+  const bool measureWin = IsWindowGlobalClass(aClass);
+  const auto winStart = measureWin ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
   JSRuntime* rt = aCx->runtime;
   v8::Isolate* isolate = aCx->isolate;
   const JS::RealmCreationOptions& creation = aOptions.creationOptions();
@@ -652,19 +776,59 @@ JSObject* JS_NewGlobalObject(JSContext* aCx, const JSClass* aClass,
         isolate, v8::Symbol::New(isolate, v8::String::NewFromUtf8Literal(
                                               isolate, "vge.jsapi.security")));
   }
-  v8::Local<v8::ObjectTemplate> globalTemplate =
-      ClassTemplate(aCx, aClass)->InstanceTemplate();
-  v8::Local<v8::Context> ctx =
-      v8::Context::New(isolate, nullptr, globalTemplate);
+  const bool useWindowSnapshot =
+      !isSystem && IsWindowGlobalClass(aClass) &&
+      GetActiveCustomSnapshotBlob() != nullptr;
+  v8::Local<v8::ObjectTemplate> globalTemplate;
+  if (!useWindowSnapshot) {
+    globalTemplate = ClassTemplate(aCx, aClass)->InstanceTemplate();
+  }
+  v8::Local<v8::Object> reused;
+  if (IsWindowGlobalClass(aClass)) {
+    reused = TakeNextGlobalProxy(aCx);
+  }
+  cppgc::Persistent<Anchor> reusedAnchor;
+  v8::Local<v8::Context> previous;
+  if (!reused.IsEmpty()) {
+    JSObject* windowProxy = ExistingObjectFromV8(aCx, reused);
+    MOZ_RELEASE_ASSERT(windowProxy);
+    reusedAnchor = ObjectCell::from(windowProxy)->tail().anchor;
+    if (reused->GetCreationContext().ToLocal(&previous)) {
+      previous->DetachGlobal();
+    }
+  }
+  v8::MaybeLocal<v8::Value> reusedMaybe =
+      reused.IsEmpty() ? v8::MaybeLocal<v8::Value>()
+                       : v8::MaybeLocal<v8::Value>(reused);
+  v8::Local<v8::Context> ctx;
+  bool fromWindowSnapshot = false;
+  if (useWindowSnapshot &&
+      v8::Context::FromSnapshot(isolate, 0,
+                                v8::DeserializeInternalFieldsCallback(),
+                                nullptr, reusedMaybe)
+          .ToLocal(&ctx)) {
+    fromWindowSnapshot = true;
+  } else {
+    if (globalTemplate.IsEmpty()) {
+      globalTemplate = ClassTemplate(aCx, aClass)->InstanceTemplate();
+    }
+    ctx = v8::Context::New(isolate, nullptr, globalTemplate, reusedMaybe);
+  }
   if (ctx.IsEmpty()) {
+    if (!previous.IsEmpty()) {
+      previous->ReattachGlobal(nullptr);
+      previous->SetSecurityToken(
+          RealmSecurityToken(aCx, RealmOfV8Context(aCx, previous)));
+      v8::Object::Wrap(isolate, reused, reusedAnchor.Get(), kAnchorTag);
+    }
     delete realm;
     JS_ReportOutOfMemory(aCx);
     return nullptr;
   }
   comp->realms.push_back(realm);
   rt->realms.push_back(realm);
-  ctx->SetSecurityToken(state.securityToken.Get(isolate));
-  ctx->SetAlignedPointerInEmbedderData(kRealmEmbedderIndex, realm, v8::kEmbedderDataTypeTagDefault);
+  ctx->SetAlignedPointerInEmbedderData(kRealmEmbedderIndex, realm, kRealmEmbedderTag);
+  ctx->SetSecurityToken(RealmSecurityToken(aCx, realm));
   realm->context.Reset(isolate, ctx);
   WatchRealmContext(realm);
 
@@ -673,20 +837,29 @@ JSObject* JS_NewGlobalObject(JSContext* aCx, const JSClass* aClass,
   v8::Local<v8::Object> proxy = ctx->Global();
   v8::Local<v8::Object> inner =
       v8::InnerGlobalOfProxy(isolate, proxy).As<v8::Object>();
-  ObjectCell* cell = NewObjectCell(aCx, ShapeFor(aClass, realm), proxy, true);
-  inner
-      ->SetPrivate(ctx, rt->cellKey.Get(isolate),
-                   v8::External::New(isolate, cell,
-                                     v8::kExternalPointerTypeTagDefault))
-      .Check();
-  v8::Object::WrapGlobal(isolate, proxy, cell->tail.anchor, kAnchorTag);
-  cell->tail.anchor->SetWrapper(isolate, proxy);
+  InstallMemoryReport(isolate, ctx, inner);
+  ObjectCell* cell;
+  if (reused.IsEmpty()) {
+    cell = NewObjectCell(aCx, ShapeFor(aClass, realm), proxy, true);
+    inner
+        ->SetPrivate(ctx, rt->cellKey.Get(isolate),
+                     v8::External::New(isolate, cell, kObjectCellExtTag))
+        .Check();
+    v8::Object::WrapGlobal(isolate, proxy, cell->tail().anchor, kAnchorTag);
+    cell->tail().anchor->SetWrapper(isolate, proxy);
+  } else {
+    v8::Object::Wrap(isolate, proxy, reusedAnchor.Get(), kAnchorTag);
+    cell = NewObjectCell(aCx, ShapeFor(aClass, realm), inner, true);
+  }
   realm->global = cell->asObject();
   realm->globalClass = aClass;
   RealmExtra& extra = RealmData(realm);
+  extra.prebakedWindowProps = fromWindowSnapshot;
   extra.innerGlobal.Reset(isolate, inner);
   CaptureRealmIntrinsics(aCx, realm, ctx);
-  DeleteGlobal(ctx, inner, "console");
+  if (!fromWindowSnapshot) {
+    DeleteGlobal(ctx, inner, "console");
+  }
   if (IsDeselectedConstructor(realm, JSProto_SharedArrayBuffer)) {
     DeleteGlobal(ctx, inner, "SharedArrayBuffer");
   }
@@ -698,6 +871,16 @@ JSObject* JS_NewGlobalObject(JSContext* aCx, const JSClass* aClass,
   JS::RootedObject global(aCx, realm->global);
   if (aHookOption == JS::FireOnNewGlobalHook) {
     JS_FireOnNewGlobalObject(aCx, global);
+  }
+  NotifyCdpRealmCreated(aCx, realm);
+  if (measureWin) {
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - winStart)
+            .count());
+    gWinRealmInitCount.fetch_add(1, std::memory_order_relaxed);
+    gWinRealmInitTotalNs.fetch_add(ns, std::memory_order_relaxed);
+    gWinRealmInitLastNs.store(ns, std::memory_order_relaxed);
   }
   return global;
 }
@@ -1019,7 +1202,8 @@ void JS_IterateCompartmentsInZone(JSContext* aCx, JS::Zone* aZone, void* aData,
                                   JSIterateCompartmentCallback aCallback) {
   std::vector<JS::Compartment*> seen;
   std::vector<JS::Realm*> realms = aCx->runtime->realms;
-  for (JS::Realm* realm : realms) {
+  for (auto it = realms.rbegin(); it != realms.rend(); ++it) {
+    JS::Realm* realm = *it;
     JS::Compartment* comp = realm->compartment();
     if (comp->zone != aZone ||
         std::find(seen.begin(), seen.end(), comp) != seen.end()) {
@@ -1187,8 +1371,8 @@ void js::RemapRemoteWindowProxies(JSContext* aCx,
     v8::HandleScope scope(aCx->isolate);
     v8::Global<v8::Object>& entry =
         CompartmentData(CompartmentOf(dead)).wrappers[aTarget.get()];
-    ObjectCell::from(aTarget.get())->tail.wrapperKey = true;
-    entry.Reset(aCx->isolate, ToV8(aCx, dead));
+    NoteWrapperKey(aTarget.get());
+    entry.Reset(aCx->isolate, OwnV8(aCx, dead));
     entry.SetWeak();
   }
 }
@@ -1306,6 +1490,33 @@ namespace vge::jsapi {
 void ForgetWrapperKey(JSContext* aCx, JSObject* aTarget) {
   for (auto& [compartment, extra] : State(aCx).compartments) {
     extra->wrappers.erase(aTarget);
+  }
+}
+
+size_t WrapperMapSize(JS::Compartment* aCompartment) {
+  return CompartmentData(aCompartment).wrappers.size();
+}
+
+bool WrapperMapHas(JS::Compartment* aCompartment, JSObject* aTarget) {
+  return CompartmentData(aCompartment).wrappers.count(aTarget) != 0;
+}
+
+bool ObjectCellLive(JSObject* aObject) {
+  ObjectCell* cell = ObjectCell::from(aObject);
+  if (IsCompactCell(cell)) {
+    return !CompactCellDead(cell);
+  }
+  const std::vector<ObjectCell*>& live = Runtime()->objectCells;
+  const uint32_t index = cell->tail().liveIndex;
+  return index < live.size() && live[index] == cell;
+}
+
+void NoteWrapperKey(JSObject* aTarget) {
+  ObjectCell* cell = ObjectCell::from(aTarget);
+  if (IsCompactCell(cell)) {
+    CompactAnchor(cell)->SetWrapperKey();
+  } else {
+    cell->tail().wrapperKey = true;
   }
 }
 

@@ -371,6 +371,15 @@ class TErrorResult {
     return ErrorCode() == NS_ERROR_INTERNAL_ERRORRESULT_JS_EXCEPTION;
   }
 
+  void MOZ_MUST_RETURN_FROM_CALLER_IF_THIS_IS_ARG
+  ThrowV8Exception(void* aException);
+
+  void NoteDirectEntryException() {
+    AssertInOwningThread();
+    ClearUnionData();
+    mResult = NS_ERROR_INTERNAL_ERRORRESULT_EXCEPTION_ON_JSCONTEXT;
+  }
+
   // Facilities for throwing DOMExceptions of whatever type a spec calls for.
   // If an empty message string is passed to one of these Throw*Error functions,
   // the default message string for the relevant type of DOMException will be
@@ -473,6 +482,9 @@ class TErrorResult {
   // failure result.  See documentation of MaybeSetPendingException for the
   // "context" argument.
   void SetPendingException(JSContext* cx, const char* context);
+
+ public:
+  void ThrowDirect(JSContext* cx, const char* context);
 
  private:
 #ifdef DEBUG
@@ -600,6 +612,8 @@ class TErrorResult {
   //                                               on us.
   nsresult mResult;
 
+  bool mJSExceptionIsV8 = false;
+
   struct Message;
   struct DOMExceptionInfo;
   union Extra {
@@ -612,6 +626,9 @@ class TErrorResult {
     // unrooted) by SetPendingJSException.
     MOZ_INIT_OUTSIDE_CTOR
     JS::Value mJSException;  // valid when IsJSException()
+
+    MOZ_INIT_OUTSIDE_CTOR
+    void* mV8Exception;
 
     // mDOMExceptionInfo is set by ThrowDOMException and reported (and
     // deallocated) by SetPendingDOMException.

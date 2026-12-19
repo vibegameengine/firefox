@@ -19,11 +19,14 @@
 #include "mozilla/gfx/CanvasManagerChild.h"
 #include "mozilla/gfx/Logging.h"
 #include "mozilla/gfx/gfxVars.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
+#include "dawn/webgpu.h"
 #include "nsDebug.h"
 #include "nsIGlobalObject.h"
 #include "nsString.h"
 #include "nsStringFwd.h"
+#include "vge/webgpu/VgeDawnCallback.h"
+#include "vge/webgpu/VgeDawnEnums.h"
+#include "vge/webgpu/VgeDawnWire.h"
 
 namespace mozilla::webgpu {
 
@@ -32,7 +35,7 @@ GPU_IMPL_CYCLE_COLLECTION(WGSLLanguageFeatures, mParent)
 GPU_IMPL_CYCLE_COLLECTION(Instance, mGlobal, mWgslLanguageFeatures)
 
 /* static */ bool Instance::PrefEnabled() {
-  if (!StaticPrefs::dom_webgpu_enabled()) {
+  if (!StaticPrefs::dom_webgpu_enabled() || !vge::webgpu::IsAvailable()) {
     return false;
   }
 
@@ -59,33 +62,77 @@ already_AddRefed<Instance> Instance::Create(nsIGlobalObject* aGlobal) {
   return result.forget();
 }
 
+namespace {
+
+const char* WgslLanguageFeatureName(WGPUWGSLLanguageFeatureName aFeature) {
+  switch (aFeature) {
+    case WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures:
+      return "readonly_and_readwrite_storage_textures";
+    case WGPUWGSLLanguageFeatureName_Packed4x8IntegerDotProduct:
+      return "packed_4x8_integer_dot_product";
+    case WGPUWGSLLanguageFeatureName_UnrestrictedPointerParameters:
+      return "unrestricted_pointer_parameters";
+    case WGPUWGSLLanguageFeatureName_PointerCompositeAccess:
+      return "pointer_composite_access";
+    case WGPUWGSLLanguageFeatureName_UniformBufferStandardLayout:
+      return "uniform_buffer_standard_layout";
+    case WGPUWGSLLanguageFeatureName_SubgroupId:
+      return "subgroup_id";
+    case WGPUWGSLLanguageFeatureName_SubgroupUniformity:
+      return "subgroup_uniformity";
+    case WGPUWGSLLanguageFeatureName_TextureAndSamplerLet:
+      return "texture_and_sampler_let";
+    case WGPUWGSLLanguageFeatureName_TextureFormatsTier1:
+      return "texture_formats_tier1";
+    case WGPUWGSLLanguageFeatureName_SwizzleAssignment:
+      return "swizzle_assignment";
+    case WGPUWGSLLanguageFeatureName_LinearIndexing:
+      return "linear_indexing";
+    case WGPUWGSLLanguageFeatureName_ImmediateAddressSpace:
+      return "immediate_address_space";
+    case WGPUWGSLLanguageFeatureName_BufferView:
+      return "buffer_view";
+    case WGPUWGSLLanguageFeatureName_FragmentDepth:
+      return "fragment_depth";
+    default:
+      return nullptr;
+  }
+}
+
+RefPtr<WebGPUChild> GetWebGPUChild() {
+  auto* const canvasManager = gfx::CanvasManagerChild::Get();
+  if (!canvasManager) {
+    return nullptr;
+  }
+  return canvasManager->GetWebGPUChild();
+}
+
+}
+
 Instance::Instance(nsIGlobalObject* aGlobal)
     : mGlobal(aGlobal), mWgslLanguageFeatures(new WGSLLanguageFeatures(this)) {
-  // Populate `mWgslLanguageFeatures`.
+  RefPtr<WebGPUChild> child = GetWebGPUChild();
+  WGPUInstance instance = child ? child->DawnInstance() : nullptr;
+  if (!instance) {
+    return;
+  }
+  WGPUSupportedWGSLLanguageFeatures features =
+      WGPU_SUPPORTED_WGSL_LANGUAGE_FEATURES_INIT;
+  wgpuInstanceGetWGSLLanguageFeatures(instance, &features);
   IgnoredErrorResult rv;
-  nsCString wgslFeature;
-  for (size_t i = 0;; ++i) {
-    wgslFeature.Truncate(0);
-    ffi::wgpu_client_instance_get_wgsl_language_feature(&wgslFeature, i);
-    if (wgslFeature.IsEmpty()) {
-      break;
+  for (size_t i = 0; i < features.featureCount; ++i) {
+    const char* name = WgslLanguageFeatureName(features.features[i]);
+    if (!name) {
+      continue;
     }
-    NS_ConvertASCIItoUTF16 feature{wgslFeature};
-    this->mWgslLanguageFeatures->Add(feature, rv);
-    if (rv.Failed()) {
-      if (rv.ErrorCodeIs(NS_ERROR_UNEXPECTED)) {
-        // This is fine; something went wrong with the JS scope we're in, and we
-        // can just let that happen.
-        NS_WARNING(
-            "`Instance::Instance`: failed to append WGSL language feature: got "
-            "`NS_ERROR_UNEXPECTED`");
-      } else {
-        MOZ_CRASH_UNSAFE_PRINTF(
-            "`Instance::Instance`: failed to append WGSL language feature: %d",
-            rv.ErrorCodeAsInt());
-      }
+    mWgslLanguageFeatures->Add(NS_ConvertASCIItoUTF16(name), rv);
+    if (rv.Failed() && !rv.ErrorCodeIs(NS_ERROR_UNEXPECTED)) {
+      MOZ_CRASH_UNSAFE_PRINTF(
+          "`Instance::Instance`: failed to append WGSL language feature: %d",
+          rv.ErrorCodeAsInt());
     }
   }
+  wgpuSupportedWGSLLanguageFeaturesFreeMembers(features);
 }
 
 JSObject* Instance::WrapObject(JSContext* cx,
@@ -156,14 +203,14 @@ already_AddRefed<dom::Promise> Instance::RequestAdapter(
   // -
   // Make the request.
 
-  auto* const canvasManager = gfx::CanvasManagerChild::Get();
-  rejectIf(!canvasManager, "Failed to create CanvasManagerChild");
+  RefPtr<WebGPUChild> child = GetWebGPUChild();
+  rejectIf(!child, "Failed to create WebGPUChild");
   if (rejectionMessage) {
     return promise.forget();
   }
 
-  RefPtr<WebGPUChild> child = canvasManager->GetWebGPUChild();
-  rejectIf(!child, "Failed to create WebGPUChild");
+  WGPUInstance instance = child->DawnInstance();
+  rejectIf(!instance, "Failed to create the Dawn wire instance");
   if (rejectionMessage) {
     return promise.forget();
   }
@@ -206,27 +253,31 @@ already_AddRefed<dom::Promise> Instance::RequestAdapter(
     }
   }
 
-  ffi::WGPUPowerPreference power_preference;
+  WGPURequestAdapterOptions options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+  options.featureLevel = WGPUFeatureLevel_Core;
+  options.forceFallbackAdapter = aOptions.mForceFallbackAdapter;
   if (aOptions.mPowerPreference.WasPassed()) {
-    switch (aOptions.mPowerPreference.Value()) {
-      case dom::GPUPowerPreference::Low_power:
-        power_preference = ffi::WGPUPowerPreference_LowPower;
-        break;
-      case dom::GPUPowerPreference::High_performance:
-        power_preference = ffi::WGPUPowerPreference_HighPerformance;
-        break;
-      default:
-        MOZ_CRASH("Unexpected `dom::GPUPowerPreference`");
-    }
-  } else {
-    power_preference = ffi::WGPUPowerPreference_None;
+    options.powerPreference =
+        vge::webgpu::ToDawn(aOptions.mPowerPreference.Value());
   }
 
-  RawId adapter_id = ffi::wgpu_client_request_adapter(
-      child->GetClient(), power_preference, aOptions.mForceFallbackAdapter);
+  auto callback = vge::webgpu::OnceCallback<WGPURequestAdapterCallbackInfo>(
+      [promise, self = RefPtr<Instance>(this), child](
+          WGPURequestAdapterStatus aStatus, WGPUAdapter aAdapter,
+          WGPUStringView aMessage) {
+        if (aStatus != WGPURequestAdapterStatus_Success || !aAdapter) {
+          if (aAdapter) {
+            wgpuAdapterRelease(aAdapter);
+          }
+          promise->MaybeResolve(JS::NullValue());
+          return;
+        }
+        RefPtr<Adapter> adapter = new Adapter(self, child, aAdapter);
+        promise->MaybeResolve(adapter);
+      });
 
-  child->EnqueueRequestAdapterPromise(
-      PendingRequestAdapterPromise{promise, this, adapter_id});
+  wgpuInstanceRequestAdapter(instance, &options, callback);
+  child->ScheduleDawnFlush();
 
   return promise.forget();
 }

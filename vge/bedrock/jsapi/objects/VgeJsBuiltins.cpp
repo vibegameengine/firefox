@@ -192,8 +192,7 @@ bool TableIterator(JSContext* cx, JS::HandleObject obj, bool aMap,
     if (out.IsEmpty()) {
       return v8.Check(tc);
     }
-    rval.set(ValueFromV8(cx, out));
-    return true;
+    return ValueFromV8(cx, out, rval);
   });
   return ok && WrapIn(cx, wrapped, rval);
 }
@@ -932,8 +931,7 @@ JS_PUBLIC_API bool JS::MapGet(JSContext* cx, JS::HandleObject obj,
              .ToLocal(&out)) {
       return v8.Check(tc);
     }
-    rval.set(ValueFromV8(cx, out));
-    return true;
+    return ValueFromV8(cx, out, rval);
   });
   return ok && WrapIn(cx, wrapped, rval);
 }
@@ -1118,8 +1116,7 @@ JS_PUBLIC_API bool JS::GetWeakMapEntry(JSContext* cx, JS::HandleObject mapObj,
   if (out.IsEmpty()) {
     return v8.Check(tc);
   }
-  val.set(ValueFromV8(cx, out));
-  return true;
+  return ValueFromV8(cx, out, val);
 }
 
 JS_PUBLIC_API bool JS::SetWeakMapEntry(JSContext* cx, JS::HandleObject mapObj,
@@ -1518,11 +1515,129 @@ bool JS::AddMozDateTimeFormatConstructor(JSContext* cx,
 
 bool JS::AddMozDisplayNamesConstructor(JSContext* cx,
                                        JS::Handle<JSObject*> intl) {
-  JS::Rooted<JS::Value> ctor(cx);
-  if (!IntlMember(cx, "DisplayNames", &ctor)) {
+  JS::Rooted<JS::Value> dnCtor(cx);
+  JS::Rooted<JS::Value> dtfCtor(cx);
+  if (!IntlMember(cx, "DisplayNames", &dnCtor) ||
+      !IntlMember(cx, "DateTimeFormat", &dtfCtor)) {
     return false;
   }
-  return JS_DefineProperty(cx, intl, "DisplayNames", ctor, 0);
+  JS::Rooted<JS::Value> wrapped(cx);
+  {
+    AutoV8 v8(cx);
+    v8::Isolate* isolate = v8.isolate();
+    v8::Local<v8::Context> ctx = v8.context();
+    v8::TryCatch tc(isolate);
+    static const char kFactory[] = R"JS(
+(function(BaseDN, BaseDTF) {
+  const EXT = new Set(["weekday", "month", "quarter", "dayPeriod"]);
+  class MozDisplayNames {
+    constructor(locales, options) {
+      const opts = options ? Object.assign({}, options) : {};
+      if (!EXT.has(opts.type)) {
+        if (opts.style === "abbreviated") opts.style = "short";
+        this._base = new BaseDN(locales, opts);
+        return;
+      }
+      const style = opts.style || "long";
+      const dtfStyle = style === "abbreviated" ? "short" : style;
+      const baseOpts = { timeZone: "UTC" };
+      if (opts.calendar !== undefined) baseOpts.calendar = opts.calendar;
+      const resolved = new BaseDTF(locales, baseOpts).resolvedOptions();
+      this._type = opts.type;
+      this._style = style;
+      this._fallback = opts.fallback || "code";
+      this._locale = resolved.locale;
+      this._calendar = opts.calendar || resolved.calendar;
+      if (opts.type === "month") {
+        this._fmt = new BaseDTF(this._locale, {
+          month: dtfStyle,
+          calendar: this._calendar,
+          timeZone: "UTC",
+        });
+      } else if (opts.type === "weekday") {
+        this._fmt = new BaseDTF(this._locale, {
+          weekday: dtfStyle,
+          calendar: this._calendar,
+          timeZone: "UTC",
+        });
+      } else if (opts.type === "dayPeriod") {
+        this._fmt = new BaseDTF(this._locale, {
+          hour: "numeric",
+          hour12: true,
+          calendar: this._calendar,
+          timeZone: "UTC",
+        });
+      }
+    }
+    of(code) {
+      if (this._base) return this._base.of(code);
+      if (this._type === "dayPeriod") {
+        const s = String(code);
+        if (s !== "am" && s !== "pm") {
+          throw new RangeError("Invalid dayPeriod: " + s);
+        }
+        const parts = this._fmt.formatToParts(
+          new Date(Date.UTC(2020, 0, 1, s === "pm" ? 18 : 6, 0, 0))
+        );
+        const found = parts.find(p => p.type === "dayPeriod");
+        return found ? found.value : s.toUpperCase();
+      }
+      if (this._type === "month") {
+        const m = Number(code);
+        if (!Number.isInteger(m) || m < 1 || m > 13) {
+          throw new RangeError("Invalid month: " + code);
+        }
+        return this._fmt.format(new Date(Date.UTC(2020, m - 1, 15, 12, 0, 0)));
+      }
+      if (this._type === "weekday") {
+        const d = Number(code);
+        if (!Number.isInteger(d) || d < 1 || d > 7) {
+          throw new RangeError("Invalid weekday: " + code);
+        }
+        return this._fmt.format(
+          new Date(Date.UTC(2020, 0, 5 + (d % 7), 12, 0, 0))
+        );
+      }
+      const q = Number(code);
+      if (!Number.isInteger(q) || q < 1 || q > 4) {
+        throw new RangeError("Invalid quarter: " + code);
+      }
+      return "Q" + q;
+    }
+    resolvedOptions() {
+      if (this._base) return this._base.resolvedOptions();
+      return {
+        locale: this._locale,
+        style: this._style,
+        type: this._type,
+        fallback: this._fallback,
+        calendar: this._calendar,
+      };
+    }
+    static supportedLocalesOf(locales, options) {
+      return BaseDN.supportedLocalesOf(locales, options);
+    }
+  }
+  return MozDisplayNames;
+})
+)JS";
+    v8::Local<v8::String> src =
+        v8::String::NewFromUtf8Literal(isolate, kFactory);
+    v8::Local<v8::Script> script;
+    v8::Local<v8::Value> factory;
+    v8::Local<v8::Value> result;
+    v8::Local<v8::Value> argv[2] = {ToV8(cx, dnCtor.get()),
+                                    ToV8(cx, dtfCtor.get())};
+    if (!v8::Script::Compile(ctx, src).ToLocal(&script) ||
+        !script->Run(ctx).ToLocal(&factory) || !factory->IsFunction() ||
+        !factory.As<v8::Function>()
+             ->Call(ctx, v8::Undefined(isolate), 2, argv)
+             .ToLocal(&result)) {
+      return v8.Check(tc);
+    }
+    wrapped.set(ValueFromV8(cx, result));
+  }
+  return JS_DefineProperty(cx, intl, "DisplayNames", wrapped, 0);
 }
 
 bool JS::AddMozGetCalendarInfo(JSContext* cx, JS::Handle<JSObject*> intl) {
@@ -1790,4 +1905,67 @@ mozilla::Maybe<uint32_t> JS::ForOfIterator::sizeHint() const {
   v8::HandleScope scope(cx->isolate);
   return mozilla::Some(
       ToV8(cx, iteratorOrArray_.get()).As<v8::Array>()->Length());
+}
+
+namespace {
+
+void DirectForEachTrampoline(const v8::FunctionCallbackInfo<v8::Value>& aInfo) {
+  v8::Isolate* isolate = aInfo.GetIsolate();
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  v8::Local<v8::Array> data = aInfo.Data().As<v8::Array>();
+  v8::Local<v8::Value> callback;
+  v8::Local<v8::Value> owner;
+  v8::Local<v8::Value> thisArg;
+  if (!data->Get(ctx, 0).ToLocal(&callback) ||
+      !data->Get(ctx, 1).ToLocal(&owner) ||
+      !data->Get(ctx, 2).ToLocal(&thisArg)) {
+    return;
+  }
+  v8::Local<v8::Value> argv[] = {aInfo[0], aInfo[1], owner};
+  v8::Local<v8::Value> ignored;
+  (void)callback.As<v8::Function>()->Call(ctx, thisArg, 3, argv).ToLocal(
+      &ignored);
+}
+
+}
+
+namespace vge::jsapi {
+
+bool DirectTableIterator(JSContext* aCx, v8::Local<v8::Object> aTable,
+                         bool aMap, int aKind, v8::Local<v8::Value>* aOut) {
+  static const IntrinsicId kMap[] = {IntrinsicId::MapKeys,
+                                     IntrinsicId::MapValues,
+                                     IntrinsicId::MapEntries};
+  static const IntrinsicId kSet[] = {IntrinsicId::SetKeys,
+                                     IntrinsicId::SetValues,
+                                     IntrinsicId::SetEntries};
+  *aOut = CallIntrinsic(aCx, (aMap ? kMap : kSet)[aKind], aTable, 0, nullptr);
+  return !aOut->IsEmpty();
+}
+
+bool DirectTableForEach(JSContext* aCx, v8::Local<v8::Object> aTable,
+                        bool aMap, v8::Local<v8::Value> aCallback,
+                        v8::Local<v8::Value> aThisArg,
+                        v8::Local<v8::Value> aOwner) {
+  v8::Isolate* isolate = aCx->isolate;
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  v8::Local<v8::Array> data = v8::Array::New(isolate, 3);
+  if (data->Set(ctx, 0, aCallback).IsNothing() ||
+      data->Set(ctx, 1, aOwner).IsNothing() ||
+      data->Set(ctx, 2, aThisArg).IsNothing()) {
+    return false;
+  }
+  v8::Local<v8::Function> handler;
+  if (!v8::Function::New(ctx, DirectForEachTrampoline, data, 3,
+                         v8::ConstructorBehavior::kThrow)
+           .ToLocal(&handler)) {
+    return false;
+  }
+  v8::Local<v8::Value> argv[] = {handler, v8::Undefined(isolate)};
+  return !CallIntrinsic(aCx,
+                        aMap ? IntrinsicId::MapForEach : IntrinsicId::SetForEach,
+                        aTable, 2, argv)
+              .IsEmpty();
+}
+
 }

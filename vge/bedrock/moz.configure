@@ -1,47 +1,66 @@
-imply_option("MOZ_APP_VENDOR", "VibeGameEngine")
-imply_option("MOZ_APP_ID", "{f52755bb-b118-41a6-8bd2-1d67d04cb1b1}")
-imply_option("MOZ_APP_UA_NAME", "VgeBedrock")
-imply_option("MOZ_APP_PROFILE", "VgeBedrock")
-imply_option("MOZ_PLACES", True)
-
-option(
-    env="VGE_V8_DIR",
-    nargs=1,
-    default="C:/Users/pavel/.vge/V8/v8_11.8.172",
-    help="The VGE V8 build: Inc/ headers and Lib/Win64MD/wee8.lib",
-)
-
-
-@depends("VGE_V8_DIR")
-@imports("os")
-def vge_v8_dir(value):
-    path = value[0]
-    if not os.path.isfile(os.path.join(path, "Lib", "Win64MD", "wee8.lib")):
-        die("VGE_V8_DIR does not contain Lib/Win64MD/wee8.lib: %s" % path)
-    return path
-
-
-set_config("VGE_V8_DIR", vge_v8_dir)
-set_config("VGE_JSAPI_V8", True)
-
-option(
-    env="VGE_V8_PROFILE_RUNTIME",
-    nargs=1,
-    help="clang_rt.profile library linked in when wee8.lib is a PGO instrumented build",
-)
-
-
-@depends("VGE_V8_PROFILE_RUNTIME")
-@imports("os")
-def vge_v8_profile_runtime(value):
-    if not value:
-        return None
-    path = value[0]
-    if not os.path.isfile(path):
-        die("VGE_V8_PROFILE_RUNTIME does not exist: %s" % path)
-    return os.path.splitext(path)[0]
-
-
-set_config("VGE_V8_PROFILE_RUNTIME", vge_v8_profile_runtime)
-
-include("../../toolkit/moz.configure")
+imply_option("MOZ_APP_VENDOR", "VibeGameEngine")
+imply_option("MOZ_APP_ID", "{f52755bb-b118-41a6-8bd2-1d67d04cb1b1}")
+imply_option("MOZ_APP_UA_NAME", "VgeBedrock")
+imply_option("MOZ_APP_PROFILE", "VgeBedrock")
+imply_option("MOZ_PLACES", True)
+
+option(
+    env="VGE_V8_DIR",
+    nargs=1,
+    default="",
+    help="The VGE V8 build: Inc/ headers and Lib/Win64MD/wee8.lib",
+)
+
+
+@depends("VGE_V8_DIR")
+@imports("os")
+def vge_v8_dir(value):
+    path = value[0]
+    if not os.path.isfile(os.path.join(path, "Lib", "Win64MD", "wee8.lib")):
+        die("VGE_V8_DIR does not contain Lib/Win64MD/wee8.lib: %s" % path)
+    return path
+
+
+set_config("VGE_V8_DIR", vge_v8_dir)
+set_config("VGE_JSAPI_V8", True)
+
+option(
+    env="VGE_DAWN_DIR",
+    nargs=1,
+    default="<dawn-dist>",
+    help="The Dawn build: Inc/ headers, Lib/ static libraries and Bin/dxcompiler.dll",
+)
+
+
+@depends("VGE_DAWN_DIR")
+@imports("os")
+def vge_dawn_dir(value):
+    path = value[0]
+    if not os.path.isfile(os.path.join(path, "Lib", "dawn_native_static.lib")):
+        die("VGE_DAWN_DIR does not contain Lib/dawn_native_static.lib: %s" % path)
+    return path
+
+
+set_config("VGE_DAWN_DIR", vge_dawn_dir)
+
+option(
+    env="VGE_V8_PROFILE_RUNTIME",
+    nargs=1,
+    help="clang_rt.profile library linked in when wee8.lib is a PGO instrumented build",
+)
+
+
+@depends("VGE_V8_PROFILE_RUNTIME")
+@imports("os")
+def vge_v8_profile_runtime(value):
+    if not value:
+        return None
+    path = value[0]
+    if not os.path.isfile(path):
+        die("VGE_V8_PROFILE_RUNTIME does not exist: %s" % path)
+    return os.path.splitext(path)[0]
+
+
+set_config("VGE_V8_PROFILE_RUNTIME", vge_v8_profile_runtime)
+
+include("../../toolkit/moz.configure")

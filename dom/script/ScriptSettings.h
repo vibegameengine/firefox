@@ -141,15 +141,26 @@ class ScriptSettingsStackEntry {
 
   bool NoJSAPI() const { return mType == eNoJSAPI; }
   bool IsEntryCandidate() const {
-    return mType == eEntryScript || mType == eNoJSAPI;
+    return mType == eEntryScript || mType == eDirectEntryScript ||
+           mType == eNoJSAPI;
   }
+  bool IsAutoEntryScript() const { return mType == eEntryScript; }
   bool IsIncumbentCandidate() { return mType != eJSAPI; }
   bool IsIncumbentScript() { return mType == eIncumbentScript; }
 
  protected:
-  enum Type { eEntryScript, eIncumbentScript, eJSAPI, eNoJSAPI };
+  enum Type {
+    eEntryScript,
+    eDirectEntryScript,
+    eIncumbentScript,
+    eJSAPI,
+    eNoJSAPI
+  };
 
   ScriptSettingsStackEntry(nsIGlobalObject* aGlobal, Type aEntryType);
+
+  static void PushEntry(ScriptSettingsStackEntry* aEntry);
+  static void PopEntry(ScriptSettingsStackEntry* aEntry);
 
   nsCOMPtr<nsIGlobalObject> mGlobalObject;
   Type mType;

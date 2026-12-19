@@ -32,6 +32,180 @@ memory-infra), `tools/chromeprofile.mjs` (профиль CPU Chrome), `tools/pgo
 
 ---
 
+## WebGPU: компиляция шейдеров и RTS (2026-11-17)
+
+Запрос пользователя: прозрачный, контролируемый механизм прекомпиляции шейдеров WebGPU; каждое
+открытие страницы ждёт компиляции. Главная сцена — RTS из `<demo-dir>`
+(`/match`, dev-сервер vite).
+
+Как устроено у нас (wgpu 30 в Gecko, `third_party/rust/wgpu-hal/src/dx12/device.rs`):
+- WGSL → naga → HLSL на каждый этап пайплайна → DXC (`dxcompiler.dll`, `gfx/wgpu_bindings/src/server.rs:346`)
+  → `CreateGraphicsPipelineState`;
+- кэш только в памяти устройства, 200 записей по тексту HLSL (`load_shader`), теряется при перезагрузке;
+- `CachedPSO` всегда пустой, `create_pipeline_cache` для D3D12 — заглушка.
+
+Как у Chrome (Dawn, исходники google/dawn): интерфейс ключ→блоб `dawn::platform::CachingInterface`
+(`FindKey`/`LoadData`/`StoreData`), Chrome хранит его в дисковом кэше GPU
+(`gpu/command_buffer/service/dawn_caching_interface.h`). Кэшируются скомпилированный шейдер (ключ: хеш
+модуля, точка входа, флаги, модель шейдеров, лимиты адаптера; `ShaderModuleD3D12.cpp`) и PSO от драйвера
+(`GetCachedBlob`; ключ: описание пайплайна + корневая сигнатура; при `D3D12_ERROR_DRIVER_VERSION_MISMATCH`
+блоб отбрасывается; `RenderPipelineD3D12.cpp`).
+
+RTS у нас не доходит до сцены: загрузка висит на «Preparing sun shadows» (зонд `test/stage-probe.js`,
+стадии с 0,9 до 6,7 с, дальше стоит до конца 150-секундного прогона). Консоль:
+`Error: The virtual shadow map draws its pages with clip-distances, which this GPU does not offer.`
+Gecko объявляет `clip-distances` реализованным (`dom/webgpu/Adapter.cpp:231`), но адаптер D3D12 в wgpu
+его не отдаёт, а HLSL-бэкенд naga его не поддерживает (`naga/src/back/hlsl/mod.rs`, «No CLIP_DISTANCES»).
+В апстриме wgpu для D3D12 этого нет (есть только Metal, #9270). Tint делит `clip_distances` на
+`SV_ClipDistance0` (до 4) и `SV_ClipDistance1` (остаток) (`hlsl/writer/raise/shader_io.cc`).
+
+Начата правка naga по образцу Tint (не закоммичена, не собрана). Остановлена: пользователь спросил,
+не перейти ли на Dawn вместо wgpu. Доводы за Dawn: эталон (Chrome), полнота возможностей (в Gecko ещё
+`subgroups`, `primitive-index` не реализованы), готовая архитектура постоянного кэша шейдеров и PSO.
+Цена: переписать прослойку `dom/webgpu` + `gfx/wgpu_bindings` под `dawn_wire`, уход от апстрима Firefox.
+
+Решения пользователя (2026-11-17): WebGPU в Magma — на Dawn вместо wgpu. Исходники Dawn скачать в
+`<dawn-src>` (сделано: `--depth 1`, коммит 48dda1c22, 511 МБ; зависимости `gclient sync` по
+`scripts/standalone.gclient`). Незакоммиченную правку clip-distances в вендорном naga оставить как есть.
+
+Сборка Dawn (2026-11-17): GN, clang 22 из `~/.mozbuild/clang`, `out/vge`, только D3D12, статические
+`dawn_native_static.lib` (12 МБ), `dawn_wire_static.lib`, `dawn_platform_static.lib`, `dawn_proc_static.lib`
+и собственный `dxcompiler.dll`; полная сборка 369 с. Что понадобилось (аргументы в
+`magma/patches/dawn-args.gn`, правки в `magma/patches/dawn-build.patch` и `dawn-chromium-build.patch`):
+- тулчейн Windows как у V8 (SDK 10.0.26100, динамический CRT, NTDDI_WIN11_GE);
+- нет плагинов clang Chromium: `clang_use_chrome_plugins`, `clang_use_unsafe_buffers_plugin`,
+  `clang_use_raw_ptr_plugin` выключены; `src/utils/BUILD.gn` подключал `raw-ptr-plugin` без оглядки на
+  аргумент — теперь только при `clang_use_raw_ptr_plugin`;
+- DXC из исходников требует ATL, которого нет в системной VS; ATL взят из тулчейна Gecko
+  (`~/.mozbuild/vs/.../atlmfc`) новым аргументом `dawn_dxc_atl_dir` в `third_party/directx-shader-compiler/BUILD.gn`.
+  Без собранного DXC Dawn работает только на FXC (без f16, subgroups, SM6) — отвергнуто;
+- перехватчик malloc PartitionAlloc в статической библиотеке конфликтует с CRT/mozjemalloc:
+  `use_allocator_shim`, `use_partition_alloc_as_malloc`, `dawn_enable_partition_alloc` выключены.
+
+Проверка отдельно от Gecko (`dawn_smoke.cpp`): адаптер и устройство D3D12 отдают `clip-distances`;
+пайплайн с `clip_distances: array<f32, 6>` компилируется через DXC без ошибок за 27 мс.
+
+Dawn в xul (2026-11-17): раскладка `<dawn-dist>` (`tools/dawn_dist.py`), параметр
+`VGE_DAWN_DIR`, папка `vge/bedrock/webgpu` линкует Dawn, `dxcompiler.dll` кладётся из Dawn вместо
+Gecko-вского. Два препятствия при линковке:
+- архивы Dawn были «тонкими» (`/llvmlibthin`, ссылки на `.obj` в папке сборки) — в
+  `scripts/dawn_component.gni` при `dawn_complete_static_libs` снимается `thin_archive`;
+- дубли abseil (Gecko собирает свой для WebRTC) — в копии Dawn включено встроенное пространство
+  имён abseil `dawn_vge` (`absl/base/options.h`, `magma/patches/dawn-abseil.patch`).
+Проверка `VGE_DAWN_SMOKE=1` внутри рантайма: `clip-distances` есть, пайплайн создаётся без ошибок;
+первый запуск 3,7 с (холодная загрузка свежего `dxcompiler.dll`), повторные 11 мс.
+
+План: (1) Dawn за `dom/webgpu` через `dawn_wire`, критерий — RTS доходит до сцены и рисует её;
+(2) постоянный кэш шейдеров и PSO на `dawn::platform::CachingInterface`
+(`include/dawn/platform/DawnPlatform.h`: `FindKey`/`LoadData`/`StoreData`) с прозрачным управлением
+для пользователя.
+
+`dom/webgpu` на Dawn (2026-11-18): весь слой переписан с `ffi::wgpu_*` на `webgpu.h` через клиент
+`dawn_wire`; Rust-крейт `wgpu_bindings` выключен из gkrust (опциональная зависимость, Cargo.lock без
+изменений), `gfx/wgpu_bindings` убран из сборки, xul 206 → 201 МБ. Устройство вывода — по схеме Chrome
+(`ReserveTexture` на клиенте, импорт общей D3D11-текстуры в `SharedTextureMemory` и `InjectTexture` на
+сервере, забор из `EndAccess` уходит композитору); внешние текстуры — по схеме Blink (zero-copy NV12/P010,
+иначе одна копия в RGBA), раскладку планов отдаёт синхронный `PrepareExternalTextureSource`, потому что
+формат кадра известен только GPU-процессу. Дизайн — `docs/tasks/webgpu-dawn.md`.
+
+Результат: RTS `/match` проходит все стадии до «Ready» (36 с с холодным кэшем) и рисует сцену
+(`bench/rtsstage-035.jpg`: площадка, юниты, тени, HUD), падений и ошибок WebGPU нет.
+
+По пути (данные, не догадки):
+- в WebIDL Gecko не было `texture-formats-tier1/2`; без них storage-текстуры R16F/RG16F/RGBA16F
+  отклонялись (`BindGroupLayoutDescriptor` entries[11], entries[2], entries[4]) — добавлены;
+- падение после «Ready» (0xC0000005, `NativeTextureRelease` из `DoUnregisterObject`, снято под `cdb`):
+  `SharedTextureD3D11::BeginAccess` отдавал наружу ту же ссылку, что хранил для `EndAccess`, —
+  двойное освобождение; теперь вызывающий получает свою ссылку;
+- `mach` в режиме агента отпускает оболочку до конца make: результат ждать по выходу `mozmake`, иначе
+  сборки накладываются; в окружении Bash задан `CC=gcc` из msys — сборку запускать с `env -u CC -u CXX`;
+- в двух ранних прогонах (до добавления tier-фич) VSM один раз сообщал об отсутствии `clip-distances`
+  при полном наборе фич у устройства; в последующих прогонах не повторилось, причина не установлена.
+
+Кэш шейдеров (2026-11-18), по решению пользователя: ничего сверх браузера, только понятное управление
+сохранением. Сделано как у Chrome: `WGPUDawnCacheDeviceDescriptor` на устройство (ключ изоляции = origin
+страницы, его присылает контент `PWebGPU::DawnDeviceOrigin` перед `RequestDevice`), хранилище —
+`vge/bedrock/webgpu/VgeShaderCache`. Папка `%LOCALAPPDATA%\Magma\shader-cache\<origin>\` (или
+`VGE_SHADER_CACHE_DIR`), один файл `.bin` на запись (заголовок, ключ, значение; ключ сверяется при чтении),
+`index.tsv`: файл, вид, байты, создан, последнее использование. Виды: `wgsl-module` (разбор WGSL),
+`shader-bytecode` (DXIL), `compute-pipeline`, `render-pipeline`. Удалить кэш сайта — удалить его папку;
+удалить запись — удалить файл, индекс сам пересобирается при открытии. Имён точек входа в индексе нет:
+Dawn переименовывает их (`main`, `dawn_entry_point_<hex>`), а в ключе разбора текста WGSL нет — проверено
+по файлам.
+
+Сравнение с Chrome на RTS `/match` (2026-11-18, окно 1280×800, один зонд `test/stage-probe.js` +
+`test/frame-probe.js`, у Chrome постоянный профиль для тёплого кэша; `bench/cmp-*.json`):
+
+| | Magma холодный | Magma тёплый | Chrome холодный | Chrome тёплый |
+|---|---|---|---|---|
+| «Compiling shaders» | 29,3 с | 22,1 с | 10,8 с | 7,0 с |
+| «Ready» | 45,6 с | 25,0 с | 27,2 с | 18,5 с |
+| стадия шейдеров | 16,3 с | 2,9 с | 16,4 с | 11,5 с |
+| кадры после «Ready» | 120 fps (vsync), длиннейший 17–41 мс | то же, 8–42 мс | 120 fps, 8,5 мс, редко 67 | то же |
+| память (private WS, все процессы) | 1360 МБ | 1220 МБ | 2543 МБ | 2397 МБ |
+| commit | 8,8 ГБ | 8,5 ГБ | 12,5 ГБ | 12,3 ГБ |
+| видеопамять | 5158 МБ | 5174 МБ | 4910 МБ | 4917 МБ |
+
+Выводы по данным:
+- стадия шейдеров с тёплым кэшем у нас в 4 раза короче, чем у Chrome (2,9 против 11,5 с);
+- проигрыш — до шейдеров: от «Indexing scene geometry» до «Compiling shaders» у нас 8,6–8,8 с, у Chrome
+  0,1–0,3 с; стадии до «Capturing sky lighting» у нас 13,2 с против ~6,4 с. Причину не искали;
+- после «Ready» у Chrome кадр ровно 8,5 мс, у нас каждые 5 с есть кадры по 25–42 мс;
+- оба упираются в vsync 120 Гц, стоимость кадра на GPU этим замером не сравнить;
+- памяти у нас вдвое меньше, видеопамяти на 250 МБ больше.
+
+Разрыв до шейдеров (2026-11-18). Консоль: `[BVH:scene] ... expand 6955 ms` (Chrome 701 мс), кадр ждал BVH
+7,4 с. Разрез на коде игры (`test/worker-tree-probe.js`, тот же `runTreeJob` на 75 тыс. треугольников):
+главный поток 54 мс (Chrome 55), модульный воркер 168 мс (Chrome 68), вложенный так же, запуск воркера
+20 мс (Chrome 10). Цикл деоптимизаций `getBounds` есть и у Chrome (`--log-deopt`), не причина. Профиль
+воркера: `LoadGlobalIC` → `CallNamedInterceptorGetter` → `NamedGetter` — каждое обращение к глобальному
+имени шло через перехватчик. Причина: неманскирующий перехватчик (`kNonMasking`) ставился только классу
+`Window`, у глобального объекта воркера он маскирующий, и V8 не может кэшировать загрузку глобалов.
+Исправление: `kNonMasking` для всех `JSCLASS_IS_GLOBAL` (`jsapi/classes/VgeJsClasses.cpp`).
+Результат: воркер 66 мс (Chrome 68); RTS тёплый «Ready» 25,0 → 14,0 с (Chrome 18,5), expand 1951 мс.
+
+Остаток expand (1951 против 701 мс), профиль RTS: воркеры пула (22 × `treeJob.worker.ts`) по 1,3–2,5 с
+ждут в `LoadAllScripts`, воркер сцены — 2,4 с. Загрузка каждого скрипта и модуля воркера в Gecko идёт
+через главный поток (`WorkerScriptLoader::DispatchLoadScripts` → `NS_DispatchToMainThread`, канал
+открывается на главном потоке), а главный поток в это время занят колбэками rAF загрузки игры. В Chrome
+воркер грузит скрипты без главного потока страницы. `FetchService` (pFetch) тоже работает на главном
+потоке родителя, у нас это тот же поток. Создание глобального объекта воркера при 22 одновременных
+стоит в блокировке арены jemalloc, но в игре это 3–14 выборок — не главное.
+
+Кадры после «Ready» (2026-11-18). Зонд `frame-probe.js` считает пропуски vsync (кадр > 12,5 мс при 120 Гц):
+Chrome 0–4 за 5 с, Magma 18–78. Главный поток Magma занят без пауз, 78% — колбэк rAF игры. В нём:
+- `queue.writeBuffer` 12,6%, из них `WireBuffer::GetCommandSpace` → `vector::_Resize_reallocate`
+  (буфер команд рос с нуля каждый сброс, с обнулением, и копировался ещё раз в `ByteBuf`). Исправлено
+  по схеме Chrome `DawnClientSerializer`: куски по 1 МБ прямо в `ByteBuf`, передача в IPC без копии,
+  не влезает — сброс куска. `writeBuffer` 8,5%, `GetCommandSpace` из профиля ушёл;
+- доступ к свойствам через WindowProxy (`window.x`, `globalThis.x`) 14,5%: перехватчик V8 →
+  `nsOuterWindowProxy::get` → `proxy::GetProperty` → обратный вызов `Reflect.get` в V8, плюс `ProxyHas`
+  при `undefined`; кэша нет. В Chrome WindowProxy — это `JSGlobalProxy` V8 с обычными IC. Перенос на эту
+  модель: ячейка WindowProxy на `JSGlobalProxy`, ячейка Window на внутреннем `JSGlobalObject`
+  (`Object::Wrap` работает с обоими по отдельности; `Execution` сам меняет `JSGlobalObject`-получатель на
+  прокси, `execution.cc:32`), навигация — `Context::New(..., global_object = прежний прокси)` после
+  `DetachGlobal`, индексный доступ к дочерним фреймам — перехватчик на Window. Препятствие:
+  восстановление из bfcache возвращает старый внутренний глобальный объект, а V8 не умеет снова прицепить
+  к нему прокси (есть только `DetachGlobal` и `Genesis::HookUpGlobalProxy` при создании контекста).
+  Вопрос пользователю: правка V8 «reattach» или bfcache в Magma выключен.
+  Решение пользователя: «как в Chrome, самый быстрый вариант».
+- Сделано (коммиты V8 a46f382b8a0 → fe20c94df70, Gecko 8b9cbba2d4 → c30714694a и следующий): WindowProxy —
+  `JSGlobalProxy` контекста, Window — внутренний `JSGlobalObject`. Новый документ создаёт контекст сразу с прокси
+  окна (`js::SetNextGlobalWindowProxy` перед `CreateNativeGlobalForInner`, `Context::New(..., global_object)`, как
+  `LocalWindowProxy::CreateContext` в Blink); bfcache — `Context::ReattachGlobal` (правка V8, только свой прокси).
+  Между источниками: токен V8 на compartment, проверка доступа на шаблоне Window
+  (`IsPlatformObjectSameOrigin`, как обработчик), при отказе перехватчики зовут `nsOuterWindowProxy` в realm
+  вызывающего — так же, как `CrossOriginObjectWrapper` (`js/xpconnect/wrappers/WrapperFactory.h:24`).
+  WindowProxy между веб-compartment'ами не оборачивается (системным и аддонам — обычные обёртки с Xray).
+  Тест `test/window-proxy.html`: 24 проверки, включая переход iframe на чужой источник и обратно с сохранённой
+  ссылкой (у Chrome те же результаты; `define-index-fails` Chrome не соблюдает). RTS: перехватчик прокси 14,5% → 3,2%
+  главного потока (остаток — `WindowNamedPropertiesHandler`), главный поток простаивает 24%.
+  Две критики (раунды 1 и 2), блокеры закрыты. Осознанные расхождения: существующая системная обёртка на окно после
+  смены compartment становится пересылающей и теряет тождество (в SpiderMonkey она становится идентичностью).
+  Не проверено: bfcache (`history.back()` в Magma падает с NS_ERROR_FAILURE — отдельный дефект), попапы.
+  Открыто: одно падение на четыре профилированных прогона RTS в GC (`Anchor::TraceGray`, `jit_page.has_value()`);
+  профилированный прогон до этой работы тоже падал (abseil `Mutex corrupt`). Причина не установлена, нужен дамп.
+
 ## Сборка V8: PGO и ThinLTO (2026-11-17)
 
 Почему: старт игры упирается в C++-рантайм V8 (см. «Рывок старта»). Chrome собирает V8 с PGO,
@@ -68,7 +242,7 @@ ThinLTO:
   игры 708–733 мс (Chrome 570). Инкрементальная сборка Gecko 94 с, как и без LTO.
 
 Решения: V8 собирается clang 22 с PGO по нашему профилю и ThinLTO. Процедура — `docs/v8-pgo.md`.
-Профиль — `C:/Projects/v8-build/pgo/v8.profdata`. Единственная рабочая папка сборки —
+Профиль — `<v8-pgo-profdata>`. Единственная рабочая папка сборки —
 `out.gn/vge-c22-pgo-lto`; промежуточные сборки и резервная библиотека clang 24 удалены.
 
 ## Публикация (2026-11-17)
@@ -204,3 +378,2282 @@ TracedReference + prefinalizer; атомы собираемые через weak 
 ## Память (диспетчер задач)
 
 Та же игра, экран пользователя: Magma 355 МБ, Chrome 569,5 МБ.
+
+## Сетевой поток воркеров, этап 1 (2026-11-18)
+
+Задача: `docs/tasks/worker-network-thread.md`. Импорты модулей и `importScripts` воркера по http(s) идут
+не через главный поток, а через `TRRServiceChannel` на своей очереди задач у каждого загрузчика (как
+сетевой сервис Chrome внутри процесса). Канал сам ведёт редирект на тот же origin. Редирект на другой
+origin, 401, 407 и любой ответ с `Set-Cookie` уходят на главный путь до проверок ответа.
+
+Результат на RTS:
+- BVH `expand` 2050–2254 → 819–870 мс (Chrome 701);
+- «Ready» 14,2 → 12,2–12,4 с (Chrome 18,5).
+
+Проба на 22 воркерах: запуск воркера 17–25 мс.
+
+Попытки и находки:
+- PHC (`VGE_PREFS=memory.phc.avg_delay.first=1;...`) поймал первую порчу кучи с точным стеком: приватам
+  скриптов (`ScriptFetchInfo`) наш JSAPI не делал AddRef/Release, и динамический `import()` читал
+  освобождённый объект. Исправлено по `ScriptSourceObject::setPrivate` из SpiderMonkey;
+- кладбище отложенных удалений было общим на все потоки — данные модулей воркера удалял главный поток.
+  Теперь у записи есть хозяин (неповторяющийся id рантайма);
+- буферы серых якорей были общими для изолятов: GC воркера чистил буферы, которые наполняла маркировка
+  главного (падение в `Anchor::TraceGray`). Теперь они по рантайму;
+- `mach build` без `env -u CC -u CXX -u LD -u AR` падает с «Cannot find the target C compiler» и
+  возвращает 0: два раунда замеров шли на старом `xul.dll`. Проверять время `xul.dll` после сборки;
+- куки тестового стенда на `localhost` выключили путь для всего `localhost`: индекс считал истёкшие
+  куки. Теперь индекс знает самый поздний срок жизни кук сайта;
+- первый прогон RTS сразу после сборки длится ~33 с (стадия загрузки ассетов 20 с), повтор — 12 с.
+  Первый прогон после сборки в сравнение не брать.
+
+Три раунда критиков; открытое записано в карточке: CSP на сетевом потоке, время жизни `ScriptData`,
+HTTP-кэш (этап 2).
+
+## CSP на сетевом потоке воркеров (2026-11-18)
+
+Воркер с CSP-политиками теперь остаётся на сетевом пути. Политики разбираются один раз на загрузчик тем же
+парсером и из того же источника, что и CSP-контекст воркера; проверка — `nsCSPPolicy::permits` по каждой
+политике, как в `nsCSPContext::permitsInternal`. Сетевой поток только разрешает: любое нарушение, включая
+report-only, отдаёт загрузку главному пути, и тот блокирует и отправляет отчёт как раньше.
+
+Результат: стенд `test/run-net-worker.py` проходит; с `VGE_WORKER_NETWORK_OFF=1` падает на каждой загрузке,
+которая должна идти сетевым путём. RTS на тёплых кэшах: `expand` 776–865 мс, «Ready» 11,4–12,0 с.
+
+Попытки и находки:
+- первая версия ставила обработчик загрузки колбэками канала. Критик нашёл, что соединение HTTP/2 и HTTP/3
+  держит колбэки транзакции, открывшей его, до своего закрытия (`nsHttpConnection::Activate`), а обработчик
+  держит StrongWorkerRef — воркер не завершился бы до закрытия соединения. Теперь колбэки — отдельный объект
+  только со снимком политик, и ставится он только при наличии политик;
+- `TRRLoadInfo` отвечал `NS_ERROR_NOT_IMPLEMENTED` на `parserCreatedScript`, а это `[infallible]` геттер: при
+  `strict-dynamic` проверка читала бы неинициализированное значение. Теперь он отвечает `false`, nonce и
+  integrity — пустыми, как у загрузок воркера на главном пути;
+- старый стенд после первой куки отправлял все следующие проверки на главный путь, и редиректы сетевого пути
+  не проверялись вовсе. Проверки с куками переставлены в конец, путь каждой загрузки сверяется по
+  `MOZ_LOG=WorkerNetwork:4`;
+- первый прогон RTS после каждой новой сборки снова 34–35 с: время уходит до «Loading game assets» (7 с против
+  1) и на «Preparing first frame» (18 с против 4). Причина не исследована; открытый пункт.
+
+## Время жизни данных скриптов в JSAPI (2026-11-18)
+
+`ScriptData` (метаданные скрипта, private загрузчика, сильная ссылка на скрипт V8) не освобождались никогда:
+ячейки скриптов не были управляемыми, сильный `unbound` держал скрипт V8, реестры по id ничего не отпускали.
+Теперь данные живут по модели SpiderMonkey: пока есть ячейка, живой скрипт V8 или держатель. Смерть скрипта V8
+видна по слабой ссылке на массив host-defined options, который V8 хранит в скрипте как есть (`api.cc:2660`,
+`compiler.cc:1769`); кэш компиляции сравнивает опции по содержимому, поэтому у каждой компиляции свой скрипт.
+
+Результат: стенд `test/run-script-lifetime.py` — 10000 вставленных и удалённых скриптов, пик данных 10026,
+после сборки 26; 8 воркеров создаются и завершаются без падений. RTS: `expand` 789–844 мс, «Ready» 11,5–11,7 с.
+
+Попытки и находки:
+- первая проверка показала, что ячейки освобождаются, а данные нет: разбивка переписи (`VGESCRIPTS`) показала,
+  что живы все скрипты V8. Их держит кэш компиляции V8 до сброса байткода (`compilation-cache.cc:66`), а байткод
+  сбрасывается по возрасту, 180 с;
+- стенд с `gc()` из `--expose-gc` не мог показать сброс: принудительная сборка не увеличивает возраст функций
+  (`Heap::ShouldCurrentGCKeepAgesUnchanged`). Сборки самого Gecko идут через `MemoryPressureNotification` и
+  принудительными не считаются. Прогон 270 с только с обычными сборками показал сброс: живых скриптов V8 26;
+- очередь отложенных удалений разбиралась только при следующей компиляции, и на простаивающей странице ничего
+  не освобождалось. Теперь каждая постановка в очередь на потоке-владельце ставит задачу разбора;
+- в обходе корней не было скриптов ни у стековых, ни у постоянных корней: пока ячейки не освобождались, это не
+  проявлялось;
+- критик первого раунда нашёл обращение к освобождённой памяти: пока удаление ждало в очереди, к данным
+  цеплялась новая ячейка. Удаление теперь перепроверяет правило.
+
+HTTP-кэш на сетевом потоке воркеров (этап 2, 2026-11-19). Карточка: `docs/tasks/worker-network-thread.md`.
+- флаги загрузки: первая версия запоминала флаги группы загрузки при создании воркера и после `reload(true)`
+  обходила кэш всегда; основной путь ходил в сеть один раз. По коду `nsLoadGroup::AddRequest` группа подмешивает
+  `mLoadFlags | mDefaultLoadFlags`, пока грузится документ, и только `mDefaultLoadFlags` после загрузки. Группа
+  теперь держит ровно это значение в потокобезопасной ячейке со счётчиком ссылок (`net::LoadGroupFlags`), ту же
+  ячейку держит воркер, сетевой поток читает её на каждой загрузке. Критик третьего раунда снял две лишние
+  вещи: отдельный реестр флагов BrowsingContext (они уже входят в `mDefaultLoadFlags` группы через
+  `SetLoadGroupDefaultLoadFlags`) и глобальную таблицу с ключом-адресом группы. Новый стенд `nw-cache-bypass`
+  ставит `LOAD_BYPASS_CACHE` во флаги BrowsingContext и ловит потерю флагов по умолчанию.
+  Стенды `nw-cache-reload` (после загрузки, флаги 0) и `nw-cache-reload-loading` (во время загрузки, 0x200)
+  совпадают с основным путём;
+- `OPEN_BYPASS_IF_BUSY` убран: основной путь ставит его только по `LOAD_BYPASS_LOCAL_CACHE_IF_BUSY`, которого у
+  скриптов воркеров нет;
+- гипотеза «медленный expand из-за чтения тел с диска» опровергнута: число чтений с диска не следует за
+  временем (1306 чтений 847 мс, 1027 чтений 2183 мс);
+- RTS, 8 прогонов: основной путь expand 1629–1867 мс, Ready 11,9–13,8 с; сетевой поток с кэшем 738–911 мс
+  (один прогон 2061 мс), Ready 10,9–11,9 с; без кэша 746–872 мс, Ready 10,3–11,5 с. Редкий медленный expand с
+  кэшем объяснён: пул из 22 воркеров создаётся при загрузке модуля сцены и в медленных прогонах
+  догружает свои 3464 модуля внутри expand, а не до него; с кэшем каждая загрузка дольше, потому что
+  все модули Vite `no-cache` и 22 одинаковых запроса проверяются по очереди на одной записи. У Chrome
+  то же правило одной заголовочной фазы на запись (`net/http/http_cache.h:482-502`).
+
+Заголовки запросов на сетевом потоке воркеров (2026-11-19).
+- Referer считается кодом Gecko: `ReferrerInfo::ComputeSameOriginReferrerOffMainThread` повторяет шаги
+  `ComputeReferrer` для загрузки того же источника; единственное, что требует главного потока (политика по
+  умолчанию для сторонних трекеров), берётся один раз на воркер. Настройки Referer и DNT стали `RelaxedAtomic*`.
+  Найдено и исправлено расхождение: для `importScripts` невложенного воркера основной путь берёт пустую политику
+  (`CreateForFetch`), копия брала политику воркера;
+- DNT, Sec-GPC, Priority добавляются перед сетевым запросом, как в `nsHttpChannel`;
+- проверка: сервер пишет заголовки каждого запроса; на настройках по умолчанию оба пути шлют одно и то же
+  (`Priority: u=4`), с DNT, GPC и `trimmingPolicy=2` оба шлют `Referer: http://localhost:5191/`, `DNT: 1`,
+  `Sec-GPC: 1`. 7 стендов из 7;
+- ошибка процесса: сборка шла 36 минут, потому что в дереве лежали правки встраивания в `nsIWidget.h` и IPDL
+  headless-виджета (включаются почти везде) и стоял `-j4`. Правки других задач в дерево основной задачи не класть.
+
+## Кадры после «Ready» на RTS: замер (2026-11-20)
+
+- Окно стенда, перекрытое чужими окнами, Gecko считает закрытым (`WinWindowOcclusionTracker`) и прореживает
+  обновление: кадры раз в 2, 2, 4, 8 с. Такие прогоны недействительны. Для замеров кадров ставить
+  `VGE_PREFS=widget.windows.window_occlusion_tracking.enabled=false`.
+- С этой настройкой, 3 прогона по 50 с: после «Ready» пропущено 2–88 vsync за 5 с, самые длинные кадры 17–58 мс
+  (один раз 325). Chrome: 0–4. Разрыв настоящий.
+- Профиль окна 22–29 с: rAF игры ~65% главного потока, простой ~20%. Символы части функций склеены (PGO + ICF),
+  доли по именам ненадёжны.
+- Кандидат: `JS::GetScriptedCallerGlobal` и `HideScriptedCaller` строят `v8::StackTrace` (разбор верхнего кадра,
+  у оптимизированного кода — `OptimizedJSFrame::Summarize`). SpiderMonkey только помечает активацию, V8 для
+  incumbent берёт контекст из кэша (`Isolate::GetIncumbentContextSlow`, `isolate.cc:4403`). Около 0,7% главного
+  потока; чистое исправление требует метода в API V8 (есть ли JS-кадр, его контекст) и пересборки V8.
+
+## Падение на YouTube и изоляция вкладок (2026-11-20)
+
+- Падение: `ToastNotification::RegisterRuntimeAumid` (`widget/windows/ToastNotification.cpp:170`) разыменовывал
+  `gDirServiceProvider->GetGREDir()`. Провайдер каталогов XRE заполняет только `XRE_main`, наш рантайм поднимает
+  XPCOM сам. Теперь рантайм инициализирует `nsXREDirProvider` каталогом GRE сразу после `NS_InitXPCOM`.
+- Почему одна вкладка роняла весь браузер: обработчик падения раскручивал стек с загрузкой символов
+  (`xul.pdb`) и отдавал исключение в Windows Error Reporting; всё это время поток вкладки жил, а окно вкладки
+  вложено в окно хоста, и Windows держит их ввод вместе. Теперь вложенная вкладка печатает модуль и смещение и
+  сразу завершается; хост двигает окна вкладок асинхронно (`SWP_ASYNCWINDOWPOS`), следит за процессами
+  (упавшая вкладка — сообщение шеллу и перезапуск по кнопке, зависшая — пометка, упавший шелл перезапускается).
+
+## Прямые привязки V8, этапы 2–3, и кадры RTS на тихой машине (2026-11-20)
+
+- Этап 2 (`writeBuffer` с буфером прямо из V8): тот же массив 1250 -> 100–150 нс, новый 3050–3600 -> 150 нс
+  (Chrome 125 и 1260).
+- Этап 3 (словари и последовательности читаются из V8): `beginRenderPass+end` 6000 -> 2800–3200 нс. Проверка
+  `test/webgpu-renderpass-check.html`, 22 случая со значениями и текстами ошибок, совпадает с прямым путём и без.
+- Профиль `beginRenderPass`: ~20% создание обёртки (`objectCells` как `unordered_set`, `SetPrivate`,
+  `SetPrototype`), ~23% чтение членов (по 2–3 поиска свойства на член, `DirectName` через `unordered_map`).
+  `objectCells` стал вектором с индексом в ячейке (счётчик символов строк переехал в свободное слово строковой
+  ячейки, размеры ячеек не изменились), заякоренные не-глобальные объекты не ставят private ячейки (их находят
+  по якорю), имена членов кэшируются по слоту. Тихая машина: 1800–2000 нс, Chrome 1340.
+- Остаток в чтении членов: на каждый член `HasRealNamedProperty` + `HasRealNamedCallbackProperty` + `Get`
+  (отсутствующий: поиск в прототипе). Одним поиском это делает только новый метод API V8 (собственное свойство
+  данных или «нет/аксессор»), то есть пересборка V8.
+- RTS, тихая машина, 3 прогона по 50 с, окна по 5 с после «Ready»: все 9 полных окон 120 fps и 0 пропусков
+  (до этого 1–41 за 5 с), как у Chrome. После «Ready» один кадр ~97 мс и один ~29 мс (Chrome: один ~50 мс);
+  профиль этого кадра — JS игры на первых кадрах (мегаморфные загрузки, baseline-компиляция), не привязки.
+  Прогрев (`warm frames`): Magma 3.1–3.4 с, Chrome 10.9–14.5 с. «Longest 1166 мс» в первом окне — кадр до
+  «Ready», окно его захватывает.
+
+## Чтение словарей одним поиском, быстрые массивы, обёртки сразу с прототипом (2026-11-20)
+
+- В форк V8 (`include/v8-vge.h`) добавлены `v8::vge::LookupDataProperty` (один проход по цепочке прототипов:
+  собственное свойство данных со значением, «нет нигде» или «другое») и `v8::vge::IterateFastArray` (быстрая
+  ветка `Array::Iterate` без медленной, которая вызывает геттеры). Член словаря читается одним поиском вместо
+  2–3, элементы последовательностей — без `HasRealIndexedProperty` + `Get` на каждый; дыры читаются как
+  `undefined`, как их отдаёт итератор массива.
+- `NewClassObject` ставил прототип каждой обёртке через `SetPrototype` (переход карты). Теперь функции шаблона
+  класса до первого экземпляра в realm задаётся прототип этого realm, и экземпляры выходят из шаблона с нужной
+  картой; другой прототип (подкласс) по-прежнему ставится `SetPrototype`.
+- `beginRenderPass+end`, тихая машина: 1800–2000 -> 1600 нс (Chrome 1340). Проверка словарей совпадает с
+  медленным путём, RTS без изменений (9 окон из 9 по 120 fps без пропусков после «Ready»).
+- Память RTS (те же прогоны): Magma 1380–1418 МБ private WS, 8.1 ГБ commit, один процесс; Chrome 2422 МБ
+  private WS до сброса, 12.3 ГБ commit, 9–10 процессов.
+
+## Создание DOM-объектов: глобальные имена, геттеры из слота, перехватчик документа (2026-11-20)
+
+- Замер `test/wrapper-cost.html`, тихая машина, точный таймер, нс на вызов. До: `createTextNode` 1640,
+  `createElement` 1645, `new Event` 1725. Chrome: 125, 125, 175.
+- Причины по профилю `test/dom-create-loop.html`: глобальный перехватчик имён на `window` (каждое чтение
+  `document` шло в `LoadGlobalIC_Slow` и C++), геттер `window.document` шёл медленным путём (глобальные
+  интерфейсы исключались из прямых привязок), перехватчик имён на прокси `HTMLDocument` вызывался на каждое
+  `document.X` (`getOwnPropDescriptor`: вход в realm, атом, поиск в таблице имён).
+- Имена глобальных интерфейсов ставятся ленивыми `SetNativeDataProperty` вместо перехватчика; в форке V8
+  API-геттер на глобальном объекте со словарными свойствами получает обработчик LoadGlobal через ячейку
+  свойства, а не LoadSlow. Все 17 проверок `test/window-globals-check.html` совпадают с Chrome.
+- Геттеры `[StoreInSlot]`/`[Cached]` (в том числе `window.document`, `self`, `window`) получили прямой путь:
+  значение из зарезервированного слота, если получатель в realm вызывающей функции; иначе общий геттер.
+  `test/window-slot-getter-check.html` (свой документ, кадр того же источника, чужой источник даёт
+  `SecurityError`, чужой `this` даёт `TypeError`) совпадает с медленным путём.
+- Прокси `HTMLDocument` создаётся из отдельного шаблона с перехватчиком `kNonMasking` (V8 спрашивает его
+  только для имён, которых нет ни на объекте, ни в цепочке прототипов, `lookup.cc` `SkipInterceptor`).
+  Свойства, созданные скриптом, становятся обычными свойствами V8; сеттер и определитель идут в обработчик
+  только для имён, которые он уже знает (именованные элементы, unforgeable). Chrome убирает перехватчик тем же
+  способом (`local_window_proxy.cc`, `NamedItemAdded`: аксессоры на обёртке, crbug.com/614559).
+  `test/document-proxy-check.html` (27 случаев) совпадает с Chrome, кроме перекрытия встроенных свойств
+  именованным элементом: его запрещает сам Gecko Nightly (`dom.document.name_getter_prevent_shadowing.enabled`
+  в `nsHTMLDocument::NamedGetter`), до изменения было так же. Попутно стали как в Chrome `delete` у expando и у
+  переопределённого на экземпляре метода (раньше свойство оставалось).
+- После: `createTextNode` 570, `createElement` 765, `new Event` 1690 нс. Остаток в профиле: создание обёртки
+  (`NewClassObject`: `NewInstance`, ячейка, якорь cppgc с префинализатором, `TracedReference`), вход в realm
+  в `Wrap` (каждый `enterRealm` делал `Context::Enter`, даже в уже активный контекст), сам
+  `Document::CreateTextNode`, сборка мусора и cycle collector.
+
+- Unforgeable-свойства (`isTrusted` у `Event`, `location` у `document`/`window`): держатель создаётся из того же
+  шаблона класса и с тем же прототипом, что и обёртка, поэтому его карта — это карта обёртки плюс дескрипторы
+  аксессоров. `v8::vge::AdoptAccessorMap` (форк V8) ставит обёртке карту держателя, если цепочка переходов
+  между ними состоит только из аксессоров-констант; иначе свойства держателя читаются один раз на realm и
+  определяются с его же дескрипторами. Раньше каждая обёртка перечисляла держатель и переопределяла свойства,
+  а расхождение сеттера (`null` против `undefined`) уводило каждую обёртку `Event` в словарный режим
+  (`Map::TransitionToAccessorProperty`, `TransitionToDifferentAccessor`). `test/unforgeable-check.html`
+  (15 случаев) совпадает с Chrome.
+- Обёртки клонируются из заготовки на форму (класс, realm, прототип), как в Blink
+  (`V8PerContextData::CreateWrapperFromCacheSlowCase`: экземпляр из шаблона хранится как заготовка, каждая
+  обёртка — `Clone`). Заготовка держится слабой ссылкой, чтобы не держать контекст realm.
+- `enterRealm` входит в контекст V8, только если он ещё не текущий.
+- Итог за день, нс на вызов (Chrome): `createTextNode` 1640 -> 475–495 (125), `createElement` 1645 -> 670
+  (125), `new Event` 1725 -> 820 (175), `texture.createView` 645 -> 535. RTS: после «Ready» все окна 120 fps без
+  пропусков, прогрев 3.3 с, 1418 МБ private WS — как до изменений.
+- Остаток в обёртке: ячейка фиксированного размера (заголовок + 16 слотов + хвост, 192 байта, обнуляется
+  целиком) и регистрация префинализатора якоря (часть принятой схемы GC, см. «Паузы GC»).
+
+## Сбой GC воркера: общий на процесс список отложенного перекрашивания (2026-11-20)
+
+- Плавающий сбой RTS (18, 19 и 20 ноября, `Check failed: !IsFreeSpaceOrFiller(object)` в конкурентной
+  маркировке, стек: idle GC воркера -> `RunFullGC` -> `DeferredReblack::Take`). В форке V8 `DeferredReblack`
+  держал список семян и флаг активности в статических переменных процесса, общих для всех изолятов: полный GC
+  воркера забирал адреса, положенные маркировкой главного изолята, и маркировал чужую кучу. Список и флаг
+  перенесены в `GrayBitmaps` каждой кучи (V8 `vge: deferred reblack seeds and flag per heap`).
+- После: 4 прогона RTS по 50 с без сбоев, после «Ready» 120 fps. Провалы 2000/4000 мс в одном прогоне — торможение
+  перекрытого окна (`bench.py` не отключает `widget.windows.window_occlusion_tracking`), не GC.
+
+## Стоимость объектов WebGPU (2026-11-20)
+
+- `test/webgpu-pass-parts.html`, perf-слот, точный таймер, нс на вызов, до -> после (Chrome):
+  `createCommandEncoder` 605 -> 480 (275), `beginRenderPass`+`end` с общим дескриптором 1405 -> 1260 (1025),
+  без вложений 990 -> 850 (550), `beginRenderPass` отдельно 1380 -> 1190 (1000).
+- Что ушло: `std::function` в `ObjectBase` (создавался по умолчанию и пересоздавался на каждый объект),
+  перевод пустой метки UTF-16 -> UTF-8 с выделением памяти в `DawnString`, вызов
+  `AdjustAmountOfExternalAllocatedMemory` на каждую обёртку (теперь шагами по 64 КБ), плюс общее для всех обёрток:
+  клонирование из заготовки и ячейки по размеру формы.
+- Остаток разрыва (~200–300 нс на вызов): объект Gecko (выделение, `nsWrapperCache`, cycle collector), якорь
+  cppgc с префинализатором и `TracedReference`, ячейка JSAPI. Клиент Dawn wire есть и у Chrome.
+- `test/webgpu-renderpass-check.html` совпадает между прямым и медленным путём; RTS 2 прогона: 120 fps без
+  пропусков после «Ready», 1288–1348 МБ private WS.
+
+## Рефлектор DOM как объект V8: время жизни, GC и CC (2026-11-20)
+
+Как устроено сейчас (прочитано в коде):
+- Создание. `JS_NewObjectWithGivenProto` -> `NewClassObject` (`classes/VgeJsClasses.cpp:1040`): объект V8 из
+  `InstanceTemplate` шаблона класса (2 внутренних поля, `classes/VgeJsClasses.cpp:1002`, сейчас пустые) или клон
+  заготовки, затем `NewObjectCell(..., aAnchored=true)` (`VgeJsValues.cpp:111`): ячейка JSAPI (форма, слоты, хвост),
+  якорь cppgc `Anchor` (`VgeJsInternal.h:323`), `v8::Object::Wrap(object, anchor, kAnchorTag)` и
+  `anchor->SetWrapper` (`TracedReference` на объект). Указатель на объект Gecko лежит в слоте ячейки
+  `DOM_OBJECT_SLOT` (его пишет `BindingJSObjectCreator` через `JS_SetReservedSlot`).
+- Кто держит обёртку живой. Объект V8 держит якорь через указатель кучи cppgc (Wrap). Якорь держит объект через
+  `TracedReference` (`Anchor::Trace`, `VgeJsRuntime.cpp:815`). Пока объект Gecko жив и обёртка «сохранена»
+  (`PreserveWrapper` -> `HoldJSObjects`), `CycleCollectedJSRuntime` трассирует `nsWrapperCache::mWrapper` как корень:
+  `grayRootTracer` -> `GrayRootTracer::onChild` -> `MarkCellWith(marker, tail)` (`gc/VgeJsHeapGraph.cpp:202`) метит
+  объект V8 через `TracedReference` якоря. Несохранённая обёртка живёт, пока на неё есть ссылки из JS.
+- Рёбра для CC. Обёртка -> C++: `CellGrayMarkingClient::TraceWrapper` -> `Anchor::TraceGray`
+  (`VgeJsRuntime.cpp:819`) трассирует слоты ячейки (`TraceCellSlots`, `TraceCellHooks`: `clasp->doTrace`), CC
+  Gecko читает `DOM_OBJECT_SLOT` ячейки как ребро к нативу. C++ -> обёртка: `nsWrapperCache::TraceWrapper` -> корень
+  выше.
+- Финализация. Префинализатор якоря `Anchor::PreFinalize` (`VgeJsRuntime.cpp:724`) кладёт ячейку в
+  `deadAnchored`, `FinalizeDeadAnchoredCells` -> `RunClassFinalizer` -> `clasp->doFinalize` = `_finalize` привязки
+  (`ClearWrapper` + отложенный `Release` натива). `~Anchor` -> `FinalizeAnchoredCell` освобождает ячейку.
+- `nsWrapperCache::mWrapper` хранит `JSObject*` = адрес ячейки; `GetWrapper()` отдаёт его остальному Gecko.
+
+Решение для (A), шаг 1 — путь вызова без ячейки:
+- Внутренние поля объекта V8 получают данные, которые сейчас читаются из ячейки: поле 0 — указатель на натив
+  (пишется там же, где `DOM_OBJECT_SLOT`: `JS_SetReservedSlot` для DOM-классов при индексе `DOM_OBJECT_SLOT`, и
+  обнуляется при записи `undefined`), поле 1 — `const DOMJSClass*` (пишется в `NewObjectCell` для DOM-классов).
+  Время жизни не меняется: те же якорь, корни, рёбра CC и финализатор, ячейка остаётся источником для CC и
+  финализатора, поэтому поля 0/1 не могут пережить натив (финализатор пишет `undefined` в слот -> обнуляет поле 0).
+- `DirectUnwrapThis`/`DirectUnwrap` читают только поля 0/1 объекта V8 (`GetAlignedPointerFromInternalField`):
+  проверка `mInterfaceChain[depth] == protoID` по `DOMJSClass*` из поля 1, натив из поля 0. Без `Unwrap` якоря,
+  без ячейки, формы и класса JSAPI. Realm в `DOMJSClass` не хранится, поэтому проверка realm остаётся через
+  ячейку, но только для глобала (`aGlobal`).
+- Прокси DOM (`proxies/VgeJsProxies.cpp:792/813`, тоже 2 поля) получают те же поля.
+- Шаг 2 (следующий): возврат объекта без ячейки — `DirectReflectorToV8` берёт объект V8 из `TracedReference`
+  якоря напрямую по `nsWrapperCache`, затем ленивая ячейка (создаётся при первом обращении JSAPI), и только после
+  этого перенос кэша слотов `[Cached]`/`[StoreInSlot]` во внутренние поля.
+
+### Ленивая ячейка (2c): что держит `mWrapper` и кто его читает
+
+Прямые читатели `nsWrapperCache::mWrapper` (`dom/base/nsWrapperCache.h:395`, тип `JSObject*`):
+- `GetWrapperMaybeDead` (`nsWrapperCache.h:128`), через него `GetWrapperPreserveColor` и `GetWrapper`
+  (`nsWrapperCacheInlines.h:12/25`, второй зовёт `JS::ExposeObjectToActiveJS`), `HasKnownLiveWrapper`,
+  `HasNothingToTrace`, `HasKnownLiveWrapperAndDoesNotNeedTracing` (`nsWrapperCacheInlines.h:33-60`).
+- `ClearWrapper(JSObject* obj)` сравнивает с аргументом финализатора (`nsWrapperCache.h:167`).
+- `UpdateWrapper` для перемещающего GC (`nsWrapperCache.h:184-190`) — в шиме объекты не двигаются.
+- `TraceWrapper(const TraceCallbacks&)` (`nsWrapperCache.h:236`) и `TraceWrapper(JSTracer*)` -> 
+  `js::UnsafeTraceManuallyBarrieredEdge(&mWrapper)` (`nsWrapperCache.h:324-325`): CC и корни GC получают адрес поля
+  как ребро `JSObject*`.
+- `PoisonWrapper` (`nsWrapperCache.h:331-334`), `HoldJSObjects` и `ReleaseWrapperAndMaybeDropHolder`
+  (`nsWrapperCache.cpp:24-75`, барьеры `HeapObjectPostWriteBarrier`), `SetWrapperJSObject` (`nsWrapperCache.cpp:37`,
+  учёт nursery-обёрток), `ClearWrapperOnWrapFailure`.
+- Поиск ребра в CC (`nsWrapperCache.cpp:89-118`, `JS::GCCellPtr(aWrapper)`).
+- 31 файл в dom/js/xpcom зовут `GetWrapperPreserveColor`/`GetWrapperMaybeDead` и передают результат в JSAPI.
+
+Вывод из кода: ячейка — это идентичность объекта для всего Gecko. Её же держат слоты (`DOM_OBJECT_SLOT`, кэш
+`[Cached]`/`[StoreInSlot]`), по ней трассирует CC (`Anchor::TraceGray` -> `TraceCellSlots`), её получает
+финализатор класса. Поэтому ленивая ячейка требует сначала убрать из ячейки всё, что нужно без JSAPI:
+1. Слоты DOM-объекта переезжают во внутренние поля объекта V8 (2b). Тогда `TraceGray` трассирует поля, а не слоты
+   ячейки, и финализатору не нужна ячейка для чтения натива.
+2. Новый формат `mWrapper`: младший бит отличает «якорь без ячейки» (`Anchor* | 1`) от `JSObject*` ячейки.
+   `GetWrapperMaybeDead`/`GetWrapperPreserveColor` при теге создают ячейку по якорю (`vge::jsapi::CellForAnchor`),
+   записывают её в `mWrapper` без тега и отдают — весь остальной Gecko видит `JSObject*` как раньше. Трассировка
+   `TraceWrapper` при теге метит объект V8 якоря напрямую, без ячейки. `ClearWrapper(obj)` сравнивает с ячейкой
+   якоря.
+3. Создание рефлектора без ячейки: сгенерированный `Wrap` (сейчас `BindingJSObjectCreator` ->
+   `JS_NewObjectWithGivenProto`) создаёт объект V8 из шаблона класса с прототипом V8, заполняет поля, вешает якорь и
+   кладёт `Anchor* | 1` в `mWrapper`. Ячейка появляется только если JSAPI попросит объект.
+4. Путь вызова и возврата (`DirectUnwrapThis`, `DirectReflectorToV8`) читает поля и якорь, ячейку не трогает.
+Порядок: 2b (слоты в поля) — без него у якоря без ячейки негде хранить слоты; затем 2c; затем 2a поверх 2c.
+
+### 2b: где живут слоты DOM-объекта
+
+- Ограничение из кода: JSAPI читает слоты встроенными функциями, которые возвращают ссылку в память объекта —
+  `JS::GetNativeObjectReservedSlot` -> `shadow::Object::reservedSlotRef` (`js/public/Object.h:76-101`,
+  `js/public/shadow/Object.h:58-70`), `JS::SetNativeObjectReservedSlot` пишет туда же. Хранилище слотов обязано
+  быть адресуемым массивом `JS::Value`; внутренние поля V8 (`v8::Data`) его не заменят, а перевод этих функций на
+  возврат по значению потребовал бы `ValueFromV8` на каждое чтение JSAPI.
+- Форма 2b: слоты DOM-объекта — массив `JS::Value`, которым владеет якорь (`Anchor`), а не ячейка. Форма класса DOM
+  получает 0 фиксированных слотов, указатель на динамические слоты ячейки (`words[0]`, `DynamicSlots`) указывает на
+  массив якоря, поэтому встроенные функции JSAPI работают как раньше. Нативный путь читает слоты из массива якоря
+  (указатель на массив — во внутреннем поле объекта V8), без ячейки. `Anchor::TraceGray` трассирует массив якоря,
+  финализатор читает натив из поля 0. Освобождение массива — в `~Anchor`, ячейка его не освобождает.
+- Сделано (2b-1, 2b-2): `reservedSlotRef`/`slotRef` в `js/public/shadow/Object.h` адресуют слоты через указатель
+  `slots` объекта; шим всегда кладёт туда начало массива слотов (`ObjectCell::slots()`), `SlotAddress`,
+  `DynamicSlots`, `TraceCellSlots` и чтение `DOM_OBJECT_SLOT` в `VgeV8Direct.h` идут через него. Для DOM-классов
+  (якорь, не прокси) массив выделяется отдельно и принадлежит якорю (`Anchor::mSlots`, флаг хвоста `anchorSlots`,
+  `DynamicSlots` для такой ячейки пуст). `~Anchor` освобождает массив после финализатора класса; если якорь умирает
+  внутри GC, массив ждёт в `pendingAnchorSlots` и освобождается в `FinalizePendingCells` после финализаторов.
+- Остаётся по 2b: кэш `[Cached]`/`[StoreInSlot]` на нативном пути читается как `JS::Value` -> `ToV8` (маркер
+  `slot-getter-cache-miss` остаётся до прямого чтения значения V8, которое пишется вместе со слотом).
+
+### 2c: итог — ячейка остаётся в чанках пула
+
+- Ячейка внутри cppgc-якоря (`cppgc::AdditionalBytes`) собрана и проверена: Speedometer падает в
+  `CycleCollectedJSRuntime::TraverseJSHolders` (`xpcom/base/CycleCollectedJSRuntime.cpp:1165`, обращение к
+  освобождённой памяти). Причина по коду: встроенный heap API JSAPI вычисляет заголовок чанка из адреса ячейки и
+  читает оттуда биты метки GC и вид чанка (`js/public/HeapAPI.h:663-690`, `GetCellChunkBase`, `IsInsideNursery`), шим
+  делает то же (`gc/VgeJsTracing.cpp:264-274` `IsBlack`/`IsGray`) и узнаёт ячейку по чанку (`VgeJsHeap.cpp:112`
+  `IsCellAddress`). У ячейки в памяти cppgc чанка нет: серые корни Gecko не метят такие объекты, сохранённые обёртки
+  умирают при живых держателях, проверки цвета читают чужую память.
+- Решение: идентичность `JSObject*` живёт в чанках пула. Код ячейки в якоре удалён. Остаются поля V8 (шаг 1),
+  массив слотов у якоря (2b) и ячейки DOM-классов без фиксированных слотов (меньше размер ячейки в пуле).
+
+### 2c: создание рефлектора и `WrapObject`
+
+- `nsWrapperCache::WrapObject` возвращает `JSObject*`; сгенерированный `Wrap` (`CGWrapWithCacheMethod`) создаёт
+  объект через `BindingJSObjectCreator` и кладёт его в кэш. Реализаций `WrapObject` в .cpp — 621 (поиск по
+  `JSObject* X::WrapObject(JSContext*`), 29 из них длиннее одного `return`, и только 4 трогают результат `Wrap`:
+  `nsINode::WrapObject` (`dom/base/nsINode.cpp:3969-3974`, проверка `ChromeOnlyAccess` через
+  `JS::GetNonCCWObjectGlobal(obj)`), `Worker::WrapObject` и `ChromeWorker::WrapObject`
+  (`dom/workers/Worker.cpp:101-110`, `TryPreserveWrapper(wrapper)`), `nsFrameLoader::WrapObject` (только возврат).
+  Остальные 25 — проверки до вызова или выбор привязки. Потребитель результата — `DoGetOrCreateDOMReflector`
+  (`dom/bindings/BindingUtils.h:1271`), который кладёт `JSObject*` в `JS::Value`.
+- Что дала бы ленивая ячейка, по коду. Путь вызова её уже не читает: натив и класс берутся из полей 0/1
+  (`DirectReflectorFields`), слоты — из массива якоря (2b-2). Ячейку как `JSObject*` используют только тело вызова
+  (`directThis`: область видимости обёрток, счётчики использования) и всё JSAPI-окружение Gecko: `GetWrapper`/
+  `GetWrapperPreserveColor`/`GetWrapperMaybeDead` (31 файл), трассировка CC и корней (`nsWrapperCache.h:236,324`),
+  барьеры (`nsWrapperCache.cpp:24-75`), финализатор класса. Всем им ячейка нужна при каждом обращении, поэтому
+  ленивость на пути вызова ничего не меняет; она сократила бы только память — заголовок ячейки и хвост (около 64
+  байт) у рефлекторов, которых JSAPI ни разу не касался. Ячейка внутри якоря убирает отдельное выделение, пул и
+  регистрацию ячейки при той же идентичности `JSObject*`; ленивость поверх неё — отдельный шаг ради этих 64 байт,
+  и он требует, чтобы `Wrap`/`WrapObject` не возвращали `JSObject*`.
+- Системная форма вместо ленивой ячейки: ячейка DOM-рефлектора живёт внутри якоря (`Anchor` выделяется в cppgc с
+  дополнительными байтами под заголовок ячейки и хвост, `cppgc::AdditionalBytes`). Отдельного выделения ячейки и её
+  регистрации нет, `JSObject*` = адрес ячейки внутри якоря, `WrapObject`/`GetWrapper`/`mWrapper` не меняются.
+  Объект V8 -> ячейка: `Unwrap` якоря + постоянное смещение; ячейка -> объект V8: якорь по смещению -> `mWrapper`.
+  Слоты уже вынесены в массив якоря (2b-2).
+- Условие из кода: финализатор класса сейчас может бежать после деструктора якоря (`~Anchor` внутри GC кладёт
+  ячейку в `pendingFinalize`, `VgeJsRuntime.cpp:735-746`); если ячейка внутри якоря, это обращение к освобождённой
+  памяти. Поэтому финализатор DOM-класса переезжает в префинализатор якоря (`Anchor::PreFinalize`,
+  `VgeJsRuntime.cpp:724`): префинализаторы cppgc выполняются до сборки памяти, а финализаторы привязок (`ClearWrapper`
+  и отложенный `Release`) рассчитаны на выполнение внутри GC.
+- После этого ячейке DOM-объекта не нужно ничего, кроме формы и указателя на массив, и 2c делает её ленивой.
+
+### Разбор критика 2026-11-21 (side-session-notes/local_b07bb8fb.../critic-review-2026-11-21.md): статусы
+
+- Слоты у якоря (2b-2) — костыль-остаток после отказа от 2c: отдельный `new JS::Value[]` на каждый DOM-объект.
+  Убрано: `NewObjectCell` снова кладёт слоты в ячейку (`VgeJsValues.cpp`, массив только при reserved > fixed),
+  `ShapeFor` больше не обнуляет fixed для DOM, `Anchor::mSlots`, `CellTail::anchorSlots`, `pendingAnchorSlots` и
+  освобождение в `~Anchor`/`FinalizePendingCells` удалены. Пункт 8 (`~Anchor` без проверки владельца) уходит вместе.
+- Пункт 9 (`shadow/Object.h` `slots[slot]`): все пути создания объектной ячейки идут через `NewObjectCell`
+  (вызовы: VgeJsBuffers.cpp:195, VgeJsClasses.cpp:1035/1068, VgeJsFunctions.cpp:480, VgeJsRealms.cpp:711/721,
+  VgeJsProxies.cpp:1372/1393, VgeJsValues.cpp:208), и он всегда пишет `words[0]` для не-прокси. Единственная смена
+  формы — `BufferObjectFromV8` (VgeJsBuffers.cpp:506) с `ObjectClass` на класс буфера; у классов буферов 0 reserved
+  slots (VgeJsBuffers.cpp:341-352), выхода за массив нет. `MOZ_ASSERT(slots)` возвращён.
+- Пункт 2 (`DirectViewUsable`): `Buffer()` -> `JSTypedArray::GetBuffer` выделяет backing store и переводит on-heap
+  массив off-heap (v8 `src/objects/js-array-buffer.cc:352-372`). `HasBuffer()` = `!is_on_heap()`
+  (`src/api/api.cc:9659-9664`); у on-heap массива буфер не resizable (`DCHECK` там же, :361) и не shared. Теперь
+  проверка начинается с `HasBuffer()`, `Buffer()` зовётся только у уже существующего буфера. Само преобразование
+  аргумента (`RootedSpiderMonkeyInterface::Init(ObjectFromV8)`) остаётся JSAPI и помечено `typed-array-jsapi`.
+- Пункт 3 (тексты ошибок): Gecko для не-объекта бросает `MSG_NOT_OBJECT`, для чужого объекта
+  `MSG_DOES_NOT_IMPLEMENT_INTERFACE` (Codegen.py onFailureNotAnObject/onFailureBadType), для колбэка — не-объект
+  `MSG_NOT_OBJECT`, объект без вызова `MSG_NOT_CALLABLE` (Errors.msg:34-37). Нативные проверки интерфейсов и колбэков
+  исправлены на то же разделение. Сверка с Chrome текст не сравнивает по построению (у Chrome другие формулировки),
+  поэтому тексты сверяются с сообщениями Gecko из Errors.msg.
+- Пункт 1 (JSAPI без маркеров): добавлены маркеры `object-cell` (object-аргументы и возвраты), `typed-array-jsapi`,
+  `return-reflector-cell` (DirectReflectorToV8 читает ячейку, JS_WrapObject между compartment'ами),
+  `new-reflector-autorealm`, `this-tov8` (коллекции, forEach). `DirectFrame` больше не читает ячейку: realm берётся из
+  текущего контекста V8. Для API-колбэка V8 входит в контекст функции перед вызовом: `Generate_CallFunction`
+  загружает `JSFunction::context_` в rsi, «Enter the context of the function»
+  (v8 `src/builtins/x64/builtins-x64.cc:2637-2640`).
+- Вход прокси-перехватчиков: натив и `DOMJSClass` из полей 0/1 объекта V8 (`NativeHooksOf`), таблица
+  `DOMProxyNativeHooks` в `DOMJSClass::mProxyNativeHooks` со статическими функциями привязки; realm из
+  `Holder()->GetCreationContextChecked()`; `InterceptorScope`/`ObjectFromV8`/`UnwrapProxy` на этом пути нет.
+  Expando: метка — private-символ `vge.jsapi.expando` на объекте V8, ставится в `DOMProxyHandler::EnsureExpandoObject`;
+  private-символы перехватчики не вызывают (v8 `src/objects/lookup.cc:1397`). Виртуалы `vge*` из `js/public/Proxy.h`
+  удалены. Видимость именованных свойств как у Gecko: без `[LegacyOverrideBuiltIns]` — expando, затем цепочка
+  прототипов (`HasPropertyOnPrototype`, Codegen.py CGDOMJSProxyHandler_delete/getOwnPropDescriptor); setter-перехватчик
+  V8 вызывает только когда holder — сам receiver (v8 `src/objects/objects.cc:2422`).
+- Пункт 4 (toJSON после throw): `V8CollectJSONAttributes` прекращает сбор, если тело getter'а вернуло false или в V8
+  висит исключение (`Isolate::HasPendingException`, v8-isolate.h:1175-1180); вызывающий бросает JSAPI-исключение только
+  если в V8 его нет.
+- Пункт 5 (повтор побочных эффектов): `return false` -> `DirectSlowPath` возможен только в `_try` до `DirectFrame`
+  (unwraps, guards, проверки арности). Тело (`_body`) при ошибке бросает (`failureCode`: `DirectThrowPending` или
+  отклонённый промис) и в медленный путь не уходит, поэтому OOM в `NormalizeUSVString`/`SetCapacity`, `JS_WrapObject`
+  промиса и `DirectStorageToV8` повторного вызова не дают. Словарные читатели до отказа побочных эффектов не делают:
+  `DirectPlainObject` отсекает прокси, перехватчики и чужой прототип, `DirectReadMembers` -> `v8::vge::ReadDataProperties`
+  читает только data-свойства, проверки типов значений без приведения. Наблюдаемое чтение перед возвратом в медленный
+  путь было одно — `DirectIterable` (пункт 6).
+- Пункт 6: выбор перегрузки больше не читает `Symbol.iterator`. Не-массив или прокси -> `DirectSlowPath` до любого
+  чтения, медленный путь выполняет `GetMethod` один раз; обычный массив идёт в сигнатуру, где `DirectPlainArray`
+  проверяет нетронутый `Array.prototype[@@iterator]` и `%ArrayIteratorPrototype%.next` через
+  `v8::vge::LookupDataProperty` (без вызова accessor'ов). Остаток: первый вызов в realm кэширует эти значения пробным
+  вызовом `values()` (VgeJsFunctions.cpp:264-286) — наблюдаемо, если страница подменила итератор до первого вызова.
+- Пункт 10: возврат sequence строит массив из `Local[]` (`v8::Array::New(isolate, elements, length)`, PACKED) вместо
+  `New(len)` + `CreateDataProperty` (HOLEY).
+- `PropertyCallbackInfo` в форке имеет только `Holder()` (include/v8-function-callback.h:256): объект с перехватчиком в
+  цепочке прототипов receiver'а; `HolderV2` в этом заголовке нет.
+- Маркеры после проверки критика: `new-reflector-autorealm` — тип возврата интерфейс без wrapperCache (там
+  `DirectNewReflectorToV8`), а не `[NewObject]`; члены словарей обходятся рекурсивно; возвраты — по всем сигнатурам;
+  аргумент-колбэк — `callback-arg-cell`; прокси-операции query/enumerate/descriptor/define — отдельные заметки.
+- Промах прокси-перехватчика, порядок Gecko (`CGDOMJSProxyHandler_getOwnPropDescriptor`, Codegen.py:19321-19476):
+  индекс -> indexed getter; затем счётчики пропущенных свойств; затем expando; затем named getter, только если id не
+  индекс (при indexed-поддержке), и без `[LegacyOverrideBuiltIns]` — только если имени нет на прототипе
+  (`HasPropertyOnPrototype`). Символ до named getter не доходит (`ConvertIdToString` -> isSymbol). Отсюда правило
+  нативного промаха: `kNo` (V8 продолжает поиск сам) допустим, когда expando нет и (а) indexed: индекс не найден и
+  либо есть indexed-поддержка, либо нет named getter'а; (б) named: имя — символ, или у интерфейса нет named getter'а,
+  или нативное тело вернуло 0 (имя не поддерживается либо видно на прототипе без `[LegacyOverrideBuiltIns]`). Named
+  getter без нативного тела и любой expando -> JSAPI-путь. Отличия, названные заранее: счётчики пропущенных свойств
+  (телеметрия) на нативном промахе не считаются; проверка прототипа идёт через
+  `GetRealNamedPropertyAttributesInPrototypeChain`, которая не вызывает перехватчики и JS-прокси в цепочке
+  прототипов, тогда как `HasPropertyOnPrototype` их вызывает.
+- Промах переведён: `NamedGetter`/`IndexedGetter` шима по правилу выше возвращают `kNo` без expando;
+  `DOMProxyNativeHooks` несёт `hasIndexedGetter`/`hasNamedGetter`, таблица есть у каждого DOM-прокси. Set- и
+  delete-промахи (создание и удаление свойств expando) и query/enumerate/descriptor/define остаются JSAPI под
+  заметками `set-expando`, `delete-expando`, `query`, `enumerate`, `descriptor`, `define`.
+- Снятие expando-метки: в этом дереве expando DOM-прокси снимается только при неудачном создании обёртки
+  (`~BindingJSObjectCreator`, BindingUtils.h:2849-2855, и `ClearExpandoOnWrapFailure`, DOMJSProxyHandler.cpp:160-178);
+  в обоих случаях объект выбрасывается, а поле 0 обнуляется (`SetReflectorNative(nullptr)`), так что хуки до него не
+  доходят. `GetAndClearExpandoObject`/`ClearExternalRefsForWrapperRelease` в дереве нет (поиск по dom/ и js/).
+- Цепочка прототипов с JS Proxy или перехватчиком: `DirectNameOnPrototype` идёт по цепочке сам и отвечает Unknown,
+  если встречает прокси или объект с named-перехватчиком; тогда нативное тело возвращает -2 и шим уходит в JSAPI-путь,
+  где `HasPropertyOnPrototype` (Gecko) вызывает их как положено. Absent/Found — только для обычных объектов, где
+  `GetRealNamedProperty`-поиск без вызова перехватчиков совпадает с `JS_HasPropertyById`.
+- Счётчики пропущенных свойств: `CountMaybeMissingProperty(proxy, id)` под `StaticPrefs::dom_missing_prop_counters_enabled`
+  (Codegen.py:19036-19048) нужен только интерфейсам с `[InstrumentedProps]` в цепочке — HTMLDocument и Window
+  (поиск по dom/webidl). Gecko считает их до expando и до named getter'а, то есть и при попадании. Таблица хуков несёт
+  `countsMissingProps` (функция с этим pref'ом); если pref включён, шим не берёт нативный named-путь вовсе, и
+  счётчик считается в Gecko-пути. В отчёте — заметка `named-get-missing-prop-counters`.
+- Индекс у интерфейса без indexed getter'а, но с named getter'ом (индекс -> named getter, Gecko outerCondition без
+  `IsArrayIndex`) — JSAPI-путь, заметка `indexed-as-named`.
+- Пункт 10 (поле 2 без проверки): `DirectUnwrapThis` при пустом поле ячейки уходит в путь через ячейку объекта
+  (`DirectCell`), а не разыменовывает null.
+- `DirectIterable` удалён вместе с чтением `Symbol.iterator` при выборе перегрузки.
+- Массив в sequence-перегрузке итерируется нативно только при нетронутом итераторе: `DirectPlainArray`
+  (VgeJsFunctions.cpp:249-305) требует прототип realm'ового `Array.prototype`, отсутствие собственного
+  `@@iterator` (`HasRealNamedProperty`, :287-291) и тождество `Array.prototype[@@iterator]` и
+  `%ArrayIteratorPrototype%.next` закэшированным встроенным значениям через `LookupDataProperty` (:292-302); иначе
+  false до чтения -> медленный путь через итератор по WebIDL.
+- `DirectNameOnPrototype` и access check: `HasRealNamedProperty` -> `JSObject::HasRealNamedProperty` ->
+  `HasProperty(LookupIterator OWN_SKIP_INTERCEPTOR)` (v8 api.cc:5356-5366, js-objects.cc:5814-5819) проходит
+  состояние ACCESS_CHECK, и для объекта чужого origin это вызов callback'а проверки доступа, а не чистое чтение.
+  Объект с access check в этом движке всегда из другого realm (WindowProxy/Location чужого окна), поэтому любой объект
+  цепочки, чей creation context не совпадает с контекстом holder'а, даёт Unknown -> JSAPI-путь.
+- Открыто: мелочи разбора; колбэки (`DirectCallSetup`).
+
+### (C) DirectCallSetup: что делает CallSetup и чем это заменяется
+
+Шаги Gecko (`dom/bindings/CallbackObject.cpp`), каждый должен иметь соответствие:
+1. `CycleCollectedJSContext::EnterMicroTask` в конструкторе и `LeaveMicroTask` последним в деструкторе (:311, :487-490)
+   — не JSAPI, остаётся как есть.
+2. `CallbackPreserveColor() == nullptr` -> NotSupportedError «nuked compartment» (:342-347).
+3. `GetActiveGlobalObjectForCall(UncheckedUnwrap(callback))` (:180-217): окно -> `HasActiveDocument()`, иначе
+   NotSupportedError; не окно -> `xpc::NativeGlobal`. Нативно: realm из creation context функции V8 ->
+   `nsIGlobalObject` по realm (без ячейки функции).
+4. `CheckBeforeExecution` (:221-241): `IsScriptForbidden(callback, isJSImplemented)`, `HasJSGlobal()`.
+5. `SetupForExecution` (:243-298): `AutoEntryScript(global, reason, mainThread)` — запись в стеке ScriptSettings
+   (entry), профайлерная метка, `JSAutoNullableRealm` в глобал, перехват warning reporter'а; `AutoIncumbentScript`
+   по `IncumbentGlobalOrNull()` (с проверкой `HasJSGlobal`); корень вызываемого; `AutoSetAsyncStackForNewCalls` по
+   creation stack; `JSAutoRealm` в realm колбэка; `BindingCallContext`.
+6. Деструктор (:437-491): выход из realm колбэка; если `HasException()`: при eRethrowExceptions (или
+   eRethrowContentExceptions с исключением из realm вызывающего, `ShouldRethrowException` :417-435) —
+   `ErrorResult::ThrowJSException(exn)`; иначе отчёт в `~AutoEntryScript` -> `AutoJSAPI::ReportException`
+   (ScriptSettings.cpp:483-574: `xpc::ErrorReport`, `DispatchScriptErrorEvent` для окна, иначе консоль); затем pop
+   incumbent/entry, `LeaveMicroTask`.
+Нативная форма: вызов `v8::Function::Call` под `v8::TryCatch`; realm и entry/incumbent — записи ScriptSettings без
+`JSAutoRealm` (realm входит через `DirectRealmScope` по контексту функции); исключение берётся из `TryCatch` как
+`v8::Value` + `v8::Message`: при rethrow — в `ErrorResult` как V8-значение, при report — отчёт из `v8::Message` в те же
+`xpc::ErrorReport`/`DispatchScriptErrorEvent`. Вызываемое: сейчас `JS::Heap<JSObject*> mCallback` (ячейка) ->
+`ToV8` = `CellV8(cell->tail())` (VgeJsValues.cpp:251-270). Хранение вызываемого делается в (C), не в конце:
+
+- Хранение. `CallbackObjectBase` получает `vge::jsapi::DirectHandle mDirectCallback` — непрозрачная ячейка размером с
+  `v8::TracedReference<v8::Object>` (один указатель), объявленная в лёгком заголовке без v8-includes; заполняется при
+  создании колбэка из `v8::Local<v8::Object>` аргумента (codegen `callbackConversion` создаёт
+  `new FastX(v8 object, ...)` без `ObjectFromV8` на пути вызова) и очищается в `ClearJSReferences`.
+- Трассировка. Держатели JS-ссылок CallbackObject трассируются через `TraceCallbacks`
+  (`NS_IMPL_CYCLE_COLLECTION_TRACE`, CallbackObject.cpp) из `CycleCollectedJSRuntime::TraceNativeGrayRoots`, который
+  в форке зовётся из `CellGrayMarkingClient::MarkGrayRoots` с `GrayRootTracer` (gc/VgeJsHeapGraph.cpp:202-220,
+  657-668). `v8::GrayRootMarker` уже умеет `Mark(const TracedReferenceBase&)` (include/v8-gray-marking.h:41-48).
+  Добавляется перегрузка `TraceCallbacks::Trace(vge::jsapi::DirectHandle*, const char*, void*)`
+  (xpcom/base/nsCycleCollectionParticipant.h) с реализациями: GC-трассировщик -> `GrayRootMarker::Mark(traced)`;
+  CC-трассировщик ребро не добавляет, потому что то же V8-значение остаётся ребром через `mCallback` до шага ленивой
+  ячейки (тогда CC-ребро переходит на сам handle). Без этой отметки V8 освободил бы неотмеченный traced-узел в полной
+  сборке, и указатель повис бы.
+- Пересмотр: `TracedReference` в CallbackObject отклонён. Стековые колбэки (`RootedCallback<FastX>`) трассируются в
+  прологе GC через `RootMarker` (VgeJsRuntime.cpp:31-52, 497-499), который делает сильными `Global`-handle ячеек и не
+  имеет `GrayRootMarker`, чтобы отметить traced-узел; неотмеченный traced-узел V8 освобождает. Вместо этого
+  `DirectHandle` держит слабый `v8::Global<v8::Object>` (`SetWeak()` без колбэка) на то же значение, что и
+  `mCallback`: пока жив `mCallback`, жива ячейка и её `Global`, а значит и объект; слабому handle трассировка не нужна.
+  `JsGcTracer` и `CallbackObjectBase::Trace` его не трогают; `ClearJSHolder` чистит. При переходе к ленивой ячейке,
+  когда `mCallback` исчезнет, handle станет сильным ребром с трассировкой через `GrayRootMarker`.
+- Вход в колбэк: конструктор `CallSetup(DirectEntry, ...)` (CallbackObject.cpp). Шаги против Gecko: 1 микрозадача —
+  общий делегирующий конструктор; 2 nuked — пустой `DirectHandle` -> обычный путь `InitCallback` (бывшее тело
+  конструктора, :322-384), он же бросает «nuked compartment» при пустом `mCallback`; 3 активный глобал —
+  `GetActiveGlobalObjectForCall` от глобала realm'а V8-функции (`DirectHandleRealmGlobal`: creation context ->
+  `RealmOfV8Context` -> `realm->global`), а не от ячейки функции; в этом движке нет CCW, realm функции = realm её
+  глобала, результат `WindowGlobalOrNull`/`NativeGlobal` тот же; 4 `CheckBeforeExecution` от того же глобала
+  (`IsScriptForbidden` смотрит realm); 5 `AutoEntryScript` и `AutoIncumbentScript` как у Gecko, async-стек при наличии
+  creation stack; `Rooted` вызываемого и `JSAutoRealm` в realm колбэка не нужны — `AutoEntryScript` уже входит в
+  realm этого глобала, а вызываемое держит `DirectHandle`; серость снимается `ExposeObjectToActiveJS(mCallback)`, как
+  делал `CallbackOrNull()`; 6 деструктор общий. Генератор ставит `DirectEntry` в публичные обёртки и в
+  `getCallSetup` колбэков с нативным телом (не для eRethrowContentExceptions). Исключение пока идёт через
+  `DirectNoteV8Exception` -> pending -> отчёт `AutoEntryScript` (маркер `callback-exception-jsapi`), `this` — через
+  `ToJSValue` + `ToV8` (маркер `callback-this-cell`).
+- Заполнение `DirectHandle`: не в `InitNoHold` (там был `ToV8(JSObject*)` на каждом создании колбэка), а (а) в
+  конверсии аргумента-колбэка прямо из `v8::Local` (`DirectHandleSet` после `new FastX(...)`), (б) для колбэков,
+  созданных иначе, — один раз при первом вызове в `CallSetup(DirectEntry)` из `mCallback`.
+- Живучесть слабого handle: V8-функцию держит `mCallback`. Держатель JS-ссылок (`HoldJSObjects`) трассируется в
+  `GrayRootTracer` (`CellGrayMarkingClient::MarkGrayRoots`, gc/VgeJsHeapGraph.cpp:657-668) -> `MarkCellWith` по
+  `CellTail::handle`; стековый `RootedCallback<FastX>` трассируется в прологе GC `RootMarker` (VgeJsRuntime.cpp:31-52,
+  497-499), который делает `Global` ячейки сильным на эту сборку. Пока `mCallback` не обнулён, объект жив; при
+  обнулении (`ClearJSReferences`) handle чистится тем же шагом. Пустой `Local` из handle при вызове не роняет: код
+  вызова (`V8_DIRECT_CALLABLE_CODE`) в этом случае берёт `ToV8(CallbackKnownNotGray())`.
+- Память: один узел global handle V8 на живой CallbackObject (rAF-колбэк на кадр — узел на кадр, освобождается с
+  колбэком). Узел заменяет поиск ячейки на каждом вызове; при переходе к ленивой ячейке `mCallback` уходит, и узел
+  остаётся единственной ссылкой.
+- Критик (верно): `CallSetup(DirectEntry)` — тот же CallSetup: `AutoEntryScript` -> `AutoJSAPI::InitInternal`
+  (ScriptSettings.cpp:293-317) и прежний `~CallSetup`. Маркер `callback-setup-jsapi` возвращён; откат к ячейке при
+  пустом handle считается (`DirectCountPath("callback-callable-cell")`) и помечен `callback-callable-cell-fallback`.
+- Что делает вход Gecko, по коду. `AutoEntryScript` (dom/script/AutoEntryScript.cpp:47-67, .h): `AutoJSAPI(global,
+  mainThread, eEntryScript)` = запись в `ScriptSettingsStack` (entry, global), `JSAutoNullableRealm` в глобал,
+  `JS::SetWarningReporter(WarningOnlyErrorReporter)` с возвратом прежнего в деструкторе, отчёт исключения в
+  деструкторе; `JS::AutoHideScriptedCaller`; `AutoProfilerLabel(reason)`; `AutoRequestJSThreadExecution`;
+  `xpc::AutoScriptActivity` на главном потоке. `AutoIncumbentScript` (ScriptSettings.cpp:606-612): запись incumbent +
+  `AutoHideScriptedCaller`. Warning reporter ставят только `AutoJSAPI` (ScriptSettings.cpp:285, 317) и
+  `CycleCollectedJSRuntime` (`MozCrashWarningReporter`, :883) — глобальный listener на изолят перекрыл бы второй, поэтому
+  reporter переключается на время входа, как у Gecko.
+- Нативный вход `AutoDirectEntryScript` (ScriptSettings.h/.cpp, рядом с `ScriptSettingsStack`): запись
+  `ScriptSettingsStackEntry(global, eEntryScript)` и incumbent — Gecko-структуры без `AutoJSAPI`; profiler label,
+  thread execution, script activity — те же Gecko-объекты; состояние контекста, которое Gecko читает (`cx->realm()`,
+  warning reporter, глубина скрытия вызывающего), ставится одним вызовом шима `DirectEnterEntry`/`DirectLeaveEntry`
+  прямо в поля `JSContext` шима, realm — по контексту V8-функции, без `JSAutoNullableRealm`/`JS::SetWarningReporter`/
+  `AutoHideScriptedCaller`. Исключение: `v8::TryCatch` в теле; report -> `xpc::ErrorReport` из `v8::Message` (текст,
+  файл, строка, столбец, исходная строка) и `DispatchScriptErrorEvent`, где значение исключения кладётся в
+  `ErrorEvent.error` (JS::Value-хранилище Gecko — граница конверсии, маркер); rethrow -> `ErrorResult` вариант
+  `eV8Exception`. Свой деструктор без `HasException`/`PeekException`.
+- Async-стек: creation stack — SavedFrame шима, собранный из `v8::StackTrace` в момент создания колбэка
+  (scripts/VgeJsSavedFrames.cpp:325-361), захватывается только при включённых async stacks
+  (`IsAsyncStackCaptureEnabledForRealm`, :363-370) и при вызове ставится родителем (`AutoSetAsyncStackForNewCalls`,
+  :372-391). Это и есть стек момента создания, семантика Gecko. Нативная форма V8 для async-стеков —
+  `V8Inspector::storeCurrentStackTrace` при создании и `externalAsyncTaskStarted/Finished` вокруг вызова
+  (include/v8-inspector.h:414-416); работает только с подключённым инспектором, которого в движке нет. Поэтому creation
+  stack остаётся SavedFrame шима до появления инспектора; путь выключен по умолчанию.
+- Реализация нативного входа (написана, собирается):
+  - `dom/script/AutoDirectEntryScript.{h,cpp}`: `AutoDirectEntryScript` и `AutoDirectIncumbentScript` — наследники
+    `ScriptSettingsStackEntry`; стек ScriptSettings определён в ScriptSettings.cpp:52-92 и снаружи недоступен
+    (конструктор записи protected, ScriptSettings.h:152; `mOlder` private, friend только `ScriptSettingsStack`),
+    поэтому добавлены protected-статические `ScriptSettingsStackEntry::PushEntry/PopEntry`. Profiler label,
+    `AutoRequestJSThreadExecution`, `xpc::AutoScriptActivity` — как у `AutoEntryScript`.
+  - `vge/bedrock/jsapi/VgeDirectEntry.cpp`: `DirectEnterEntry` — realm по глобалу, `cx->warningReporter` на время
+    входа, скрытие вызывающего, `v8::TryCatch` на стеке входа; `DirectLeaveEntry` — обратно. Исключение: тело колбэка
+    без своего `TryCatch` отмечает `aRv.NoteDirectEntryException()`; `~CallSetup` для входа: rethrow ->
+    `ErrorResult::ThrowV8Exception` (флаг `mJSExceptionIsV8`, `v8::Global` в объединении вместо `JS::Value`;
+    `IsJSException()` остаётся правдой для потребителей; `SetPendingJSException` кладёт V8-значение в pending шима без
+    конверсии, `ThrowDirect` бросает его прямо в изолят, `CloneTo` конвертирует один раз); report -> `DirectEntryReport`:
+    значение из `TryCatch`, стек из `v8::Exception::GetStackTrace`, формат через тот же `JS::ErrorReportBuilder`
+    (DOMException, примитивы, ошибки V8), затем `xpc::ErrorReport` + `DispatchScriptErrorEvent` как в
+    `AutoJSAPI::ReportException` (ScriptSettings.cpp:483-574). Исключение, оставшееся в pending контекста от
+    JSAPI-ветки (`CallbackOperation` с невызываемым объектом), переносится в `TryCatch` входа
+    (`DirectEntryAdoptPending`), дальше обработка общая.
+  - Маркеры колбэков: `callback-entry-global-cell` (`GetActiveGlobalObjectForCall` от глобала realm'а — ячейка
+    глобала), `callback-exception-report-boundary` (`ErrorEvent.error` и консоль берут `JS::Value`),
+    `callback-this-cell` (`ToJSValue` + `ToV8` для `this`), `callback-callable-cell-fallback`, `callback-arg-cell`.
+    Счётчики путей: `callback-callable-cell`, `callback-async-stack-savedframe`, `callback-exception-report`,
+    `callback-exception-adopt-pending`.
+- Правило маркеров (после трёх переименований подряд): имя маркера описывает, что внутри идёт через JSAPI, и
+  меняется только вместе с кодом, который это убирает. Переименование в более мягкое имя без такого кода запрещено.
+- Следующий шаг (C): `callback-entry-global-cell` убирается получением `nsIGlobalObject` по realm без ячейки глобала
+  (realm -> приватные данные realm'а / таблица шима realm -> nsIGlobalObject), вместо `GetActiveGlobalObjectForCall`
+  и `CheckBeforeExecution` от `JSObject*` глобала.
+- Порядок деструктора входа как у Gecko (AutoEntryScript.h:42-69, ScriptSettings.cpp:272-289): сначала члены
+  `AutoEntryScript` в обратном порядке (выполнение потоком, profiler label, `mCallerOverride` -> unhide, script
+  activity), затем `~AutoJSAPI`: `ReportException` внутри realm и с entry на стеке, возврат warning reporter'а, Pop.
+- Правки по проверке критика (до следующей сборки): realm входа — `DirectHandleRealm` из creation context V8-функции
+  (`RealmOfV8Context`), `DirectEnterEntry(cx, JS::Realm*, ...)` без `ObjectCell::from`; глобал как `JSObject*`
+  (`DirectRealmGlobal`) — только для `GetActiveGlobalObjectForCall`/`CheckBeforeExecution` (маркер
+  `callback-entry-global-cell`). Деструктор входа по Gecko: выполнение потоком, profiler label, unhide
+  (`DirectEntryUnhideCaller`), script activity, затем `ReportException` внутри realm с entry на стеке, затем reporter,
+  realm, Pop. `CloneTo` V8-варианта — `DirectV8ExceptionClone` (новый `v8::Global` на то же значение), копия остаётся
+  V8-вариантом. Запрос с побочным эффектом назван по смыслу: `AdoptAndCheckException` (переносит pending контекста в
+  `TryCatch` входа и сообщает, есть ли исключение). Отчёт формируется `JS::ErrorReportBuilder` с `WithSideEffects`,
+  как в `AutoJSAPI::ReportException`: пользовательский `toString` исключения вызывается и там (маркер
+  `callback-exception-jsapi`).
+- eRethrowContentExceptions во входе (критик, верно: ветка `DirectEntry` в `~CallSetup` пробрасывала только при
+  eRethrowExceptions). Логика Gecko `ShouldRethrowException` (CallbackObject.cpp:417-435): eRethrowExceptions ->
+  всегда; иначе (eRethrowContentExceptions с `mRealm`) — только объект-исключение, чей realm после `UncheckedUnwrap`
+  совпадает с `mRealm`; примитив — не пробрасывается (отчёт). Обёртки между compartment'ами в шиме есть:
+  `WrapObjectImpl` (classes/VgeJsRealms.cpp:243-309) для объекта чужого compartment'а сначала делает
+  `js::UncheckedUnwrap`, а если compartment'ы всё равно разные — создаёт прокси-обёртку через
+  `wrapObjectCallbacks->wrap` и кэширует её в `CompartmentExtra::wrappers` (исключения: тот же compartment,
+  WindowProxy между веб-compartment'ами). `js::UncheckedUnwrap` (proxies/VgeJsWrappers.cpp:263-279) идёт по
+  `Wrapper::wrappedObject`. Поэтому `DirectEntryExceptionRealm`: значение из `TryCatch`; не объект -> null (отчёт);
+  объект без прокси-шаблона шима (не обёртка) -> realm его creation context без ячейки; прокси шима -> ячейка,
+  `js::UncheckedUnwrap(obj, /* stopAtWindowProxy = */ false)`, realm цели (как в Gecko), путь считается
+  (`callback-exception-unwrap`). Правка — после текущей сборки (новая функция в TracingAPI.h).
+- Тип записи входа (критик: UB). `GetWebIDLCallerPrincipal` (ScriptSettings.cpp:247-258) приводил любую entry-запись,
+  кроме NoJSAPI, к `AutoEntryScript` через `static_cast`; запись `AutoDirectEntryScript` с типом `eEntryScript` дала
+  бы чтение `mWebIDLCallerPrincipal` из чужого объекта (вызывающий — XPCComponents.cpp:2290). Других приведений записи
+  стека к `AutoEntryScript`/`AutoJSAPI` в dom/, js/xpconnect, xpcom нет (поиск `static_cast<AutoEntryScript*>`,
+  `static_cast<AutoJSAPI*>`). Исправление: отдельный тип `eDirectEntryScript` (ScriptSettings.h), который
+  `IsEntryCandidate()` считает entry и `IsIncumbentCandidate()` — incumbent; `GetWebIDLCallerPrincipal` проверяет
+  `IsAutoEntryScript()` (тип `eEntryScript`) перед приведением. Для прямого входа принципал — null: Gecko ставит
+  `mWebIDLCallerPrincipal` только для JS-implemented WebIDL (`aIsJSImplementedWebIDL`, CallbackObject.cpp:337-341),
+  а прямой вход для них не используется (`v8DirectArguments` возвращает None для JS-implemented).
+- `IsJSAPIActive()` (ScriptSettings.cpp:259-262) при прямом входе истинно (запись не NoJSAPI). Вызывающие (поиск по
+  dom/, js/, xpcom/): `nsContentUtils::GetCurrentJSContext` (nsContentUtils.cpp:8087-8093) — берёт
+  `danger::GetJSContext()`; `AutoJSContext::AutoJSContext` (ScriptSettings.cpp:632-643) — то же, иначе свой
+  `AutoJSAPI`; `WrapperFactory::Rewrap` (WrapperFactory.cpp:454) — только assert. Приведения `Top()` к
+  `AutoJSAPI` ни у кого нет; прямой вход ставит тот же JSContext с realm колбэка, так что семантика совпадает.
+- Пользовательский `Proxy` как исключение в eRethrowContentExceptions: не обёртка шима (`js::IsWrapper` ложно), идёт
+  в `GetCreationContext`. В V8 creation context — native context мета-карты карты объекта
+  (`JSReceiver::GetCreationContext`, src/objects/js-objects-inl.h:1136-1144; API — api.cc:5606-5619). Карты прокси
+  (`proxy_map`, `proxy_callable_map`) создаются для каждого native context (src/init/bootstrapper.cc:1229, 1235),
+  поэтому для `new Proxy(...)` возвращается контекст realm'а, где прокси создан, а не Nothing. Это совпадает с Gecko:
+  `UncheckedUnwrap` возвращает сам прокси, сравнивается realm прокси.
+- Шаг (C) `callback-entry-global-cell`, разбор по коду. Что вход читает из `JSObject*` глобала:
+  `xpc::WindowGlobalOrNull` (XPCJSRuntime.cpp:632-637) -> `WindowOrNull` -> `UNWRAP_NON_WRAPPER_OBJECT(Window, ...)`
+  (натив окна из слота глобала); `xpc::NativeGlobal` (WrapperFactory.cpp:667-694) — натив из слота 0 и QI к
+  `nsIGlobalObject`; `nsIGlobalObject::IsScriptForbidden` (nsIGlobalObject.cpp:54-71) ->
+  `Scriptability::AllowedIfExists` (XPCJSRuntime.cpp:518-521) -> `RealmPrivate::Get(JS::GetObjectRealmOrNull(obj))` —
+  realm-данные. Всё выводится из realm: `nsIGlobalObject` глобала realm'а кэшируется в структуре realm шима при
+  первом запросе (один `NativeGlobal` на realm, потом без ячейки), окно — `nsIGlobalObject::GetAsInnerWindow()`,
+  scriptability — `RealmPrivate::Get(JS::Realm*)` (xpcprivate.h:2649-2653, `JS::GetRealmPrivate`). Новые перегрузки
+  `GetActiveGlobalObjectForCall`/`CheckBeforeExecution` от `JS::Realm*` и `nsIGlobalObject*` вместо `JSObject*`.
+- Возврат объектов (`return-reflector-cell` 1780): `DirectReflectorToV8` берёт `nsWrapperCache::GetWrapper()`
+  (`JSObject*` = ячейка) и якорь из её хвоста. Без ячейки `nsWrapperCache` должен хранить сам якорь/V8-handle вместо
+  `JSObject*` — это и есть шаг ленивой ячейки (Wrap/WrapObject без `JSObject*`); маркер остаётся до него.
+- Стоимость `DirectHandleSet` (критик, perf): узел global handle на каждый Fast*-колбэк в каждом вызове с
+  колбэк-аргументом (addEventListener, forEach, then, rAF, setTimeout), даже если колбэк не вызывается; а при
+  сохранении колбэка (`CallbackObject(CallbackObject*)` -> `Init(aCallbackObject->mCallback, ...)`,
+  CallbackObject.h:395) handle не переносится, и первый вызов делает ленивое `ToV8`. Форма: `DirectHandle` хранит
+  либо `v8::Local` (Fast*-колбэк стековый и живёт внутри HandleScope вызова привязки — V8 открывает его на время
+  FunctionCallback), либо слабый `v8::Global` (владеющий колбэк); при создании владеющего колбэка из другого
+  handle копируется (`DirectHandleCopy`: Local -> новый Global, Global -> новый Global), без `ToV8`. Делается вместе с
+  шагом глобала входа.
+- Падение отчёта об исключении колбэка (0xc0000005, `UnwrapFrame` VgeJsSavedFrames.cpp:191), причина по коду.
+  `JS::ErrorReportBuilder::populateUncaughtExceptionReportUTF8VA` шима (scripts/VgeJsErrors.cpp:1319-1333) находил
+  кадр через `GetFirstSubsumedSavedFrame` с принципалами realm'а, но затем звал `JS::GetSavedFrameSource/Line/SourceId/
+  Column(cx, nullptr, frame, ...)`. `UnwrapFrame` -> `FirstSubsumed` -> `Subsumes` -> security callback
+  `nsScriptSecurityManager::JSPrincipalsSubsume(nullptr, ...)` -> `nsJSPrincipals::get(first)->Subsumes(...)`
+  (caps/nsScriptSecurityManager.cpp:579-582) — разыменование null. SpiderMonkey в этом месте передаёт
+  `cx->realm()->principals()` (js/src/vm/ErrorObject.cpp:1844-1846). Ошибка шима была скрыта: старый путь колбэка
+  клал исключение через `cx->setPending(Local)` без стека, `stack == nullptr`, ветка с кадром не выполнялась. Новый
+  путь (`ReportPending` прикрепляет стек) довёл до неё. Исправлено в шиме: все четыре вызова получают принципалы
+  realm'а, без принципалов ветка с кадром не выполняется.
+- Отчёт колбэка идёт тем же порядком, что `AutoJSAPI::ReportException`: `ReportPending` (ErrorInfo и стек) ->
+  `StealPendingExceptionStack` -> `ErrorReportBuilder` (маркер `callback-exception-jsapi`).
+- Сделано (C): глобал входа по realm. `nsIGlobalObject` глобала кэшируется в `Realm::nativeGlobal` шима при первом
+  входе (`xpc::NativeGlobal` от глобала один раз на realm, счётчик `callback-entry-global-cache-fill`); время жизни
+  безопасно — `CreateGlobal` держит натив (`NS_ADDREF`, BindingUtils.h:3118-3120), глобал живёт столько же, сколько
+  realm. Окно — `nsIGlobalObject::GetAsInnerWindow()` + `HasActiveDocument()`; scriptability —
+  `nsIGlobalObject::IsScriptForbiddenInRealm` -> `xpc::Scriptability::AllowedIfExistsInRealm` ->
+  `RealmPrivate::Get(JS::Realm*)`; `HasJSGlobal()`. Тексты ошибок те же, что в `GetActiveGlobalObjectForCall` и
+  `CheckBeforeExecution`. Маркер `callback-entry-global-cell` снят вместе с этим кодом.
+- Сделано: `DirectHandle` хранит `v8::Local` у Fast-колбэка (стековый, внутри HandleScope вызова привязки) и слабый
+  `v8::Global` у владеющего. Fast-колбэк создаётся через `new` и может пережить вызов: `RootedCallback` в деструкторе
+  зовёт `FinishSlowJSInitIfMoreThanOneOwner` (CallbackObject.cpp:98-120), и при `mRefCnt > 1` там же
+  `DirectHandlePromote` переводит Local в Global; при одном владельце ссылки чистятся. `CallbackObject(CallbackObject*)`
+  копирует handle (`DirectHandleCopy`). Узел global handle создаётся только для сохранённых колбэков.
+- Кэш `Realm::nativeGlobal`: заполняется во входе (`CallSetup(DirectEntry)`) значением `xpc::NativeGlobal(глобал)` —
+  тот же путь, что у Gecko (WrapperFactory.cpp:667-694: окно, SandboxPrivate, WorkerGlobalScope через слот 0 и QI).
+  Очищается там, где натив отпускается: финализатор класса глобала (`RunClassFinalizer`, VgeJsRuntime.cpp, для
+  `JSCLASS_IS_GLOBAL`) и смерть контекста realm'а (`RealmContextDied`). Вход в realm требует живого вызываемого
+  (`mCallback` держит функцию, функция — свой контекст и глобал), поэтому между финализацией глобала и
+  уничтожением realm'а вход невозможен; очистка закрывает и этот промежуток.
+- `IsScriptForbiddenInRealm` не имеет ветки `aIsJSImplementedWebIDL` (у Gecko для JS-implemented — всегда разрешено):
+  допущение, что прямой вход не используется для JS-implemented WebIDL (`v8DirectArguments` -> None для них).
+- Поправка к истории: сообщение коммита 63160cb4b2 ошибочно указывает исправление принципалов в отчёте
+  uncaught-исключения; это исправление вошло в 7959731b79.
+- Порядок работы (после замечаний критика): коммитируемые файлы не правятся до коммита проверенного состояния, и
+  своя работа не откатывается; ожидание сборки — только уведомление фоновой задачи о завершении процесса.
+
+### Замер памяти до ленивой ячейки (коммит 36547940cf)
+
+`tools/memsample.py` (perf-слот, хост со страницей, через 12 с `PrivateMemorySize64`/`WorkingSet64` своего процесса
+по PID, три прогона, медиана). `test/memory-dom.html`: 20000 элементов, у каждого удерживаются элемент, `firstChild`,
+`childNodes`, `classList`, `style`, `attributes`, `dataset` — 140000 рефлекторов. `test/memory-empty.html` — та же
+разметка без нагрузки.
+
+| страница | private, МБ | working set, МБ |
+|---|---|---|
+| memory-empty | 140.6 | 97.4 |
+| memory-dom | 262.0 | 155.9 |
+| разница | 121.4 | 58.5 |
+
+Разница включает натив Gecko (элементы, текстовые узлы, атрибуты, стили), объекты V8, ячейки шима и якоря. После
+ленивой ячейки сравнивается та же разница на тех же страницах.
+
+### Ленивая ячейка (A, return-reflector-cell 1780): план до кода
+
+Цель: DOM-рефлектор создаётся как объект V8 + якорь без ячейки; ячейка (`JSObject*`) создаётся только когда её
+просит JSAPI-код Gecko. Нативный путь привязок ячейку не трогает.
+
+1. Хранение в `nsWrapperCache` (dom/base/nsWrapperCache.h:395 `JSObject* mWrapper`). В поле — либо ячейка, либо
+   помеченный указатель на якорь (`Anchor*` с битом 0x2; ячейки выровнены на 8, бит 0x1 уже занят значением-маркером
+   «мёртвый», nsWrapperCache.h:331-334). Читатели и что они получают:
+   - `GetWrapperPreserveColor`/`GetWrapper` (nsWrapperCacheInlines.h:12-31) — помеченный якорь -> материализация
+     ячейки (`vge::jsapi::MaterializeReflectorCell(Anchor*)`: `AllocObjectCell` + привязка к тому же объекту V8 +
+     хвост `anchor`), поле перезаписывается ячейкой. Вызывается вне GC (геттеры не зовут из трассировки).
+   - `GetWrapperMaybeDead` (:128, inline) — зовётся и из трассировки/CC; без материализации: возвращает ячейку, если
+     она есть, иначе — новый метод `GetWrapperOrAnchor`; все вызывающие `GetWrapperMaybeDead` (поиск по дереву)
+     разбираются поимённо: GC/CC-пути берут якорь, остальные — `GetWrapperPreserveColor`.
+   - `TraceWrapper(TraceCallbacks)` (:235-240) и `TraceWrapper(JSTracer*)` (:323-327) — помеченный якорь: ребро к
+     объекту V8 через `TraceCallbacks::Trace(vge::jsapi::DirectHandle*)`-подобную перегрузку для якоря
+     (`JsGcTracer` -> `GrayRootMarker::Mark(anchor->Wrapper())`; CC — ребро к якорю как к GC-вещи шима).
+   - `UpdateWrapper` (:181-191), `ClearWrapper(JSObject*)` (:166-170) — moving GC шима не двигает ячейки; при метке
+     сравнение по якорю.
+   - `SetWrapperJSObject`, `ClearWrapperOnWrapFailure` — запись якоря или ячейки.
+2. Создание рефлектора без ячейки. Сгенерированный `Wrap` (`CGWrapWithCacheMethod`) сейчас: прототип
+   `GetProtoObjectHandle` (ячейка прототипа), `BindingJSObjectCreator` (ячейка + объект V8), `SetReflectorNative`,
+   `SetWrapper(JSObject*)`. Новый путь для классов без expando/unforgeable/слотов кэша: объект V8 из шаблона класса
+   шима, прототип — объект V8 прототипа (кэш прототипов шима по realm и proto id), якорь + поля 0/1, кэш получает
+   помеченный якорь. Интерфейсы с unforgeable-членами, слотами `[Cached]/[StoreInSlot]`, прокси — пока через ячейку
+   (маркер на каждый такой класс).
+3. `WrapObject` (621 переопределение; 29 длиннее `return`, 4 трогают результат — раздел «2c: создание рефлектора и
+   WrapObject» выше). Сигнатура не меняется: `JSObject* WrapObject(JSContext*, JS::Handle<JSObject*>)` возвращает
+   ячейку для JSAPI-вызывающих. Нативный путь привязок (`DirectNewReflectorToV8`/`DirectReflectorToV8`) зовёт новый
+   `DirectWrap(native)` -> сгенерированный `WrapDirect` того же класса, который не возвращает `JSObject*`. Четыре
+   места, трогающие результат: `nsINode::WrapObject` (ChromeOnlyAccess через глобал объекта — по realm из V8),
+   `Worker`/`ChromeWorker::WrapObject` (`TryPreserveWrapper` — по якорю), `nsFrameLoader` (только возврат).
+4. `DirectReflectorToV8` после этого: `GetWrapperOrAnchor` -> якорь -> `anchor->Wrapper()` (TracedReference) ->
+   объект V8, без `JS::GetCompartment(ячейка)`. Compartment/realm — по creation context объекта V8
+   (`RealmOfV8Context`), сравнение с текущим realm; разные compartment'ы -> существующий путь обёрток (ячейка,
+   `JS_WrapObject`, маркер).
+5. Финализация без ячейки. Финализатор DOM-класса принимает `JSObject*` и читает натив из слота
+   (`UnwrapPossiblyNotInitializedDOMObject`). Для якоря без ячейки — новый хук `DOMJSClass::mFinalizeNative(void*
+   native)` (сгенерированный: `ClearWrapper` + отложенный `Release`), вызывается из `Anchor::PreFinalize`/`~Anchor`
+   вместо `RunClassFinalizer(cell)`.
+6. Память: без ячейки у рефлектора нет заголовка ячейки и хвоста (около 64 байт), регистрации в `objectCells` и
+   `Global`-handle ячейки. Проверка: число ячеек и байты на тех же страницах до и после (memreport шима).
+
+Поправки после проверки критика (до кода):
+
+7. Без «пока» для слотов: п.2 включает классы со слотами `[Cached]/[StoreInSlot]/[SameObject]` (Node.childNodes,
+   Element.attributes/classList/dataset/style — самые массовые). Слоты — адресуемый массив `JS::Value` у якоря
+   (cppgc `AdditionalBytes`; адрес в чанке нужен только ячейке, не слотам — 2b-2 уже держал массив отдельно от
+   ячейки). Нативный путь читает слоты из якоря; материализованная ячейка ставит `slots` (`words[0]`) на этот же
+   массив, и встроенные `reservedSlotRef` (js/public/shadow/Object.h) работают без копирования. Unforgeable-свойства —
+   собственные свойства объекта V8 (ячейка им не нужна). Прокси — поля и перехватчики уже нативные; expando — private
+   на объекте V8. Ячейка остаётся только по требованию JSAPI-кода.
+8. Серость и чёрность без ячейки (главное). Gecko спрашивает серость через `JS::ObjectIsMarkedGray(GetWrapper*)` —
+   биты метки в чанке по адресу ячейки (js/public/HeapAPI.h:693-725, 839-851). Центральный вызов —
+   `nsWrapperCache::HasKnownLiveWrapper` (nsWrapperCacheInlines.h:33-41), его зовут CanSkip/forget-skippable по всему
+   дереву; `GetWrapperPreserveColor`/`HasKnownLiveWrapper` встречаются в 40 файлах dom/, xpcom/, js/xpconnect, layout,
+   `GetWrapperMaybeDead` — 17 вызовов. Материализация в этих путях недопустима (CC обходит все кэши вне GC).
+   Решение: бит серости живёт в якоре. Сейчас серые якоря собираются в `Anchor::TraceGray` -> буферы
+   (`TakeGrayAnchors`, VgeJsRuntime.cpp:681-690), а `GrayMarkingFinished` (gc/VgeJsHeapGraph.cpp:722-736) переводит
+   каждый якорь в его ячейку и пишет бит в метку ячейки. Для якоря без ячейки запись в результате несёт сам якорь, и
+   применение (`GrayApplyTask`) ставит бит в поле якоря (эпоха сборки + флаг). nsWrapperCache получает
+   `IsWrapperMarkedGray()`/`HasKnownLiveWrapper()` с веткой по тегу: ячейка — как сейчас, якорь — бит якоря; все 40
+   файлов переводятся с `JS::ObjectIsMarkedGray(GetWrapperPreserveColor())` на этот метод (список вызывающих —
+   приложение к шагу, по одному с адресом). `ExposeObjectToActiveJS`/снятие серости (`MarkWrapperLive`,
+   nsWrapperCacheInlines.h:64-68, через `GetWrapper`) для якоря — сброс бита якоря и отметка объекта V8 через уже
+   существующий путь чёрного якоря (`rootedAnchors`), без материализации.
+10. Снятие серости транзитивно (как `UnmarkGrayGCThingRecursively` SpiderMonkey). В шиме:
+    `JS::UnmarkGrayGCThingRecursively` (gc/VgeJsHeapGraph.cpp:942-956) -> `UnmarkGrayTracer` (:910-940): чернит ячейку
+    и обходит детей через `TraceCellChildren` (gc/VgeJsTracing.cpp:281-306) — собственные слоты ячейки и рёбра
+    графа V8 из результата серой разметки (`GcState::jsEdges`, ключ — ячейка). Якорь без ячейки входит в этот обход
+    как узел: ключ графа обобщается с `js::gc::Cell*` до узла «ячейка или якорь» (рёбра из `BuildGrayResult` строятся
+    по адресам объектов V8, у якоря адрес есть — `aResult.AddressOf(anchor->Wrapper())`, :725); снятие серости у
+    якоря чернит бит якоря и идёт по его рёбрам (объекты V8 из полей/слотов якоря, другие якоря, ячейки) тем же
+    стеком. `EnsureGrayBits` перед обходом — как сейчас (:946-951).
+11. Эпоха бита серости. Метки ячеек сбрасываются в `InvalidateGrayBits` (gc/VgeJsHeapGraph.cpp:788-810): каждая
+    окрашенная ячейка из `coloredCells` -> `ClearColor`, `grayBitsValid = false`; окраска — `Color` (:181-191) в
+    `EnsureGrayBits` (:611-625) по результату сборки. Для якорей — тот же жизненный цикл: окрашенные якоря
+    заносятся в `coloredAnchors` рядом с `coloredCells`, `InvalidateGrayBits` сбрасывает их биты, `EnsureGrayBits`
+    ставит. Отдельная эпоха не нужна: бит действителен, пока `grayBitsValid`; запрос серости якоря при
+    `!grayBitsValid` отвечает «не серый», как `CellIsMarkedGrayIfKnown` (:972-984) для ячеек.
+9. Прямые обращения к `mWrapper` (тег 0x2 не должен уйти в GC как ячейка): nsWrapperCache.h:128 (`GetWrapperMaybeDead`),
+   :167 (`ClearWrapper(obj)`), :184-190 (`UpdateWrapper`, post-barrier), :236 (`TraceWrapper(TraceCallbacks)`), :324-325
+   (`js::UnsafeTraceManuallyBarrieredEdge(&mWrapper)`), :331-334 (метка «мёртвый»), nsWrapperCache.cpp:28-29, 38-39, 48,
+   73 (`SetWrapperJSObject`, барьеры, nursery), :89-118 (поиск ребра в CC-отладке), nsWrapperCacheInlines.h:21. Каждое
+   ветвится по тегу: GC-трассировка и барьеры — только для ячейки; для якоря — ребро через перегрузку трассировки якоря
+   (п.1), барьеры не нужны (шим не двигает ячейки, nursery у якоря нет).
+- `DirectHandle` не копируется и не перемещается (`= delete`): traced-узел V8 имеет одного владельца. Новый колбэк из
+  другого (CallbackObject.h:395, `Init(aCallbackObject->mCallback, ...)`) создаёт свой handle через `InitNoHold`, а не
+  копирует чужой.
+- Записи `mCallback` — только две, обе в CallbackObject.h: `InitNoHold` (:185-203) и `ClearJSReferences` (:178-183);
+  `Reset`, `ClearJSObjects`, `FinishSlowJSInitIfMoreThanOneOwner` (CallbackObject.cpp:98-120) и `JSObjectsDropper`
+  проходят через `ClearJSReferences`. Handle пишется в `InitNoHold` (`DirectHandleSetObject`) и чистится в
+  `ClearJSReferences` и в деструкторе `CallbackObjectBase` (повторная очистка пустого handle безвредна).
+- Реализации `TraceCallbacks` (поиск `public TraceCallbacks` по dom/, xpcom/, js/xpconnect), решение по каждой:
+  `JsGcTracer` (CycleCollectedJSRuntime.cpp:1403) — `DirectHandleTrace` -> `GrayRootMarker::Mark(traced)` (иначе V8
+  освободит узел); `ClearJSHolder` (:1675) — `DirectHandleClear` (держатель обнуляет все свои GC-ссылки);
+  `CheckZoneTracer` (:1452, debug-проверка зон) — ничего: у V8-handle нет зоны JSAPI, то же значение проверяется через
+  `mCallback`; `TraceCallbackFunc` (nsCycleCollectionParticipant.h:169: CC `NoteJSChild`, проверки серости) — ничего,
+  пока то же значение — CC-ребро через `mCallback`; `SnowWhiteKiller` (nsCycleCollector.cpp:2632, кладёт JS-объекты
+  удаляемого держателя в purple buffer) — ничего, объект попадает туда через `mCallback`; `DummyCallbacks`
+  (dom/promise/gtest) — тест, ничего. Отсутствие ребра в CC/SnowWhite/CheckZone верно только пока `mCallback` есть;
+  на шаге ленивой ячейки эти три реализации получают перегрузку.
+- Исключение при rethrow. `ErrorResult` хранит JS-исключение как `JS::Value` в `mExtra.mJSException` с
+  `AddRawValueRoot`/`RemoveRawValueRoot` (ErrorResult.h, BindingUtils.cpp ThrowJSException/`ThrowDirect`). V8-значение
+  туда без преобразования не кладётся. Новый вариант состояния `eV8Exception`: `mExtra.mV8Exception` — указатель на
+  `v8::Global<v8::Value>` (выделяется при броске, освобождается в `ClearUnionData`/`SetPendingException`);
+  `MaybeSetPendingException` при этом варианте бросает прямо в изолят (`isolate->ThrowException`), без `cx->setPending`;
+  `StealJSException`/`IsJSException` для JSAPI-потребителей конвертируют один раз на этой границе, и такая конверсия
+  помечается маркером. До этой правки — `ValueFromV8` под маркером `callback-exception-jsapi`.
+
+### Ленивая ячейка: схема по коду (2026-11-21), этапы
+
+Прочитано перед кодом: `NewObjectCell` (jsapi/VgeJsValues.cpp:111-167), `Anchor` (VgeJsInternal.h:330-353,
+VgeJsRuntime.cpp:711-830), серая разметка (gc/VgeJsHeapGraph.cpp:181-196, 429-591, 612-810, 910-978),
+`nsWrapperCache` (dom/base/nsWrapperCache.h:84-400, nsWrapperCache.cpp:24-140, nsWrapperCacheInlines.h),
+реализации `TraceCallbacks::Trace(nsWrapperCache*)` (CycleCollectedJSRuntime.cpp:1417, 1511, 1691,
+nsCycleCollectorTraceJSHelpers.cpp:55), читатели: `GetWrapperMaybeDead` 17, `GetWrapperPreserveColor` 69,
+`HasKnownLiveWrapper` 53 места; `directThis` в сгенерированном пути вызова (Codegen.py 12947-26312).
+
+Найденное в коде, чего не было в плане:
+- Значения слотов `[Cached]/[StoreInSlot]/[SameObject]` — `JS::Value`, значит рефлектор, положенный в слот
+  (childNodes, classList, style, attributes, dataset), требует ячейку. Без переноса кэша слотов в значения V8
+  ленивыми остаются только рефлекторы, которые в слоты не попадают. Перенос кэша — этап 5.
+- Путь вызова использует ячейку `this` (`directThis`): `DirectSameRealm`, `DirectNewReflectorToV8` (родитель),
+  `ToV8(cx, directThis)`, `DirectCollectionTable` (слоты), `SetUseCounter`, `GlobalObject`, `unwrappedObj`.
+  Каждое место переводится на якорь/объект V8 — этап 4.
+- `WrapObject` виртуален (621 переопределение), динамический класс выбирает он. Создание без ячейки идёт через
+  него же: `JSContext::directWrapCache` = кэш, для которого просят прямое создание; сгенерированный `Wrap`
+  сравнивает свой `aCache` с ним (точный ключ, вложенные обёртки родителей его не видят) и создаёт якорь без ячейки.
+  Три переопределения используют результат `Wrap`: `nsINode::WrapObject` (ChromeOnlyAccess), `Worker`/
+  `ChromeWorker::WrapObject` (`TryPreserveWrapper`) — переводятся на кэш. `FindAssociatedGlobal` для родителя
+  берёт глобал по realm якоря, без ячейки родителя.
+- CC строит граф по `JS::GCCellPtr`; встроенные проверки серости читают биты чанка по адресу. Якорь вне чанка
+  узлом CC быть не может. Поэтому: живые (не серые) рефлекторы CC пропускает по биту якоря (`HasKnownLiveWrapper`,
+  `TraceCallbackFunc::Trace(nsWrapperCache*)` не сообщает чёрных детей — все его потребители смотрят только серые);
+  серый якорь, до которого дошёл CC, материализуется с цветом якоря (это кандидаты в мусор). Счётчик
+  `materialize-cell` по причине показывает каждое место.
+
+Этапы (каждый — часть итоговой системы):
+1. Якорь владеет слотами (`cppgc::AdditionalBytes`, `JS::Value` массив), формой и необязательной ячейкой;
+   ячейка — спутник якоря (`words[0]` -> слоты якоря, `tail.anchor`). `nsWrapperCache::mWrapper` для якорных
+   рефлекторов (DOM-класс, не прокси, не глобал, без trace-хука) хранит `Anchor* | 0x2`; все читатели ветвятся.
+   Ячейка на этом этапе ещё создаётся сразу — проверяются все пути тега.
+2. Бит серости в якоре и узел графа «ячейка или якорь» (`GrayNode`) в `BuildGrayResult`, `jsEdges`,
+   `UnmarkGray`; `coloredAnchors` в `InvalidateGrayBits`/`EnsureGrayBits`.
+3. Создание без ячейки: `Wrap` по `directWrapCache`, финализатор натива без ячейки
+   (`DOMJSClass::mFinalizeNative` из `Anchor::PreFinalize`), unforgeable-свойства копируются в V8.
+4. Путь вызова без ячейки `this` (все места `directThis`).
+5. Кэш слотов как значения V8 у якоря; прокси без ячейки.
+Замер памяти до/после: байты private/working set процесса, V8 used heap, cppgc heap, пулы ячеек шима, число
+ячеек и якорей; страница закрывает себя после замера; второй сценарий с обращениями JSAPI-кода Gecko.
+
+Поправки после проверки критика (этап 1):
+- Замер «до» по новой схеме не снят: бинарник 884fc332c1 перезаписан сборкой этапа 1. Сравнение с базой — только
+  старым методом memsample.py (12 с, без GC). Разбивка (V8, cppgc, пулы шима) появляется в сборке этапа 2
+  (`vgeMemoryReport()` под env, страница: построение -> `gc()` -> отчёт в файл -> закрытие; ожидание — выход
+  процесса) и снимается «до ленивости» на бинарнике этапа 2 до первой правки этапа 3.
+- Трассировка обёртки без ячейки входит в этап 3 вместе с созданием без ячейки. `nsWrapperCache::TraceWrapper`
+  зовут держатели `HoldJSObjects`/`PreserveWrapper`, их трассирует серый корневой трассировщик
+  (`CycleCollectedJSRuntime::TraceAllNativeGrayRoots` -> `CellGrayMarkingClient::MarkGrayRoots`,
+  gc/VgeJsHeapGraph.cpp:659 -> `GrayRootTracer::onChild` :213). `TraceAnchorEdge` — диспетчер по трассировщику,
+  который его вызвал, как `onChild`: серый корневой -> `GrayRootMarker::Mark(anchor->Wrapper())`; чёрный
+  (`RootMarker`) -> чёрная отметка объекта якоря; трассировщики CC/unmark-gray/сборщики графа -> узел якоря
+  (материализация серого для CC). Сохранённая обёртка чёрным корнем не становится: иначе CC не соберёт циклы
+  узел <-> слушатель <-> expando. `Anchor::TraceGray` трассирует
+  `Slots()` якоря напрямую (с ячейкой и без); хуки класса не нужны — формы с trace-хуком не якорные.
+- Материализация во время построения графа CC (`nsCycleCollector::MarkRoots`, xpcom/base/nsCycleCollector.cpp:2899,
+  `ScanRoots` :3179 — `JS::AutoAssertNoGC`) не выделяет ничего в куче V8: ячейка из пула шима, поле 2 через
+  `SetAlignedPointerInInternalField`, без `SetPrivate`/`External`. Это инвариант материализации.
+  ПОПРАВКА (неверно, найдено критиком): `SetAlignedPointerInInternalField` с ненулевым указателем выделяет
+  cppgc-объект `EmbedderDataSlotWrapper` в управляемой куче (src/objects/embedder-data-slot-inl.h:215-221), где
+  выделение может запустить GC. В форме без внутренних полей материализация в объект V8 не пишет вообще: ячейка
+  ссылается на якорь (`anchorWord` / `slots − 1`), якорь — на ячейку (`mCell`).
+- Вызывающие `GetWrapperMaybeDead` (17) и решение на этапе 3, когда ячейки может не быть:
+  - dom/base/AbstractRange.cpp:213 — проверка «есть ли обёртка»: новый `HasWrapperMaybeDead()` (якорь или ячейка).
+  - dom/base/nsGlobalWindowOuter.cpp:1474, :2937, nsGlobalWindowOuter.h:1135, dom/bindings/SimpleGlobalObject.h:94
+    — глобалы и прокси окна, не якорные формы (`anchorSlots` исключает глобалы и прокси): без изменений.
+  - dom/base/nsWrapperCacheInlines.h:13 — `GetWrapperPreserveColor`, уже ветвится по тегу.
+  - dom/bindings/BindingUtils.h:1646-1647 — assert в финализаторе ячейки: при финализации кэш уже переведён на
+    ячейку (`ReplaceAnchorWithCell`), без изменений.
+  - dom/canvas/CanvasRenderingContext2D.cpp:2145, :2153, dom/canvas/ImageBitmap.cpp:2042,
+    dom/canvas/OffscreenCanvasRenderingContext2D.cpp:85, :93 — учёт внешней памяти; `JS::Add/RemoveAssociatedMemory`
+    шима (gc/VgeJsRuntimeMisc.cpp:201-226) объект не читает, учёт на весь изолят. Правка: условие
+    `if (HasWrapperMaybeDead())` вместо проверки указателя, и вызов `JS::Add/RemoveAssociatedMemory` с объектом,
+    который шим не читает, заменяется новой функцией шима без объекта (её ещё нет, добавляется на этапе 3); то же
+    в сгенерированном `Wrap` без ячейки и в финализаторе, чтобы Add и Remove шли одним путём.
+- Инвариант «материализация не выделяет в куче V8» проверяется в релизе: под `VGE_BINDING_STATS` счётчик
+  выделений V8 при `noGcDepth > 0` (`AutoAssertNoGC` шима, gc/VgeJsGcState.cpp:142 — только MOZ_ASSERT).
+  - xpcom/base/CycleCollectedJSRuntime.cpp:1823, :1849-1850 — обёртки в nursery; у шима nursery нет, якорь сюда не
+    попадает (`SetWrapperJSObject` регистрирует только `IsNurseryWrapper(ячейка)`): без изменений.
+- `DOMJSClass::mNativeWrapperCache` рядом с `mWrapperCacheGetter`: существующий геттер принимает `JSObject*` и
+  есть только у классов `wantsGetWrapperCache` (не-nsISupports, Codegen.py:643-648); префинализатору якоря нужен
+  кэш по указателю натива для любого класса с wrapper cache, без QI внутри атомарной паузы.
+- `Anchor::TraceSlotValue` (объявление без определения и вызовов) удаляется; `AnchorCellOn` получает
+  `MOZ_RELEASE_ASSERT(!aCell->shape->anchorSlots)`.
+- Копия слотов в `ReleaseSlots` (malloc на смерть в атомарной паузе) убирается в следующем этапе — условие
+  приёмки этапа: финализатор класса из `Anchor::PreFinalize`, ячейка умирает вместе с якорем.
+
+### Выбор формы: компактная ячейка + ленивость с якорем как узлом CC (принято критиком)
+
+- Узел CC сегодня — `JS::GCCellPtr`: цвет из битов чанка (`GCThingIsGrayCCThing` nsCycleCollector.cpp:2017,
+  :2427 -> js/public/HeapAPI.h:844-855, :667-710), вид без свободного встроенного кода (js/public/TraceKind.h:44-54,
+  HeapAPI.h:532-538), зона из чанка (`MergeZone` -> HeapAPI.h:675-681), обход `TraverseGCThing`
+  (CycleCollectedJSRuntime.cpp:1063-1089: `JS::GetClass`, слот натива).
+- Две части одной системы. (1) Компактная ячейка якорного рефлектора: `{Shape*, slots}` в чанке шима, без
+  `CellTail` и без `objectCells`; материализованная ячейка в итоговой системе всегда такая. (2) Ленивость: якорь —
+  третий вид узла CC (`NoteAnchorChild`, участник якоря: цвет из бита якоря, зона из realm, дети — слоты, рёбра V8,
+  натив), `JS::CallbackTracer::onAnchor` (умолчание — материализация с причиной; список трассировщиков на умолчании
+  с причиной у каждого), WeakMap-ключи/значения-якоря, purple buffer для якоря, `UnmarkGray` по узлу «ячейка или
+  якорь», зона якоря в `HoldJSObjects`. Байты на рефлектор: сейчас ячейка 64 + 8 (`objectCells`); компактная —
+  16 (или 24 со словом 2 = `Anchor*`); ленивая — 0 до касания JSAPI.
+- Приёмка ленивости — числа: `materialize-cell` по причинам на двух сценариях (только DOM; DOM + getComputedStyle,
+  обход, события, `gc()`, CC) и байты на рефлектор. Число второго сценария снимается до первой правки ленивости.
+- Слово 2 или арифметика: раскладка `AdditionalBytes` — реализация шаблона (cppgc/allocation.h:296-300), не
+  контракт; при 16 байтах — `MOZ_RELEASE_ASSERT(Slots() == (char*)this + sizeof(Anchor))` при создании.
+- Инвариант смерти компактной ячейки: финализатор класса и освобождение ячейки — в `Anchor::PreFinalize`. Это
+  безопасно для CC, только если CC доделан до префинализаторов: `JSGC_BEGIN` -> `CycleCollectedJSRuntime`
+  (:2147) -> `nsCycleCollector_prepareForGarbageCollection` -> `FinishAnyCurrentCollection` (nsCycleCollector.cpp
+  :3809-3820) есть только в мажорном прологе шима (gc/VgeJsGcState.cpp:154-163); у `kGCTypeIncrementalMarking`
+  его нет (:146-152), инкрементальный CC живёт во время инкрементальной маркировки V8 до атомарной паузы, а
+  префинализаторы cppgc — в атомарной паузе после мажорного пролога.
+- Дефект шима (найден критиком): мажорный пролог (gc/VgeJsGcState.cpp:154-163) зовёт `InvalidateGrayBits`
+  (стирает цвета, `jsEdges`, `weakMapEntries`) до `JSGC_BEGIN`; доделка CC в `JSGC_BEGIN` читает уже стёртые
+  цвета — все JS-вещи «не серые», циклы раунда не собираются. Правка: `JSGC_BEGIN` (и доделка CC) до
+  `InvalidateGrayBits`, как в SpiderMonkey; проверить, что доделка CC в прологе не зовёт JS и не выделяет в V8.
+
+### Этап 1: проверка и память (старый метод)
+
+- 7 страниц совпадают с results/*-n.log (кроме строки с временем запуска), callback-check 40/40 совпадает с
+  results/cb-firefox.log, coercion-check совпадает с co-e. `callback-handle-lazy-fill` 31,
+  `callback-exception-report` 9, `callback-exception-adopt-pending` 1 — как до этапа (addEventListener ещё через
+  общий путь).
+- memsample.py (12 с, без GC): memory-dom private медиана 264.5 (3 прогона) и 265.0 (5 прогонов: 262.7-265.8),
+  working set 153.2-178.7 (разброс 25 МБ — working set этим методом не сравним); memory-empty 140.2 / 97.1.
+  Против базы 884fc332c1 (262.0) private +3 МБ. По коду: якорь вырос на 16 байт (`mShape` 8, `mSlotCount` +
+  `mSlotsReleased` 8), 140000 × 16 = 2.2 МБ; слоты перенесены из пула ячеек в выделение якоря без изменения
+  размера. В компактной ячейке эти поля уходят: форма — слово 0 ячейки, число слотов — `shape->reservedSlots`,
+  флага копии нет.
+
+### Компактная ячейка: разбор читателей хвоста и слова 2 (до кода)
+
+Форма: якорная ячейка (`shape->anchorSlots`) — 16 байт `{Shape*, slots}` в отдельном пуле чанков шима, без
+`CellTail`, без `objectCells`; `slots` = `Anchor::Slots()`, якорь = `slots - 1` с
+`MOZ_RELEASE_ASSERT(Slots() == (char*)this + sizeof(Anchor))` при создании. Слово 2 (`shadow::Object::_1`,
+js/public/shadow/Object.h) не читают ни встроенные функции JSAPI, ни шим (поиск `words[1]`/`words[2]` по jsapi —
+пусто), поэтому 16 байт, а не 24. Поля хвоста, нужные якорному объекту, — в якоре: `serial` (uint32),
+`wrapperKey`, `classFinalized` (биты). Условие приёмки: 0 выделений в `PreFinalize` (финализатор класса из
+`PreFinalize`, ячейка освобождается там же, копии слотов нет); `ReleaseSlots` и знание DOM переезжают из ядра шима
+в classes/VgeJsClasses.cpp.
+
+Прямые `tail()` (поиск `tail()` по vge/bedrock/jsapi) и решение:
+- classes/VgeJsClasses.cpp:823-836 `AnchorCellOn` — `MOZ_RELEASE_ASSERT(!anchorSlots)`: не касается.
+- classes/VgeJsClasses.cpp:1462-1466 `SetReflectorNative` — объект V8 через хвост -> общий помощник
+  «объект V8 ячейки» (компактная: `AnchorOfCompact(cell)->Wrapper()`).
+- classes/VgeJsRealms.cpp:305, :1229 `wrapperKey` (цель кросс-компартментной обёртки, может быть DOM) — бит в якоре.
+- classes/VgeJsRealms.cpp:677, :717-718; proxies/VgeJsProxies.cpp:1384-1393; proxies/VgeJsWrappers.cpp:59 —
+  глобал/прокси окна, не якорные формы: не касается.
+- gc/VgeJsHeapGraph.cpp:61-64 `IndexCells`, gc/VgeJsMemoryMetrics.cpp:166-174, VgeJsRuntime.cpp:173-177 (перепись)
+  — обход `objectCells`; добавляется обход `rt->anchors` (якорь -> `Wrapper()` и его ячейка).
+- gc/VgeJsTracing.cpp:625-670 `StableCellHasher<JSObject*>` (`serial`) — DOM-рефлектор бывает ключом карт Gecko:
+  `serial` в якоре.
+- VgeJsHeap.cpp:105 `FreeObjectCellMemory` (список свободных через хвост) — у компактных свой пул 16 байт,
+  список свободных через слово 0 свободной ячейки.
+- VgeJsHeap.cpp:201 `DynamicSlots` — компактная: всегда nullptr.
+- VgeJsHeap.cpp:216-217 (`objectCells`), VgeJsValues.cpp:115-119 (`kind`, `liveIndex`) — компактная мимо реестра,
+  создание отдельной веткой `NewObjectCell`.
+- VgeJsRuntime.cpp:84-94 (управляемые ячейки), VgeJsValues.cpp:223-224, :262 — только скриптовые объекты: не касается.
+- VgeJsRuntime.cpp:363-366 `classFinalized` — бит в якоре; :388-389, :758-773 (`FinalizeAnchoredCell`,
+  `PreFinalize`, `~Anchor`) — переписываются: финализатор и освобождение ячейки в `PreFinalize`.
+- VgeJsRuntime.cpp:865 `ReflectorAnchorOf` — компактная: `slots - 1`.
+- VgeJsValues.cpp:173, :179, :190 — привязка якоря / `ExistingObjectFromV8` (`anchor->Cell()`): ячейка остаётся
+  в `Anchor::mCell`, без изменений по смыслу.
+- VgeJsValues.cpp:236-246 `CellOfExternal` — якорные рефлекторы приватного ключа ячейки не имеют
+  (VgeJsValues.cpp:149-155 ставит его только неякорным, глобалам и прокси): не касается, с проверкой формы.
+- VgeJsValues.cpp:256 `PinCell` — компактная никогда не управляемая: ветка по форме, без записи.
+- VgeJsValues.cpp:271 `ToV8(JSObject*)`, VgeV8Direct.h:329 `DirectReflectorObject` — компактная: объект V8 якоря.
+
+Косвенные через `TailOf`/`LiveTail` (поиск по jsapi): classes/VgeJsClasses.cpp:673 (`SlotWriteBarrier`),
+gc/VgeJsGcState.cpp:29, :320, gc/VgeJsHeapGraph.cpp:211-213, :1085, gc/VgeJsTracing.cpp:196, :216, :430, :447,
+:461, :473, gc/VgeJsUbi.cpp:45, objects/VgeJsObjects.cpp:452, :461, proxies/VgeJsProxies.cpp:1492,
+VgeJsRuntime.cpp:42, :788. Им нужно одно из: флаги управляемой ячейки (`managed`/`marked` — у компактной нет),
+«есть ли объект V8» и сам объект или маркер (`CellHasV8`/`CellV8`/`MarkCellWith`). Решение: `TailOf` для
+компактной ячейки отдаёт nullptr, а `LiveTail` заменяется на `LiveRef {CellTail*, Anchor*}` с методами
+`HasV8()`/`V8()`/`Mark(marker)`; каждое место переводится поимённо.
+
+Поправка (критик): `TailOf` -> nullptr для компактной ячейки недопустим, потому что сегодня nullptr у этих мест
+значит «не вещь шима / мёртвая» — подмена тихо ломает живые рефлекторы. `TailOf` для объектов уходит целиком,
+все места переходят на `CellRef` (хвост или якорь), где у компактной ячейки «живая» = якорь не прошёл
+`PreFinalize` и `Wrapper()` не пуст. По местам — что потерялось бы и решение:
+- classes/VgeJsClasses.cpp:668-681 `SlotWriteBarrier` — запись рефлектора в слот при инкрементальной маркировке
+  без отметки: объект V8 соберётся при ссылке из просмотренного слота (use-after-free). Решение:
+  `v8::MarkTracedDuringMarking(anchor->Wrapper())`.
+- objects/VgeJsObjects.cpp:461 (барьер `JS::Heap`) и gc/VgeJsGcState.cpp:320 `MarkingBarrier` — то же: отметка
+  `anchor->Wrapper()`.
+- gc/VgeJsGcState.cpp:29 `WeakSweepTracer`, gc/VgeJsTracing.cpp:430 `TraceWeakEdge`, :447
+  `EdgeNeedsSweepUnbarrieredSlow` (его зовёт `GetWrapperPreserveColor`), :461/:473 `JS_UpdateWeakPointerAfterGC*`
+  — живой рефлектор считался бы мёртвым: слабые ссылки обнулены, кэш обёртки «пуст». Решение: живость по якорю.
+- VgeJsRuntime.cpp:42 `RootMarker` — корень не попал бы в `rootedAnchors`: чёрный корень собран. Решение:
+  `rootedAnchors.emplace_back(anchor)`, бит `rootedThisGC` в якоре.
+- VgeJsRuntime.cpp:788 `GrayWrapperSlotTracer`, gc/VgeJsHeapGraph.cpp:211-213 `GrayRootTracer` — серые рёбра и
+  корни без отметки: объект соберётся при живом держателе. Решение: `marker.Mark(anchor->Wrapper())`.
+- gc/VgeJsHeapGraph.cpp:1085 `IterateGrayObjects`, gc/VgeJsUbi.cpp:45 — пропуск живых в обходах: живость по якорю.
+- proxies/VgeJsProxies.cpp:1492, objects/VgeJsObjects.cpp:452 (`MarkManagedCell`) — только управляемые
+  скриптовые ячейки; компактная не управляемая: пропуск без потерь.
+
+Читатели `fixedSlots()`/`cellBytes` (поиск по jsapi) и решение:
+- buffers/VgeJsPromises.cpp:537, classes/VgeJsFunctions.cpp:40, :89, :118, :484 — задания промисов и функции, не
+  DOM-формы: не касается.
+- classes/VgeJsClasses.cpp:1195-1196 `JS_SetAllNonReservedSlotsToUndefined` — цикл до `shape->fixedSlots` = 0 у
+  якорных форм: не читает.
+- VgeJsHeap.cpp:204 `DynamicSlots` — ветка `anchorSlots` раньше (всегда nullptr у компактной).
+- VgeJsHeap.cpp:219, :223, VgeJsValues.cpp:113 (`cellBytes` для пула) — компактная: свой пул, `cellBytes` = 16,
+  без `sizeof(CellTail)` в смещении пула.
+- gc/VgeJsUbi.cpp:260 (размер узла = `sizeof(CellTail) + cellBytes`) — компактная: 16.
+- VgeJsValues.cpp:142-146 (заполнение фиксированных слотов) — ветка `anchorSlots` раньше.
+- Защита от чтения за 16 байтами: `ObjectCell::fixedSlots()` получает `MOZ_ASSERT(!shape->anchorSlots)`.
+
+Сравнение страниц — без сортировки: порядок строк (события, колбэки, микрозадачи) входит в проверку; из сравнения
+убирается только строка с временем запуска (`Crash Annotation ... t=`). То же для cbcheck против Firefox.
+
+### Инкрементальный GC: состояние, JSGC_BEGIN, доделка маркировки (план, найдено критиком)
+
+- Поправка к 09aebf210c: «as in SpiderMonkey» неверно. В SpiderMonkey JSGC_BEGIN идёт до среза и один раз за цикл
+  (js/src/gc/GC.cpp:5088 `AutoCallGCCallbacks` -> :5000 `maybeCallGCCallback(JSGC_BEGIN)`, :5005-5012 пропуск при
+  `isIncrementalGCInProgress()`, затем :5120 `gcstats::AutoGCSlice`).
+- Дефект: `JS::IsIncrementalGCInProgress` всегда false, `JS::FinishIncrementalGC` пуст (gc/VgeJsGc.cpp:458-468).
+  Gecko держит инвариант «CC и IGC не пересекаются»: nsJSEnvironment.cpp:943-953, :958, :1118-1125 (по
+  `sScheduler->InIncrementalGC()`, то есть слайс-колбэкам), nsCycleCollector.cpp:3576-3586 и :3666, :3937, :3957,
+  XPCJSRuntime.cpp:2608-2609, asserts CycleCollectedJSRuntime.cpp:1781, :1790, XPCWrappedJS.cpp:617. В шиме CC
+  строил граф во время инкрементальной маркировки V8.
+- V8 (прочитано): публичного API доведения маркировки нет; `Heap::FinalizeIncrementalMarkingAtomicallyIfRunning`
+  (src/heap/heap.cc:3794-3798) -> `CollectAllGarbage(current_gc_flags_, ...)`, флаги — от старта маркировки
+  (heap.cc:1881, режим memory reducer сохраняется). Остановка мажорной маркировки — только mark-compact.cc:2768
+  (атомарная пауза, далее эпилог с JSGC_END); minor-mark-sweep.cc:705 — младшая. Пролог `kGCTypeIncrementalMarking`
+  — только `StartMarkingMajor` (incremental-marking.cc:266), до настройки маркировки, GC разрешён.
+- План: форк V8 получает `v8::IsIncrementalMarking(Isolate*)` и `v8::FinishIncrementalMarking(Isolate*)`
+  (v8-gray-marking.h, рядом с `SetGrayMarkingClient`, src/heap/mark-compact.cc:7133; причина `kExternalFinalize`,
+  globals.h:1666). Шим: единый флаг `cycleOpen` для слайс-колбэков и `IsIncrementalGCInProgress`; JSGC_BEGIN — в
+  прологе `kGCTypeIncrementalMarking` до `OpenCycle`, в мажорном прологе — только если цикл не был открыт;
+  `FinishIncrementalGC` -> `v8::FinishIncrementalMarking` с `MOZ_RELEASE_ASSERT(!inV8Gc)`.
+- Выключение: CycleCollectedJSContext.cpp:92 `Shutdown` -> :114 `JS_DestroyContext`; `CycleCollectedJSRuntime::Shutdown`
+  (:919-939) GC-колбэк не снимает. Шим `JS_DestroyContext` (VgeJsRuntime.cpp:1229) первым действием доводит
+  открытый цикл через `v8::FinishIncrementalMarking` (штатный эпилог, JSGC_END), перед `isolate->Dispose()` (:1257)
+  — `MOZ_RELEASE_ASSERT(!cycleOpen)`. Как SpiderMonkey vm/Runtime.cpp:251 (gc при уничтожении доделывает цикл).
+- Учёт внешней памяти: защиту `inV8Gc` в `ReportAssociatedMemory` добавил при переносе финализатора в паузу (её не
+  было в 6c990b8465); накопленная в паузе дельта сбрасывается в V8 в эпилоге после `inV8Gc = false`.
+- Финализатор якорной формы в `PreFinalize` (атомарная пауза), разбор `finalizeHook` (Codegen.py:2135-2217):
+  `JS_SetReservedSlot` (VgeJsClasses.cpp:1180-1184, барьер для undefined — выход); observable array ->
+  `SetValueInProxy` (VgeJsProxies.cpp:1486-1505, синхронизация V8 только для слотов из `lazyPrivateSlots`);
+  `ClearWrapper` (BindingUtils.h:1645-1659: запись в кэш, QI для void*-варианта); `RemoveAssociatedMemory`
+  (копит при `inV8Gc`); `AddForDeferredFinalization` (BindingUtils.h:2987-3004, очередь Gecko). JS, cppgc и V8 не
+  вызываются; в SpiderMonkey тот же финализатор (`JSCLASS_FOREGROUND_FINALIZE`) идёт внутри сборки.
+- Ленивый этап: без ячейки формы нигде нет — якорь хранит `Shape*` (+8 байт), это условие ленивого этапа.
+- Код (шим): `IsIncrementalGCInProgress` = `state.cycleOpen` (gc/VgeJsGc.cpp); `cycleOpen` сбрасывается до
+  `FireSlice(GC_CYCLE_END)` (в SpiderMonkey при GC_CYCLE_END цикл уже не активен); JSGC_BEGIN — в прологе
+  `kGCTypeIncrementalMarking` при закрытом цикле и в мажорном прологе при закрытом цикле, до `OpenCycle`
+  (gc/VgeJsGcState.cpp `Prologue`); `FinishIncrementalGC` -> `v8::FinishIncrementalMarking` (форк, src/heap/
+  mark-compact.cc после `SetGrayMarkingClient`: `CHECK(!IsInGC())`, `CHECK(!IsTearingDown())`,
+  `FinalizeIncrementalMarkingAtomically(kExternalFinalize)` при `IsMajorMarking`).
+- Инвариант, на котором держится `CHECK(!IsInGC())` в форке: JSGC_BEGIN вызывается раньше `OpenCycle`, поэтому
+  доделка CC внутри JSGC_BEGIN видит `IsIncrementalGCInProgress` = false и `FinishIncrementalGC` не зовёт; в шиме
+  перед вызовом V8 — `MOZ_RELEASE_ASSERT(!inV8Gc, "...")`.
+- `cycleOpen == v8::IsIncrementalMarking` неверно в трёх окнах (найдено критиком): пролог
+  `kGCTypeIncrementalMarking` (V8 ещё не включил маркировку, incremental-marking.cc:266 до настройки), атомарная
+  пауза (маркировка остановлена в mark-compact.cc:2768, цикл закрывается в эпилоге), неинкрементальный мажорный GC.
+  Поэтому равенство проверяется только в `FinishIncrementalGC`, где вызов из колбэка GC уже запрещён.
+- `JS::AbortIncrementalGC` (единственный вызов — CCGCScheduler.cpp:610, отмена сжимающего GC при активности
+  пользователя): у V8 отмены маркировки нет; доводить её здесь значит дать паузу ровно тогда, когда отмена должна
+  её убрать. Остаётся пустым, цикл идёт своими срезами; `MOZ_ASSERT(!mIsCompactingOnUserInactive)` там —
+  только отладочный.
+
+### Компактная ячейка: проверка и память
+
+- 7 страниц, cbcheck (порядок Firefox), coercion — без сортировки совпадают; счётчики пути те же
+  (`callback-handle-lazy-fill` 31, `callback-exception-report` 9, `callback-entry-global-cache-fill` 2,
+  `callback-exception-adopt-pending` 1).
+- Ожидание по коду (снято после того, как замер был прочитан — нарушение порядка «ожидание до замера»): на
+  компактный рефлектор было ячейка 64 + `objectCells` 8 + якорь 56 (заголовок cppgc 8, vtable 8, `mCell` 8,
+  `mShape` 8, `mSlotCount`+флаг 8, `mIndex` 8 с выравниванием, `TracedReference` 8); стало ячейка 16 + якорь 40
+  (заголовок 8, vtable 8, `mCell` 8, `mIndex`:29+биты и `mSerial` 8, `TracedReference` 8): −72 байта.
+  Но в memory-dom компактной формы почти нет: классы элементов имеют trace-хук (Element —
+  `reflectedHTMLAttributesReturningFrozenArray`, Codegen.py:134-140; `ReflectedHTMLAttributeSlots::Trace` есть в
+  ElementBinding.cpp и HTMLDivElementBinding.cpp сборки), а childNodes, classList, style, attributes, dataset —
+  прокси. Компактны только 20000 текстовых узлов: ожидание −1.44 МБ, в пределах разброса метода.
+- memsample (12 с, без GC, параллельно шла сборка V8 — perf-слот так брать нельзя): memory-dom private
+  258.9-269.3, медиана 261.0 (этап 1: 265.0, база 884fc332c1: 262.0); memory-empty 140.3. Метод не различает
+  1.4 МБ; VGECENSUS за 12 с не напечатан (полной уборки не было).
+- Исключение trace-хука из компактной формы было нужно только ленивому этапу (без ячейки хуку нечего передать).
+  С компактной ячейкой хук получает живой `JSObject*` (`TraceCellHooks` -> `clasp->doTrace(cell)`,
+  `ReflectedHTMLAttributeSlots::Trace` читает слоты через JSAPI), поэтому элементы входят в компактную форму.
+  Следующий шаг формы — прокси (childNodes, classList, style, attributes, dataset): `ProxyDataLayout` с
+  `values` в якоре.
+
+Ожидание до первого запуска tools/memreport.py (записано до запуска), memory-dom, 20000 элементов:
+- `ObjectCell::kMaxBytes` = 8 + 8 × (2 + `MAX_FIXED_SLOTS` 16, js/public/shadow/Object.h:38) = 152; ячейка прокси =
+  `sizeof(CellTail)` 40 + 152 = 192 байта (+8 в `objectCells`). Прокси на странице: childNodes, classList, style,
+  attributes, dataset — 5 × 20000 = 100000 ячеек ≈ 19.2 МБ в `cells_proxy` (плюс якоря).
+- Компактные: элементы + текстовые узлы = 40000 × 16 = 0.64 МБ в `cells_compact`; их якоря 40000 × (8 + 32 +
+  8 × слотов класса).
+- `cells_object`: только прочие (прототипы, функции, скриптовые объекты), без 40000 рефлекторов.
+- Вывод из ожидания: самый тяжёлый вид — ячейки прокси; следующий шаг формы — компактная ячейка прокси.
+- Число прокси выведено из теста, а не из отчёта: test/memreport-dom.html держит у каждого из 20000 элементов
+  `childNodes` (NodeList), `classList` (DOMTokenList), `style` (CSSStyleProperties), `attributes` (NamedNodeMap),
+  `dataset` (DOMStringMap); все пять — прокси (`DOMProxyHandler` в NodeListBinding.cpp, DOMTokenListBinding.cpp,
+  CSSStylePropertiesBinding.cpp, NamedNodeMapBinding.cpp, DOMStringMapBinding.cpp сборки) — 100000 прокси.
+  Строки отчёта `computed_*` — та же формула, они только разбивка; приёмка формы прокси — по изменению измеренных
+  `process_private` и `cppgc_used` после её правки против ожидания из числа объектов теста.
+- Условие всех чисел memreport: перед отчётом только полный GC V8 (`LowMemoryNotification`), CC Gecko не
+  запускается — объекты в циклах DOM считаются живыми; сравнение «до/после» идёт в одном условии.
+
+### Замер на b953828d70 (до компактной формы прокси): ожидание записано до запуска
+
+Условие: memreport (полный GC V8 перед отчётом, без CC Gecko), test/memreport-dom.html против
+test/memreport-empty.html, разница «dom − empty». Ожидание по объектам теста (100000 прокси из 5 видов на 20000
+элементах, 40000 компактных элементов и текстовых узлов):
+- прокси в пуле ячеек: 100000 × (`sizeof(CellTail)` 40 + `kMaxBytes` 152) = 19.2 МБ, плюс 100000 × 8 в `objectCells`
+  = 0.8 МБ;
+- узел `st.proxies` (`std::unordered_map<ObjectCell*, ProxyRecord>`, proxies/VgeJsProxyInternal.h:36-50): в MSVC узел
+  списка — next/prev 16 + ключ 8 + `ProxyRecord` 3 (выравнивание до 8) = 32 байта, плюс служебные байты кучи CRT
+  (около 16) и бакеты при загрузке 1.0 — 2 указателя на элемент (16) — около 64 байт на прокси = 6.4 МБ;
+- якоря прокси: 100000 × (8 + 32) = 4 МБ в cppgc;
+- компактные: 40000 × 16 = 0.64 МБ в пуле, их якоря 40000 × (40 + 8 × слотов класса) в cppgc.
+Ожидаемая доля шима для прокси ≈ 26 МБ private (пул + map) и ≈ 4 МБ cppgc. Компактная форма прокси (форма +
+handler + expando + private + reserved × N + `Anchor*`, без хвоста, без `objectCells`, без узла map) при N = 1..2
+даёт 48..56 байт на прокси: ожидаемое снижение private ≈ 100000 × (192 + 8 + 64 − 56) ≈ 20 МБ, cppgc без изменений.
+
+Результат (memreport, 3 прогона, медиана; диапазон private 300.2-304.3 / 148.1-148.6 МБ):
+- измерено: private dom 303.5 МБ, empty 148.5 МБ, разница 155.0 МБ; V8 used heap 12.49 / 1.39 МБ (+11.1);
+  cppgc used 10.08 / 0.003 МБ (+10.1), cppgc committed 16.9 / 0.4 МБ;
+- computed (разбивка, та же формула): прокси 100010 ячеек 19.2 МБ (как ожидалось из теста), компактные 40015
+  ячеек 0.64 МБ, прочие объекты 5880 ячеек 1.1 МБ, строки 6513 ячеек 0.47 МБ, чанки шима 30 × 1 МБ против 9 —
+  пул коммитит чанк целиком (`NewChunk`: `MEM_RESERVE | MEM_COMMIT` на `ChunkSize`), +21 МБ.
+- Остальное в разнице (≈ 113 МБ) не разобрано: получено вычитанием, не замером.
+- cppgc: computed якоря 145866 × (8 + 32) + слоты компактных = 6.3 МБ против измеренного прироста `cppgc_used`
+  10.1 МБ — 3.8 МБ не сведены. Кто ещё держит память в cppgc и что входит в `used_size_bytes` — разобрать по коду
+  (cppgc `CollectStatistics`, heap-statistics.h) до сравнения компактных прокси по cppgc.
+- Пул ячеек коммитит чанк 1 МБ целиком (`NewChunk`); с пулами по размерам каждый начатый размер держит до 1 МБ
+  коммита в каждом рантайме (воркеры, worklets). Правка: резерв на чанк, коммит по мере продвижения курсора;
+  проверка — private пустого воркера до и после.
+
+### Компактная ячейка DOM-прокси: результат
+
+- Форма: `compactProxy` (прокси, DOM-класс, не глобал): ячейка = форма + `ProxyDataLayout` (handler, expando) +
+  `values()` (private + reserved × N) + `Anchor*` в слове `anchorWord`, пулы по размеру (`compactPools`), без хвоста,
+  без `objectCells`, без приватного `cellKey`/`External` на объекте V8 (прокси находят ячейку через якорь:
+  `ExistingObjectFromV8` -> `Unwrap`, VgeJsProxies.cpp:604, :635); запись `st.proxies` — только при ленивом
+  прототипе или прокси окна (читаются только `lazyProto`/`globalProxy`; поле `callable` не читалось — убрано);
+  `SwapProxies` для компактных запрещён release-assert (он меняет `words` целиком); `SwapProxyCells`
+  (classes/VgeJsRealms.cpp:224-240) меняет поля через API и reserved до `min`, слово якоря не трогает — для
+  компактных корректен. Условие `3 + reserved < 18` — граница массива `ObjectCell::words`
+  (`kObjectHeaderWords − 1 + kFixedSlots`): слово якоря обязано лежать внутри объявленного массива; на
+  memreport-dom вне условия 0 DOM-прокси (`computed_cells_proxy` 5 — окно и CCW). Проверка: 7 страниц, cbcheck,
+  coercion — без сортировки совпадают.
+- memreport (3 прогона, медиана): private dom 303.5 -> 282.2 МБ (−21.3), empty 148.5 -> 150.5 (+2.0), разница
+  dom − empty 155.0 -> 131.7 (−23.3) при ожидании ≈ −20; V8 used heap dom 12.49 -> 8.49 МБ (−4.0: 100000
+  `External` + приватных свойств); cppgc used 10.08 -> 10.08 (как ожидалось — якоря те же).
+- +2 МБ на пустой странице: новые размеры пулов коммитят по чанку 1 МБ целиком (чанков 9 -> ?, на dom 30 -> 18).
+  Правка следующим шагом: резерв чанка, коммит шагами по 64 КБ по мере курсора.
+- Ожидание для коммита по мере роста (записано до запуска): в пустом рантайме каждый начатый чанк держит
+  заголовок (до `FirstArenaOffset`, с округлением до 64 КБ) плюс занятое с округлением до 64 КБ вместо 1 МБ; на
+  memreport-empty private снижается на (число чанков × ≈ 0.8 МБ), то есть на несколько МБ; на memreport-dom — на
+  недозанятую часть последнего чанка каждого размера. cppgc и V8 не меняются. Отчёт добавляет прямой замер cppgc:
+  `cppgc_objects` (число и байты объектов из детальной статистики) и `cppgc_free_list` — для сведения 3.8 МБ.
+- Результат mr2 (3 прогона, медиана): private empty 150.5 -> 140.5 МБ (−10.0), dom 282.2 -> 273.6 (−8.6),
+  разница dom − empty 133.1; против базы b953828d70 (303.5 / 148.5) — dom −29.9 МБ, empty −8.0 МБ. Страницы,
+  cbcheck, coercion — без сортировки совпадают.
+- cppgc прямым замером: dom `cppgc_objects` 566012 объектов 16.4 МБ (free list 0.24 МБ), empty 2906 / 0.11 МБ; живых
+  якорей (`rt->anchors`) 145866 / 2787. На dom ≈ 420000 объектов cppgc — не живые якоря (средний размер 29 байт
+  при якоре ≥ 40); единственный `MakeGarbageCollected` в Gecko и шиме — `Anchor` (VgeJsValues.cpp:116, :149, :196,
+  classes/VgeJsClasses.cpp:827). Брифовый `cppgc_used` 10.08 МБ не равен сумме объектов детальной статистики —
+  что считает каждый, не разобрано. Следующий замер: `Anchor` наследует `cppgc::NameProvider`, детальная
+  статистика разделит объекты по типам.
+- Разобрано. Детальная статистика считает живые объекты после выметания (`HeapBase::CollectStatistics`,
+  src/heap/cppgc-internal/heap-base.cc:323-325 `sweeper_.FinishIfRunning()`, heap-statistics-collector.cc:170-186
+  — все заголовки, кроме свободных); брифовый `used` — счётчик `stats_collector_->allocated_object_size()`
+  (heap-base.cc:316). По типам (mr3-dom): `VgeAnchor` 145866 / 6.31 МБ, `v8::internal::EmbedderDataSlotWrapper`
+  420145 / 10.08 МБ, `MicrotaskQueue` 1.
+- Держатель — V8: `SetAlignedPointerInInternalField` с ненулевым указателем создаёт cppgc-объект
+  `EmbedderDataSlotWrapper` (24 байта, src/objects/embedder-data-slot.h:31-45, embedder-data-slot-inl.h:215-221) и
+  запись `CppHeapPointerTable` (:183-192). Рефлектор шима пишет три поля (натив, класс, ячейка): 140000 × 3 =
+  420000.
+- Системная форма: натив и ячейка — в якоре (уже прикреплён к объекту V8 через `v8::Object::Wrap`), класс — из
+  формы ячейки; внутренние поля рефлектора не нужны. Чтение на пути вызова — одно `Unwrap<Anchor>` вместо трёх
+  чтений полей (каждое — таблица + обёртка). Ожидание: −3 × (24 cppgc + запись таблицы) и −3 поля объекта V8 на
+  рефлектор, +8 байт якорю (`mNative`).
+- Поправка (критик): `mNative` — дубль. Натив лежит в `DOM_OBJECT_SLOT` (BindingUtils.h:2864-2894: прокси —
+  `SetProxyReservedSlot`, reserved[0] в `values()`; рефлектор — слот 0; при неудаче `BindingJSObjectCreator`
+  ставит undefined, :2849-2856). Натив читается из слота (undefined — «не готов»), `mNative` и
+  `SetReflectorNative` (4 вызова в BindingUtils.h) удаляются. Замер сборки с `mNative` — промежуточный, в выводы
+  не идёт.
+- Внутренние поля без записи остаются признаком рефлектора и стоят 8 байт × 3 в объекте V8. `v8::Object::Wrap`
+  /`Unwrap` (src/api/api.cc:6485-6503) пишут слот `cpp_heap_wrappable` класса `JSAPIObjectWithEmbedderSlots` /
+  `JSSpecialObject` (src/objects/js-objects.tq:55-77); тип объекта шаблона выбирается по обработчикам и проверке
+  доступа (src/api/api-natives.cc:442-447: `JS_SPECIAL_API_OBJECT_TYPE` или `JS_API_OBJECT_TYPE`), а не по числу
+  полей — слот обёртки есть у API-объекта и без внутренних полей. Следующий шаг: признак рефлектора —
+  `IsApiWrapper()` + `Unwrap<kAnchorTag>`, число полей шаблонов DOM — 0 (−24 байта на рефлектор в куче V8);
+  перед этим разобрать `InternalFieldCount()` в classes/VgeJsFunctions.cpp:219, objects/VgeJsObjects.cpp:392,
+  VgeJsValues.cpp:249.
+- Сделано в одной правке: поля шаблонов классов и прокси убраны, `mNative`/`SetReflectorNative` удалены (натив —
+  из `DOM_OBJECT_SLOT`), признак — `IsApiWrapper()` + `Unwrap<kAnchorTag>` (`IsApiWrapper` -> `IsJSApiWrapperObject`
+  включает `IsJSSpecialObject`: глобал и global proxy проходят); изолят — из `info` в `DirectUnwrapThis` и
+  `NativeHooksOf`. Плоская проверка classes/VgeJsFunctions.cpp:216-219 раньше отсекала объекты с внутренними
+  полями, теперь — `IsApiWrapper()` (объекты шаблонов шима, с якорем и без); смысл «не простой объект данных»
+  сохранён. Открыто: `DirectUnwrap` (аргументы интерфейсного типа) читает изолят через `GetCurrent()`; генераторы
+  Codegen.py ~12292, ~12392, 13767, 13784, 13901, 14246, 14510, 14792, 15404 — передать изолят.
+- Ожидание (записано до запуска mr5), против mr2 (273.6 / 140.5 МБ): −420000 `EmbedderDataSlotWrapper` (−10.1 МБ
+  cppgc) и −420000 записей `CppHeapPointerTable` (8 байт, −3.4 МБ), −3 поля × 8 байт × 146000 объектов V8
+  (−3.5 МБ V8 used heap); `VgeAnchor` в cppgc 6.31 МБ как в mr2 (без `mNative`). Итого private dom ≈ −17 МБ,
+  empty — без заметного изменения.
+
+### Аргументы интерфейсного типа через кросс-компартментную обёртку (найдено критиком)
+
+- `DirectUnwrap` (VgeV8Direct.h) при Unknown идёт в `DirectCell` и проверку `isDOMClass`; обёртка (прокси не-DOM
+  класса) даёт nullptr, и сгенерированный код (например Node.appendChild, NodeBinding.cpp сборки 2044-2110) бросает
+  TypeError «does not implement interface». Gecko в `UnwrapObjectInternal` (BindingUtils.h, ветка
+  `js::IsWrapper(obj)`) делает `js::CheckedUnwrapDynamic` и повторяет проверку.
+- Сценарий в контенте реален: компартменты делятся по origin, не по сайту (`CanShareCompartmentWith`,
+  js/xpconnect/src/xpcprivate.h:2556-2565 -> `originInfo.IsSameOrigin`; выбор компартмента фрейма —
+  nsGlobalWindowOuter.cpp:2031-2051 `FindSameOriginCompartment`). Фреймы одного сайта с разными origin и
+  `document.domain` — разные компартменты с прозрачными CCW.
+- Правка: в `DirectUnwrap` при не-DOM классе и `js::IsWrapper` — `js::CheckedUnwrapDynamic(obj, cx, false)` и те
+  же проверки (DOM-класс, `mInterfaceChain`, натив из слота), маркер `argument-unwrap-wrapper`; неудача распаковки —
+  nullptr/TypeError, как в Gecko.
+- Стенд: две страницы на разных портах localhost (два локальных http-сервера), обе ставят
+  `document.domain = "localhost"`, верхняя делает `document.body.appendChild(frame.contentDocument.createElement(...))`
+  и печатает результат; эталон — тот же стенд в Firefox (tools/firefoxconsole.py). Без правки стенд обязан дать
+  TypeError.
+
+### Внутренние поля убраны: результат mr5
+
+- Проверка: 7 страниц, cbcheck, coercion — без сортировки совпадают. memreport (3 прогона, медиана) против mr2:
+  private dom 273.6 -> 247.0 МБ (−26.6; ожидание ≈ −17 — превышение 9.6 МБ по источникам не разделено), empty
+  140.5 -> 140.9 (без изменения); V8 used heap dom 8.49 -> 5.13 (−3.4, ожидание −3.5); cppgc
+  `EmbedderDataSlotWrapper` 420145 -> 5, `VgeAnchor` 6.31 МБ (как ожидалось). Против базы b953828d70: dom
+  303.5 -> 247.0 МБ (−56.5), empty 148.5 -> 140.9.
+
+### Стенд ccw-arg: найден дефект идентичности между компартментами
+
+- Стенд (test/ccw-arg-top.html + ccw-arg-frame.html, tools/ccwstand.sh: два http-сервера, остановка в trap).
+  Firefox: `append true true true 1 true` (ownerDocument, `result === element`, parentNode, +1 ребёнок, lastChild).
+  Шим до правки: `append false false false 1 false` — узел вставлен, но `appendChild` вернул не тот объект, что держит
+  страница. TypeError нет: вызов до `DirectUnwrap`-ветки обёртки не дошёл, аргумент — сам рефлектор фрейма.
+- Причина по коду: Gecko при переносе узла рефлектор не пересаживает (`nsINode::CloneAndAdopt`,
+  dom/base/nsINode.cpp:4531-4536 — только `PreserveWrapper`). В шиме объект V8 другого контекста попадает в JS
+  страницы напрямую (`other.createElement` вернул рефлектор фрейма без обёртки), а значение, вернувшееся через
+  `JS_WrapObject` (VgeJsRealms.cpp:280-307), получает кросс-компартментную обёртку. В Firefox обе ссылки —
+  одна обёртка из карты компартмента. У шима нет одного правила идентичности между компартментами.
+- `compareDocumentPosition` в стенде печатается как `position & 33` и признак «стоит ровно один из битов 2/4»
+  (порядок разных деревьев в Gecko — по адресам корней).
+
+### Модель идентичности между компартментами: решение по коду Gecko
+
+- Правило: `JS_WrapObject` (classes/VgeJsRealms.cpp) спрашивает политику Gecko (`callbacks->wrap` ->
+  `WrapperFactory::Rewrap`); если выбрана полностью прозрачная `CrossCompartmentWrapper::singleton`
+  (js/xpconnect/wrappers/WrapperFactory.cpp:423-426, `SelectWrapper`), возвращается сам объект; непрозрачные
+  обёртки (cross-origin, Xray, Opaque, WaiveXray) — как раньше. Запись в карте компартмента на объект сохраняется:
+  это семантика Gecko (CCW на объект в карте; после смены domain Gecko отдаёт тот же прозрачный CCW).
+- Чего Gecko не делает с прозрачными CCW (проверено): смена `document.domain` не пересчитывает обёртки —
+  `Document::SetDomain` (dom/base/Document.cpp:9973-10023) -> `ContentPrincipal::SetDomain`
+  (caps/ContentPrincipal.cpp:308-330) только ставит флаг компартментам, флаг читается при создании новых обёрток
+  (WrapperFactory.cpp:339); при уничтожении окна рвутся только обёртки browser->content и реалмов расширений
+  (dom/base/WindowDestroyedEvent.cpp:115-135), между веб-компартментами — никогда
+  (js/xpconnect/src/XPCJSRuntime.cpp:690-694).
+- Места «объект из компартмента cx» после wrap: `MaybeWrapObjectValue`/`MaybeWrapObject`
+  (dom/bindings/BindingUtils.h:1113-1138) при чужом компартменте зовут `JS_WrapValue`/`JS_WrapObject` -> запись
+  карты -> тот же объект (без `TryToOuterize`; окна `JS_WrapObject` превращает в WindowProxy раньше, VgeJsRealms.cpp
+  260-267); `GetOrCreateDOMReflector` (:1309-1320) — то же; `MaybeWrapNonDOMObjectValue` (:1163) — то же;
+  `ConstructCustomElement` (BindingUtils.cpp:4124) — прото через `JS_WrapObject`, в V8 прототип из другого
+  контекста допустим; asserts `IsObjectInContextCompartment` (BindingUtils.h:1265, 1403-1404, 1458-1459,
+  Exceptions.cpp:43, Sandbox.cpp:1086/1204) — только отладочные.
+- Исходников Chromium на диске нет — сравнения с Blink по коду нет.
+- Результат: стенд ccw-arg выдаёт ровно строки Firefox в порядке (`append true true true 1 true`,
+  `insert-before true`, `contains false`, `compare 33 true`); 7 страниц, cbcheck, coercion — без изменений.
+  `DirectUnwrap` распаковывает настоящие обёртки (`js::CheckedUnwrapDynamic`, маркер `argument-unwrap-wrapper`);
+  этот путь стенд не проходит (аргумент теперь сам объект) — его проверит нативный стенд с Xray.
+  Стенд ccw входит в проверочный набор (check7/cmp7).
+- Изолят на пути аргументов: `DirectUnwrap(v8::Isolate*, ...)` и `DirectCell(v8::Isolate*, ...)` (VgeV8Direct.h);
+  кодген — `cx->isolate` в читателях словарей (`JSContext::isolate`, jsapi/VgeJsInternal.h:624-628; у читателей
+  параметр `JSContext* cx`, например TextBinding.cpp:534 сборки) и `info.GetIsolate()` в телах методов
+  (v8-function-callback.h:144). В сборке 1126 вызовов: 39 `cx->isolate`, 1087 `info.GetIsolate()`, ни одного
+  `Isolate::GetCurrent()`. `DirectCell` больше не читает `MainIsolate()`. Первая попытка вписала
+  `ctx->GetIsolate()` без чтения v8-context.h — у `v8::Context` такого метода нет, сборка упала (нарушение
+  запрета на угадывание). Остаются: `CurrentContext()` в редкой ветке настоящей обёртки `DirectUnwrap`
+  (в 142 местах вызова есть только `info`), `MainIsolate()` в `DirectHandleCallable` (VgeV8Direct.h:914).
+- Открыто: решение политики без создания CCW (сейчас `Rewrap` создаёт и шим выбрасывает CCW один раз на объект и
+  компартмент) — нужен хук решения в `JSWrapObjectCallbacks` и выделение из `Rewrap`. Стоимость одной
+  выброшенной CCW (по коду, не замер): ячейка прокси не-DOM класса `sizeof(CellTail)` 40 + `kMaxBytes` 152 = 192 +
+  8 в `objectCells`; якорь cppgc 8 + 32; объект V8 из `ProxyTemplate` (заголовок JS-объекта + слот
+  `cpp_heap_wrappable`) и запись `CppHeapPointerTable` 8; приватный `cellKey` с `External` (VgeJsValues.cpp
+  `NewObjectCell`, ветка `isProxy`) — порядка 300 байт мусора на первую передачу объекта, до следующей уборки.
+
+### Держит ли обёртка свою цель: ответ по коду форка V8
+
+- Маркировка V8 (чёрная и серая) при обходе слота `cpp_heap_wrappable` объекта с тегом якоря зовёт клиента:
+  src/heap/marking-visitor-inl.h:355-385 (`traced_by_client` -> `CppMarkingState::MarkWithoutTracing(wrappable)` ->
+  `WrapperMarker marker(..., concrete_visitor()->marking_state())` -> `client->TraceWrapper(wrappable, marker)`);
+  барьер записи — src/heap/marking-barrier.cc:97-101, src/heap/heap-write-barrier.cc:93. Клиент шима:
+  `CellGrayMarkingClient::TraceWrapper` (gc/VgeJsHeapGraph.cpp:676-679) -> `Anchor::TraceGray` ->
+  `TraceAnchoredCell` -> `TraceCellSlots` (у прокси — `values()->privateSlot` и reserved, expando) ->
+  `GrayWrapperSlotTracer::onChild` -> `CellRef::Mark(marker)` объекта V8 цели. Маркер — того цвета, в котором
+  посещён объект-обёртка: чёрная обёртка метит цель чёрной. Значит, private CCW держит цель в обоих проходах.
+  Имя `TraceGray` у метода якоря вводит в заблуждение — он зовётся и в чёрной маркировке.
+- Стенд, который может упасть: непрозрачная обёртка (cross-origin `Location` удалённого фрейма) жива, цель иначе
+  недостижима, полная уборка, обращение через обёртку — делается вместе с нативным стендом Xray.
+- Сделано: test/ccw-retain-top.html + ccw-retain-frame.html (tools/ccwstand.sh, `STAND=ccw-retain`): cross-origin
+  фрейм на соседнем порту, страница держит `win` и `win.location`, удаляет фрейм, 3 раунда мусора + `gc()`
+  (`VGE_V8_FLAGS=--expose-gc`; наличие `gc` проверено разовой страницей: `typeof gc` = function), затем
+  обращения через обёртки. Строки совпадают с Firefox в порядке (`closed true`, `typeof-loc object`, `loc-href`
+  и `loc-string` — SecurityError, `win-location-same true`, `win-frames true`); в проверочном наборе. Мутацией
+  (без трассировки private) не проверено — это требует флага в тестовой сборке; Xray — только нативный стенд.
+- ПОПРАВКА (критик): стенд ccw-retain удержание цели НЕ доказывает. Цель (Location фрейма) достижима и без
+  обёртки: `win` -> внешнее окно -> внутреннее -> Location, а натив держит рефлекторы окна и Location через кэш
+  обёртки. SecurityError на `loc.href` бросает проверка политики, не обязательно читая цель; `win.location === loc`
+  сравнивает запись карты. Стенд остаётся только регрессией поведения cross-origin. В контенте непрозрачные обёртки
+  бывают только у Window и Location, а их цели всегда держит и натив, поэтому «цель достижима только через
+  private обёртки» в контенте не построить. Нужен нативный стенд: компартмент с системными principals,
+  непрозрачная или Xray-обёртка обычного объекта или узла контента без других путей, несколько полных уборок,
+  чтение цели через обёртку; мутация — env-флаг тестовой сборки, пропускающий трассировку private у обёрток в
+  `TraceCellSlots`, при котором стенд обязан упасть.
+
+### Замер до ленивости: первое требование ячейки (cell demand)
+
+- Счётчик: бит `mCellDemanded` в якоре (индекс якоря урезан до 28 бит, `kNoIndex = (1u << 28) − 1`), первое
+  требование ячейки компактного рефлектора считается по причине: `preserve-color` (`AnchorMaterializeCell` из
+  `GetWrapperPreserveColor`/`GetWrapper`), `cell-demand-v8-to-cell` (`ExistingObjectFromV8` для компактной
+  ячейки), `cell-demand-trace-in-gc` / `cell-demand-trace-outside-gc` (`TraceAnchorEdge` внутри сборки V8 — корневые
+  маркеры, ячейка ленивой форме не нужна; вне — CC и прочие, ячейка нужна).
+- Сценарий 1, test/memreport-dom.html (memreport с `VGE_BINDING_STATS`): живых компактных 140020; первое требование
+  — `preserve-color` 20006, `v8-to-cell` 3, трассировка 0. Требуют элементы (20000) — `PreserveWrapper` из кэша
+  слотов; 100000 прокси (48 байт) и 20000 текстов (16 байт) ячейку не требуют: ленивость сберегла бы ≈ 5.1 МБ из
+  247 МБ private (около 2 %).
+- Сценарий 2, test/memory-dom-touch.html (`getComputedStyle` каждого элемента, TreeWalker по тексту, слушатели,
+  `dispatchEvent`): живых компактных 20024 (элементы), первое требование — `preserve-color` 22864 (включая
+  умерших к отчёту текстовых узлов обхода), `v8-to-cell` 3. Требуются все живые рефлекторы — ленивость ничего не
+  сберегает.
+- Вывод по измеренным байтам: ленивость (якорь как узел CC, `onAnchor`, WeakMap, purple buffer, `UnmarkGray`)
+  даёт ≈ 2 % в лучшем сценарии и ≈ 0 в реалистичном; её приоритет ниже нативного стенда удержания/Xray и
+  неразобранной памяти Gecko (≈ 113 МБ разницы dom − empty, получено вычитанием).
+
+### Счётчик требований ячейки во всех точках (поправка к замеру выше)
+
+- Замер выше — нижняя граница (критик): не считались `AnchorReflectorCell` (`GetWrapperMaybeDead` -> `GetWrapper`,
+  `GetOrCreateDOMReflector`, `ClearWrapper`) и `directThis` из `DirectUnwrapThis`. Теперь `NoteCellDemandOf(cell,
+  reason)` (VgeJsInternal.h; при выключенной статистике — одна загрузка `gDirectPathStats`; бит якоря читается
+  перед записью) стоит во всех точках получения `JSObject*` из якоря: `AnchorReflectorCell` (`cell-demand-maybe-dead`),
+  `AnchorMaterializeCell` (`preserve-color`), `TraceAnchorEdge` (in-gc / outside-gc), `ExistingObjectFromV8`
+  (`cell-demand-v8-to-cell`), `DirectUnwrapThis` в обеих ветках (`cell-demand-this`). Не точки получения:
+  `DirectCell` и ветка Unknown `DirectUnwrap` отдают наружу только натив; `DirectCachedSlot` читает слоты, которые
+  при ленивости лежат в якоре; встроенные читатели shadow/Object.h работают с ячейкой, уже полученной в одной из
+  точек выше.
+- Ожидание до перемера на чистой сборке: сценарий 1 — `this` для каждого из 20000 элементов (сеттеры
+  `className`, `textContent`, `setAttribute`, геттеры `firstChild`, `childNodes`, `classList`, `style`,
+  `attributes`, `dataset` вызываются на элементе), прокси и тексты как `this` не используются — итого требуют
+  ячейку ≈ 20000 элементов (+ host, document), ≈ 120000 не требуют; сценарий 2 — все живые элементы.
+- Результат (чистая сборка; первый прогон шёл на сборке, во время которой правился VgeJsInternal.h, — отброшен):
+  сценарий 1 (живых компактных 140020) — `cell-demand-this` 20002, `v8-to-cell` 3, `preserve-color` 6,
+  `maybe-dead` 1: требуют ≈ 20012 (элементы как `this`), 100000 прокси и 20000 текстов — нет; сценарий 2 (живых
+  20024, счётчики включают умерших к отчёту) — `this` 40003, `maybe-dead` 20001 (`GetWrapper`), `preserve-color`
+  2864, `v8-to-cell` 3: все живые требуют. Совпадает с ожиданием.
+- Вывод: ленивость без перевода `directThis` на якорь бессмысленна (главная причина — `this`); с переводом
+  выгода — ≈ 120000 ячеек (≈ 5.1 МБ) в сценарии 1 и ≈ 0 в сценарии 2 (`GetWrapper` требует ячейку у всех живых).
+- ПОПРАВКА (критик): вывод выше опирается только на первую причину (бит `mCellDemanded` ставится один раз), а
+  `this` срабатывает раньше `PreserveWrapper` — перевод `directThis` на якорь может не дать выгоды, если те же
+  элементы требуют ячейку и через `preserve-color`. Нужен счёт различных объектов по каждой причине.
+- Счётчик по каждой причине: `NoteCellDemandReason` (VgeDirectEntry.cpp) — при `VGE_BINDING_STATS` карта якорь ->
+  маска причин, путь `distinct-<причина>` считается один раз на объект и причину; запись карты стирается в
+  `Anchor::PreFinalize`, поэтому новый якорь по старому адресу считается заново. Без статистики — та же одна
+  загрузка флага.
+- Ожидание до запуска: сценарий 1 — `distinct-cell-demand-this` ≈ 20000 (элементы), `distinct-preserve-color` ≈
+  20000 (те же элементы: `PreserveWrapper` из кэша слотов, первый замер дал 20006 до учёта `this`), `maybe-dead`
+  единицы; значит, ленивость даёт ≈ 120000 ячеек прокси и текстов только если и `PreserveWrapper` не требует
+  ячейку — элементы её требуют в любом случае. Сценарий 2 — `this` ≈ все элементы, `maybe-dead` ≈ 20000,
+  `preserve-color` ≈ 22864 (вместе с умершими текстами обхода).
+- Первый прогон: масок в сценарии 2 — 62871 при 25922 живых якорях (проверка критика masks <= anchors провалена).
+  Причина по коду: `PreFinalize` стирал маску до `RunClassFinalizer` (VgeJsRuntime.cpp, `FinalizeCompactCell`), а
+  финализатор класса зовёт `GetWrapperMaybeDead`/`ClearWrapper` того же объекта, бит смерти ячейки ставится только
+  после финализатора, и `NoteCellDemandReason` заводил маску умирающего якоря заново. Исправлено: сброс маски — на
+  выходе из `PreFinalize` и `~Anchor` (`MakeScopeExit`); обращение к ячейке из финализатора её же класса
+  (`gFinalizingAnchor`) требованием не считается — ленивой форме ячейка для финализации не нужна.
+- Результат (чистая сборка; distinct — различные якоря за весь прогон, включая умерших к отчёту, а не живые):
+  сценарий 1 (живых компактных 140020, якорей 145866, масок 20010) — `distinct-this` 20003, `distinct-preserve-color`
+  20006, `distinct-trace-in-gc` 6, `distinct-v8-to-cell` 3, `maybe-dead` 0; сценарий 2 (живых 20024, якорей 25922,
+  масок 20011) — `distinct-this` 40004, `distinct-preserve-color` 22864, `distinct-v8-to-cell` 20003,
+  `distinct-trace-in-gc` 6, `maybe-dead` 0.
+- Выводы. (1) Сценарий 1: те же ≈ 20000 элементов требуют ячейку по двум независимым причинам (`this` и
+  `PreserveWrapper`), 100000 прокси и 20000 текстов — ни по одной; ленивость элементов требует снять с ячейки и
+  `directThis`, и `PreserveWrapper`, перевод одного `directThis` ничего не даёт; выигрыш ленивости без этого —
+  ≈ 120000 ячеек (5.1 МБ), которые никто не требует. Прежний вывод «только вместе с directThis» неверен. (2) Сценарий
+  2: прежние `maybe-dead` 20001 («`GetWrapper` требует ячейку у всех живых») — это вызовы из финализаторов умирающих
+  текстов, не требования; живые элементы требуют ячейку как `this`, `PreserveWrapper` и `v8-to-cell`. (3)
+  `trace-in-gc` 6 — `TraceAnchorEdge` во время сборки; при ленивости это место, где держатели CC потребуют узел-якорь.
+- Стенд в runtime (вопрос критика): `VgeWrapperStand.cpp` собирается в runtime, потому что там весь тестовый прогон
+  `RunLayoutTest` (`VgeBedrock_RunLayoutTest`), и стенд — его часть под `VGE_WRAPPER_STAND`; вынос тестового прогона
+  из рабочей библиотеки — отдельно, целиком, не только стенд.
+
+### Оставшиеся JSAPI-пути: по числам вызовов, с самого частого
+
+- Числа вызовов в работе — `bindingstats` (`VGE_BINDING_STATS`, classes/VgeJsFunctions.cpp `CountBindingCall`):
+  `generic` — вызов JSNative через шим (JSAPI), `fallback` — `DirectSlowPath`/общий путь прямой привязки;
+  быстрые прямые вызовы не считаются. memory-dom-touch: всего generic 2953, fallback 60007 — `createElement`
+  20000, `addEventListener` 20000, `getComputedStyle` 20000 (fallback), конструктор `MouseEvent` 2858 (generic),
+  остальное — системные модули (десятки вызовов). memreport-dom: fallback 20007 — `createElement` 20000.
+- Причины по отчёту генерации (`VGE_V8_DIRECT_REPORT`): `createElement` — `general:argument:optional
+  ElementCreationOptionsOrString`, `addEventListener` — `optional AddEventListenerOptionsOrBoolean` (и следом
+  `optional boolean? wantsUntrusted = null`), `getComputedStyle` — `optional StringOrNull` (`DOMString? pseudoElt =
+  ""`), `MouseEvent` — `general:constructor`. По коду генератора (Codegen.py, `v8DirectArgumentSupported`):
+  объединение поддерживалось только обязательным, член-словарь в объединении — нет (`v8DirectUnionMembers`),
+  необязательная строка — только без null, необязательный примитив с null — нет.
+- Правка генератора (все члены с такими типами, не только эти три): член-словарь в объединении (читатель словаря
+  `V8DirectRead_*`, проверка `IsNullOrUndefined() || IsObject()` после интерфейсов, до примитивов, как в шагах
+  WebIDL для объединений; объединение со словарём собирается в фазе try, где есть `directCx`, и передаётся через
+  `unwrapped`; со словарём не сочетаются буферы и массивы чисел — тогда общий путь); необязательное объединение со
+  значением по умолчанию `{}` при члене-словаре (натив принимает `const Union&`); необязательная строка с null и
+  строковым значением по умолчанию (`!present` -> литерал, null -> `SetIsVoid(true)`, строка -> присвоение; в
+  приводящем пути — `ToString` прочего); необязательный примитив с null и значением по умолчанию null
+  (`Nullable<T>`). Сигнатуры натива: `Document::CreateElement(const nsAString&, const ElementCreationOptionsOrString&,
+  ErrorResult&)` (Document.h:3656), `EventTarget::AddEventListener(..., const AddEventListenerOptionsOrBoolean&, const
+  Nullable<bool>&)` (EventTarget.h:66-68), `nsGlobalWindowInner::GetComputedStyle(Element&, const nsAString&,
+  ErrorResult&)` (nsGlobalWindowInner.h:769).
+- Ожидание до запуска: в отчёте генерации у трёх членов нет `general:`; на memory-dom-touch `bindingstats` у
+  `createElement`, `addEventListener`, `getComputedStyle` fallback 0 (быстрый путь, не считается); семь страниц, cb,
+  co, ccw/ccwr и нативный стенд — без изменений порядка.
+- Заходы. gen2 (первая правка): general 1350 -> 1340; `getComputedStyle` нативный; `addEventListener` нативный, но с
+  новым маркером `coercion-fallback:AddEventListenerOptionsOrBoolean` (примитивы вне членов шли медленным путём);
+  `createElement` остался general — член `CustomElementRegistry? customElementRegistry` словаря не поддерживался.
+  Поштучный отчёт «до» стёрт скриптом перегенерации (ошибка; дальше отчёт «до» копируется в results/
+  v8direct-gen<N>.tsv до перегенерации); из него сохранились итоги: 1350 general, из них 70 строк с четырьмя
+  причинами этой правки.
+- ДЕФЕКТ, найден по ходу: нативный читатель словаря `V8DirectRead_*` не проверял условия членов `[Pref]`,
+  `[ChromeOnly]`, `[Func]`, `[Trial]`, `[SecureContext]`, а `v8DirectDictionarySupported` такие словари не отвергал —
+  контент мог задать системные члены. Наблюдаемо: `MutationObserver.observe` (нативный, словарь
+  `MutationObserverInit`) с `{animations: true}` (`[ChromeOnly]`) не бросал TypeError, который бросает Gecko
+  (nsDOMMutationObserver.cpp:626-642), потому что animations принимался. Исправлено как в Gecko `CGDictionary`
+  (Codegen.py:23013, `getConditionList(member, "cx", "*object")`): при ложном условии член считается undefined;
+  условие с объектом (`Func`/`Trial`/`SecureContext`, objName = `ObjectFromV8(cx, object)`) проверяется только если
+  член передан, и у членов с таким словарём маркер `jsapi-inside:dictionary-condition-object` (сейчас
+  `addEventListener`/`removeEventListener` — `EventListenerOptions.mozSystemGroup`, `[Func=ThreadSafeIsChromeOrUAWidget]`,
+  которая объект не использует, nsXPConnect.cpp:1128-1163); `CGBindingRoot` подключает `StaticPrefs_*` и
+  `nsContentUtils.h` для всех словарей, достижимых из аргументов и атрибутов дескрипторов файла. Стенд: coercion-check
+  `dictionary-chromeonly-member-ignored` против Firefox.
+- gen3/gen4: член-интерфейс с null в словаре (null -> nullptr; в последовательностях — нет); запасная ветка
+  объединения для примитивов по шагам WebIDL (при члене-строке — `ToString` примитива, кроме Symbol и не-конечного
+  числа при restricted-числе; без строки и числа, при boolean — `ToBoolean`); объединение со словарём и такой веткой
+  покрывает все входы нативно — маркер coercion-fallback снят; охрана порядка аргументов: при объединении со
+  словарём предыдущие строковые/числовые/enum-аргументы-объекты уводят в медленный путь до чтения словаря
+  (сгенерированный `v8_addEventListener_sig0`: `if ((info[0]->IsObject()) || ...) return false;` стоит до
+  `V8DirectRead_AddEventListenerOptions`); читатель берёт изолят из `cx->isolate`; `gFinalizingAnchor` — thread_local.
+- Результат gen4: general 1340 -> 1336 (отчёты results/v8direct-gen2/3/4.tsv); `createElement`, `createElementNS`,
+  `addEventListener`, `getComputedStyle` без `general:` и без `coercion-fallback`. bindingstats: memory-dom-touch
+  fallback 60007 -> 7; coercion-check — `observe`, `addEventListener`, `removeEventListener`, `createElement` в
+  bindingstats не появляются (быстрый путь). Проверки без sort: 7 страниц, cb, ccw/ccwr — совпадают; нативный стенд
+  PASS; co против Firefox (cmp7 теперь сравнивает co с co-firefox3, а не с нашим прошлым логом) — новые строки
+  совпадают (`dictionary-chromeonly-member-ignored` TypeError, `union-options-*` 0/0/1/1/0/0/1), одно расхождение было
+  и раньше: `customState-forEach-wrong` — текст TypeError встроенного `Array.prototype.forEach` у V8 («number 5 is not a
+  function») и SpiderMonkey («5 is not a function»), не привязки.
+- Следующие по частоте (bindingstats): конструктор `MouseEvent` 2858 generic на memory-dom-touch (`general:constructor`,
+  389 конструкторов в отчёте); на webgpu-renderpass-check fallback `createTexture` 44, `submit` 42,
+  `copyTextureToBuffer` 28, `beginRenderPass` 12; системные модули — ≈ 95 generic на страницу (`addProfilerMarker`,
+  `addObserver`, `createInstance` — вызовы chrome-JS через XPConnect/ChromeUtils).
+
+### Прямые конструкторы WebIDL
+
+- Как в Gecko (сгенерированный `MouseEventBinding.cpp` `_constructor`, Codegen.py `CGClassConstructor`): проверка
+  `new`, `GetDesiredProto` по `new.target`, `GlobalObject` от callee, преобразование аргументов, статический
+  `Interface::Constructor(global, ...)`, `GetOrCreateDOMReflector(cx, result, rval, desiredProto)`. Конструктор в WebIDL —
+  статический метод с NewObject и типом интерфейса (WebIDL.py `IDLConstructor.reallyInit`, `static=True`).
+- Прямая форма: цель `V8DirectTarget(..., "constructor")` — статический метод `v8_constructor` с нативным именем
+  `Constructor` и меткой «X constructor» (`GetLabelForErrorReporting(..., True)`); первым шагом попытки —
+  `DirectNewTargetIsCallee(info)` (вызов с `new` и `new.target` — сама функция): иначе медленный путь, то есть
+  Gecko-конструктор (ошибка «new обязателен», подклассы с `GetDesiredProto`); `GlobalObject` — глобал реалма функции
+  (`DirectRealm(info)->global`), как у Gecko от callee; результат — отражатель с прототипом по умолчанию (при
+  `new.target` = callee `GetDesiredProto` даёт null). Не прямые: `[HTMLConstructor]` (`general:constructor-html`),
+  конструкторы с условиями `Pref`/`Func`/… (`general:constructor-conditions`, у Gecko — `ThrowingConstructor`), и
+  конструкторы с неподдержанными типами (`general:constructor-<причина>`).
+- Подключение: `JSNativeHolder::mVgeDirect` (BindingUtils.h) — `CGInterfaceObjectInfo` кладёт туда `v8_constructor`;
+  `CreateBuiltinFunctionForConstructor` создаёт функцию через `vge::jsapi::NewDirectConstructor` (шим:
+  `NewNativeFunctionImpl` с колбэком V8), медленный путь — прежний `InterfaceObjectJSNative`.
+- Ожидание до запуска: в отчёте генерации `general:constructor` исчезает, у `MouseEvent` нет `general:` для
+  конструктора; на memory-dom-touch `bindingstats MouseEvent` generic 2858 -> 0; проверки без sort и стенд — без
+  изменений.
+- gen5: general 1336 -> 1170; не собралось: `DeviceLightEventBinding.cpp:533` `double(inf)` — читатель словаря
+  `DeviceLightEventInit` (`unrestricted double value = Infinity`) впервые использован (конструктор стал прямым), а
+  `defaultExpression` не знал особых чисел; теперь `numericValue` Gecko (`PositiveInfinity`/`NegativeInfinity`/
+  `UnspecifiedNaN`). MouseEvent оставался general: `MouseEventInit` содержит `EventTarget? relatedTarget = null`,
+  `Window? view = null` — умолчание null у члена-интерфейса с null добавлено (`= nullptr`).
+- Умолчания по видам (проверено по коду): Infinity/-Infinity/NaN -> `numericValue`; null -> только член-интерфейс с null;
+  примитив с null в словаре — нет (`v8DirectPrimitiveSupported` отвергает nullable); пустая последовательность — нет
+  (не `IDLValue`); enum -> `defaultExpression`; строка — только печатный ASCII (словари уже так; аргументы теперь тоже:
+  `json.dumps` дал бы суррогатные пары `\ud83d...`, недопустимые UCN в C++).
+- gen6: general 1170 -> 1139; конструктор `MouseEvent` прямой (маркеры `coercion-fallback:MouseEventInit` — не-объект
+  вместо словаря, `return-reflector-cell`). Сгенерированный `v8_constructor_sig0`: первой строкой
+  `DirectNewTargetIsCallee` (без `new` и подкласс — медленный путь до любого преобразования), затем
+  `DirectRealm(info)->global`, арность «MouseEvent constructor», читатель словаря; `sInterfaceObjectInfo` =
+  `{ _constructor, &sNativePropertyHooks, v8_constructor }`. coercion-check против Firefox: `view: window` ->
+  `[true,true,5,true]`, без `new` — «MouseEvent constructor: 'new' is required», подкласс — прототип подкласса; на этом
+  прогоне `MouseEvent` fallback 2 (без `new` и подкласс), `argument-unwrap-wrapper` 0 — `view: window` разворачивается
+  на быстром пути.
+- ДЕФЕКТ порядка (тот же класс, что у объединения): словарь-аргумент читается в фазе try раньше приводящего `ToString`
+  предыдущих аргументов (конструктор `MouseEvent(type, init)`: `type`-объект с `toString`, меняющим `init`). Охрана
+  `earlyReadGuards` теперь общая: для объединения со словарём и для словаря-аргумента предыдущие строковые/числовые/
+  enum-аргументы-объекты уводят в медленный путь.
+- ДЕФЕКТ `[LegacyOverrideBuiltIns]` у `HTMLDocument`, скрытый сравнением dp со своим прошлым выводом: шаблон прокси
+  с `kNonMasking` (V8 спрашивает перехватчик только для имён, которых нет в цепочке прототипов) ставился всегда; это
+  верно, только когда `NamedGetter` сам отказывает именам интерфейса — `nsHTMLDocument.cpp:615-626` под
+  `#ifdef NIGHTLY_BUILD` при `dom.document.name_getter_prevent_shadowing.enabled` (StaticPrefList.yaml:6597, значение
+  `@IS_NIGHTLY_BUILD@`). Проверено: с выключенным pref у нас `shadow-builtin [false]`, у Gecko должно быть `[true]`.
+  Поправка к записи выше («перекрытие запрещает сам Gecko Nightly, до изменения было так же»): верно только при
+  включённом pref; при выключенном это был дефект. Исправлено: `UsesNamedVisibility` выбирает шаблон с `kNonMasking`
+  только при включённом pref (значение читается при создании прокси документа). Сравнения: dp с выключенным pref —
+  против релизного Firefox (там проверки нет совсем); dpn (ночной pref по умолчанию) — против Firefox, кроме
+  `shadow-builtin [false]`.
+- Сравнения со своим прошлым выводом скрывали расхождения: 6 из 7 страниц переведены на эталон Firefox (fsic, ero,
+  uf, wg, ws совпали полностью; dp — дефект выше); rpc (WebGPU) — свой эталон, в headless Firefox WebGPU нет.
+  firefoxconsole.py создаёт чистый профиль на каждый запуск: общий профиль после смены версии Firefox получал
+  `InvalidateCaches=1` в compatibility.ini, Firefox перезапускал себя без аргументов, перезапущенный экземпляр держал
+  замок профиля и терял вывод, следующие запуски падали на `FailedProfileLocks`.
+- gen7 не собрался: `StaticPrefs` в proxies/VgeJsProxies.cpp — библиотека шима без `MOZILLA_INTERNAL_API`. Форма
+  исправления: `vge::jsapi::gDocumentNamesBlockBuiltins` — предикат, который ставит xul (runtime `StartRuntime`, под
+  `#ifdef NIGHTLY_BUILD` как сама проверка в `nsHTMLDocument::NamedGetter`, иначе false). Без предиката шаблон с
+  `kNonMasking` не выбирается: обычный перехватчик спрашивается первым и `NamedGetter` сам отказывает именам — это
+  верно всегда, `kNonMasking` лишь ускорение, допустимое при включённом pref.
+- ДЕФЕКТ безопасности (вопрос критика, подтверждён стендом): `WindowProxy` в шиме — глобальный прокси V8, помеченный
+  якорем ячейки глобала (`v8::Object::WrapGlobal(isolate, proxy, cell->tail().anchor, kAnchorTag)`,
+  VgeJsRealms.cpp:719), поэтому `DirectReflectorFields` разворачивал любой `WindowProxy`, в том числе окна другого
+  origin, в натив `Window` мимо проверки, которую в Gecko делает `UnwrapObject`/`CheckedUnwrap` на CCW. Стенд
+  test/xo-view-top.html + xo-view-frame.html (два порта, без `document.domain`, tools/ccwstand.sh `STAND=xo-view`):
+  Firefox — TypeError «'view' member of UIEventInit does not implement interface Window» для `new MouseEvent`,
+  `new UIEvent` и `initMouseEvent` (аргумент 4); наша сборка до правки — `view === other` true во всех трёх.
+  Исправлено: `DirectForeignGlobal` — ячейка глобала из другого компартмента (компартменты по origin) не
+  разворачивается быстрым путём (`DirectReflectorFields` -> Mismatch, ветка `DirectCell` -> nullptr), решение за
+  медленным путём Gecko. `this`-окно уже защищено (`aGlobal` и сравнение реалма, VgeV8Direct.h `DirectUnwrapThis`).
+- gen8 -> gen9: в gen8 текущий компартмент брался из `cx->realm`, а в фазе try (до `DirectFrame`) он не задан; теперь
+  — реалм текущего контекста V8 (контекст создания функции): `argument-foreign-global 3` (MouseEvent, UIEvent,
+  initMouseEvent), `initMouseEvent` совпал с Firefox.
+- ОТКРЫТЫЙ ДЕФЕКТ (медленный путь): конструкторы `MouseEvent`/`UIEvent` с кросс-ориджин `view` принимают окно. Путь
+  найден счётчиками (gen10, временные): `UIEventInit::Init` -> `JS_GetPropertyById` -> `UnwrapObject` ->
+  `UnwrapOneCheckedDynamic` развернул сырой чужой `WindowProxy` (`checked-unwrap-windowproxy-foreign 2`). Попытка
+  поставить проверку `IsPlatformObjectSameOrigin` в `UnwrapOneCheckedDynamic` (gen11) сломала разрешённый кросс-ориджин
+  `win.location` (ccwr: «Permission to call 'get location' denied») и откатана: в SpiderMonkey `CheckedUnwrapDynamic` на
+  сыром `WindowProxy` разворачивает без условий, безопасность стоит раньше — в CCW (`CrossOriginObjectWrapper`) или в
+  `MaybeCrossOriginObjectThisPolicy` для не-CCW (BindingUtils.cpp:3105-3127, 3156-3184). Настоящее расхождение с SM:
+  страница в компартменте A держит CCW окна B, а шим отдаёт Gecko сырой `WindowProxy` (`ValueFromV8`/
+  `ExistingObjectFromV8`; `WrapObjectImpl` намеренно отдаёт сырой объект между веб-компартментами,
+  VgeJsRealms.cpp:285-288). Тот же корень у текста `clone-window`: у нас «Proxy object could not be cloned.»
+  (StructuredCloneHolder.cpp:599-605, класс сырого прокси), у Firefox — DataCloneError по умолчанию. Системная форма
+  (следующая правка): на стороне JSAPI объект, для которого `Rewrap` выбирает не прозрачную политику
+  (CrossOriginObjectWrapper, в том числе кросс-ориджин Location), — CCW компартмента cx, созданный тем же
+  `WrapObjectImpl`, с кэшем в карте компартмента; на стороне JS `ToV8` у такого CCW над глобальным прокси или Location
+  отдаёт цель (идентичность и проверки доступа V8).
+- Ловушки прокси не дыра: `JS_GetProperty` на ячейке `WindowProxy` идёт в `Get` объекта V8 глобального прокси из
+  контекста реалма cx (`AutoV8` -> `cx->v8Context()`), и проверка доступа V8 `WindowAccessCheck` (то же
+  `IsPlatformObjectSameOrigin`) отсекает чужой origin: `new Event("x", crossOriginWindow)` и с кросс-ориджин Location —
+  SecurityError «Permission denied to access property "bubbles"», как в Firefox. `NativeHooksOf` работает только в
+  перехватчиках DOM-прокси (прокси окна создаётся веткой `WindowGlobalProxyToClaim` до шаблонов), у глобала —
+  перехватчики класса (VgeJsClasses.cpp:355-385).
+- Стенд xo-view против Firefox (cmp7): совпадают message-source, cross-origin, init-mouse-view, window/location-as-
+  dictionary, same-view; расходятся mouse-view, ui-view, clone-window — открытый дефект выше.
+
+### CCW кросс-ориджин окна и Location на стороне JSAPI
+
+- Почему окно между веб-компартментами было сырым (строки 192-201 этого журнала): модель Chrome — WindowProxy это
+  `JSGlobalProxy` V8 с проверкой доступа и IC, JS видит сырой прокси. Сторона JS не меняется; CCW нужен только Gecko
+  (JSAPI), как в SpiderMonkey, где страница в компартменте A держит CCW окна B.
+- Первый вариант (сырое сокращение при `IsPlatformObjectSameOrigin`) отклонён критиком и неверен по коду: для
+  `IsCrossOriginAccessibleObject` (WindowProxy, Location) между веб-компартментами `Rewrap` ВСЕГДА выбирает
+  `CrossOriginObjectWrapper::singleton`, в том числе при same-origin (WrapperFactory.cpp:512-520); он проверяет
+  `IsPlatformObjectSameOrigin` на каждой операции, а решение «один раз при обёртке» после смены `document.domain`
+  давало бы полный доступ. Сырое сокращение для окна удалено целиком (`WrapObjectImpl`, `Rewrap`): окно и Location
+  между веб-компартментами на стороне JSAPI всегда CCW через `callbacks->wrap`, кэш в карте компартмента.
+- Прогон этого первого варианта (gen13) падал: `WebCrossOriginTarget` считал обёрткой и сам WindowProxy
+  (`nsOuterWindowProxy` — `js::Wrapper`, `wrappedObject` — внутреннее окно), и `ToV8(WindowProxy)` отдавал внутренний
+  глобал; `SyncLazyPrototype` (VgeJsProxies.cpp:1316) ставил прототип чужому глобальному прокси -> `FromJust`.
+  Исправлено: WindowProxy и глобальный прокси из отображения исключены; самообслуживание обёрток (прототип,
+  `SwapProxies`, запись карты обёрток в `WrapObjectImpl` и `RemapRemoteWindowProxies`, expando прокси) берёт
+  собственный объект через `OwnV8`, `ToV8` = отображение + `OwnV8`.
+- Вход в JSAPI — один помощник `WrapCrossOriginForCaller` (сначала класс: `isProxy`/`JSCLASS_IS_GLOBAL`, затем
+  `IsWindowOrLocation`, затем компартменты; провал `JS_WrapObject` — возврат false, без краша): `ValueFromV8` (обе
+  формы; безбулевая при провале оставляет исключение и даёт undefined), результат `JS_Construct`
+  (VgeJsObjects.cpp:1395, VgeJsObjectOps.cpp:867), прототипы (VgeJsObjectOps.cpp:705, VgeJsClassesMisc.cpp:960, 974).
+  Остальные вызовы `ObjectFromV8` дают функции, встроенные прототипы своего реалма, свой глобал или новые объекты;
+  `MaybeWindowProxy` (VgeJsWrappers.cpp:95) и `WindowAccessCheck` обязаны видеть сырую цель.
+- Выход в V8 (`ToV8`): любая обёртка (не сам WindowProxy) над окном или Location между веб-компартментами
+  (`WebCrossOriginTarget`) отдаёт объект V8 цели — в том числе прозрачный пересыльщик, который `JS_TransplantObject`
+  делает из CCW при навигации (VgeJsWrappers.cpp:446-470).
+- Реалм ячейки WindowProxy при навигации меняется вместе с формой: `JS_TransplantObject` -> `SwapProxies`
+  (`std::swap(a->shape, b->shape)`, VgeJsProxies.cpp:1336).
+- ДЕФЕКТ стороны V8 (стенд критика, подтверждён): xo-domain — фрейм того же origin ставит `document.domain`, верхняя
+  страница обращается к нему по ссылке, взятой до этого. Firefox: SecurityError на `document` и `location.href`;
+  у нас доступ оставался: компартмент общий, токен безопасности V8 был на компартмент, проверка доступа не
+  запускалась. Исправлено как в Chrome: при явном domain у реалма свой токен (`RealmDocumentDomainChanged`, вызов из
+  `ContentPrincipal::SetDomain` после обхода реалмов; токен хранится в `RealmExtra` и переживает `ReattachGlobal`),
+  V8 проверяет доступ при каждом обращении (`WindowAccessCheck` -> `IsPlatformObjectSameOrigin`).
+- Разбор критика после первого прохода (исправлено):
+  - ошибка обёртки не превращается в «успех с undefined»: на bool-форму `ValueFromV8` с проверкой переведены все
+    места, куда страница может передать окно — `InvokeNative` (this, аргументы, new.target; преобразование
+    перенесено внутрь входа в реалм вызываемой функции: аргументы оборачиваются в компартмент, где работает JSNative
+    Gecko, а не вызывающего), ловушки прокси шима (получатель, значения set/define, аргументы вызова),
+    перехватчики индексов окна, `GetById`/`JS_GetElement`/`Reflect.get`, вызов функции (`CallValues`,
+    `Function.prototype.call`), результат скрипта, дескрипторы (`value`), элементы массивов
+    (VgeJsClassesMisc.cpp 829/1523/1694), значения Map/WeakMap (VgeJsBuiltins.cpp 195/935/1121). Безбулевая форма
+    осталась там, где окна нет по построению (JSON.parse, структурный клон — новые объекты, массив совпадения
+    регэкспа, методы `return`/`next` — функции, промисы модулей, свой глобал). `GetPromiseResult` отдаёт значение
+    сырым, без обёртки: так делает SM (js/src/jsapi.cpp:2938-2943 — `promise->value()`/`reason()` в компартменте
+    промиса, обёртку делают вызывающие: `ToJSValue`/`MaybeWrapValue` в PromiseDebugging и PromiseRejectionEvent,
+    Promise.cpp:802 сам разворачивает для отчёта). Первая версия gen15 (булева форма + `mozalloc_handle_oom` на
+    провал) отклонена критиком и по коду: провал обёртки не только OOM — `NewProxyCell` возвращает nullptr и при
+    исключении/прерывании исполнения V8 в `NewInstance`/`SetPrototype` (proxies/VgeJsProxies.cpp:1469-1488);
+  - хук `document.domain` объявлен в своём экспортируемом заголовке `js/friend/VgeSecurity.h` (EXPORTS.js.friend в
+    js/src/moz.build), а не в TracingAPI.h: это API безопасности реалма, а не трассировки; его включают
+    caps/ContentPrincipal.cpp и VgeJsRealms.cpp; `RealmDocumentDomainChanged` проверяет контекст и реалм
+    release-assert'ом;
+  - `this` в CallAsFunction (критик): в API потерян. Встроенная функция вызова V8 кладёт цель на место получателя
+    до вызова колбэка (builtins-x64.cc:2142-2144), поэтому исходный `this` вызова обёртки-функции в
+    `FunctionCallbackInfo` не доходит. Нужна правка форка V8 (сохранить исходный получатель для call-as-function)
+    и нативный стенд ccw-this; следующий пункт после gen15;
+  - `WebCrossOriginTarget` снова требует политику: цель отдаётся только для обёрток с `hasSecurityPolicy()`
+    (CrossOriginObjectWrapper) и для пересыльщика переноса `js::Wrapper::singleton`; Xray и WaiveXray — сами собой;
+  - идентичность ячейки там, где она хранится: запись карты обёрток (`OwnV8`), удерживающие хэндлы значения
+    исключения (`pendingKeep`, VgeJsErrors.cpp:678) и private скрипта (`privateKeep`, VgeJsScripts.cpp:317) —
+    `OwnV8Value`; стековые хэндлы держат SavedFrame, не обёртки окон; ключи `WeakMapPtr` отображаются одинаково при
+    записи и чтении; `WindowProxyKey`/`nextGlobalProxy` работают с сырым WindowProxy, который из отображения
+    исключён.
+- xo-domain (один origin, один компартмент — проверяет сторону V8): Firefox после смены domain фреймом —
+  SecurityError на `document`, `location.href` и свежем `document`, `closed` false, mouse-view true; у нас до правки
+  токена — доступ (string, string, false, string, true).
+- Стенд xo-site (критик: два origin одного сайта, разные компартменты, путь CCW): верх `b.x.localhost:18431`, фрейм
+  `a.b.x.localhost:18432`; (а) до установки domain — SecurityError и TypeError на `new MouseEvent(..., {view})`;
+  обе стороны ставят `b.x.localhost` — доступ открыт, view принимается; (б) фрейм ставит `x.localhost` — доступ по
+  ссылке, взятой при открытом доступе, закрыт (SecurityError на `document` и свежем `document`, `closed` false);
+  (в) `new MouseEvent(..., {view: kept})` дважды подряд в каждом состоянии — Firefox: TypeError, TypeError / true, true
+  / TypeError, TypeError. (`localhost` как domain Firefox не принимает — фрейм `a.b.localhost` не смог его поставить,
+  отсюда третий уровень.)
+- Ожидание до запуска: xo-view целиком как Firefox (mouse-view и ui-view — TypeError, clone-window — DataCloneError
+  Firefox, остальное без изменений); xo-site как Firefox; xo-domain как Firefox (после смены domain — SecurityError на document,
+  location.href и свежий document; `closed` false; mouse-view true — у Gecko здесь один компартмент и нет CCW);
+  ccw-arg, ccwr, cb, co, 6 страниц, нативный стенд — без изменений; window-proxy.html — как до правки (всё как
+  Firefox, кроме старого расхождения bfcache: `bfcache-restored false`, `restored-expando` — отдельный пункт).
+
+### Чужой глобал в коэрсивной сигнатуре: решение уходило мимо медленного пути (найдено по вопросу критика)
+
+- Критик: `initMouseEvent(view)` в стенде xo-site — прямой метод, вход через JSAPI-CCW им не доказан. Проверка по
+  отчёту генератора: `MouseEvent constructor` — `jsapi-inside:coercion-fallback:MouseEventInit` (словарь с `view`
+  читается через JSAPI, путь CCW), `initMouseEvent` в отчёте нет — он целиком на прямом пути.
+- ДЕФЕКТ: прямой путь `initMouseEvent` — коэрсивная сигнатура (тело с преобразованиями по порядку аргументов).
+  Интерфейсный аргумент там разворачивается `DirectUnwrap`, и при nullptr сразу бросается TypeError
+  (Codegen.py `coercedArgument`, сгенерированный MouseEventBinding.cpp `v8_initMouseEvent_sig0_body`, аргумент 4).
+  Для глобала чужого компартмента `DirectUnwrap` возвращает nullptr по `DirectForeignGlobal` — запись выше
+  («решение за медленным путём Gecko») для этой формы ложна: до медленного пути дело не доходит. Следствие: когда
+  оба фрейма поставили `document.domain` и Firefox принимает `view` (CCW прозрачный, `CheckedUnwrap` проходит), мы
+  бросаем TypeError. Основной путь (`guardsAndConversions` вне коэрсии), словари и юнионы при nullptr возвращают
+  false — там медленный путь уже был.
+- Правка: в коэрсивной сигнатуре каждый интерфейсный аргумент получает guard
+  `DirectForeignGlobalValue(isolate, info[i])` (VgeV8Direct.h) — глобал DOM из другого компартмента; guard стоит
+  до тела, т.е. до любых преобразований с побочными эффектами, и отдаёт вызов `DirectSlowPath` — решает Gecko
+  (`UnwrapObject` на CCW).
+- Ожидание gen16 до запуска: xo-site — `initMouseEvent` в открытом состоянии true, true (как Firefox), в закрытых —
+  TypeError, TypeError; `bindingpath argument-foreign-global` растёт на вызовах `initMouseEvent` с чужим окном;
+  xo-view, xo-domain и остальные стенды — как в gen15.
+
+### Нативный стенд: Xray держит цель, ключ карты обёрток уходит со смертью цели
+
+- Стенд — runtime/VgeWrapperStand.cpp, `VgeBedrockTest.exe <страница>` с `VGE_WRAPPER_STAND=1`, после загрузки
+  страницы и до закрытия окна. Глобал с системными principals — `xpc::PrivilegedJunkScope()` (xpcpublic.h:616).
+  Две цели без других путей (требование критика 04:09): (а) обычный объект контента (`JS_NewPlainObject`,
+  свойство `vgeValue` = 7391041), без натива и кэша обёртки; (б) узел `Text` с данными "7391042", вставлен в
+  `body` и снят, `RefPtr` стенда отпущен до уборки — натив держит только рефлектор (кэш обёртки держит якорь
+  слабо, сырым указателем, nsWrapperCache.h:133-140), рефлектор — только private обёртки. `JS_WrapObject` в
+  реалме системного глобала идёт в `WrapperFactory::Rewrap`: цель с контентными principals, система её поглощает,
+  обратного нет — `securityWrapper = false`, `wantXrays = true`, `SelectWrapper` -> `PermissiveXrayJS` для (а),
+  `PermissiveXrayDOM` для (б) (WrapperFactory.cpp:545-565, 433-438). Непрозрачная обёртка в направлении система
+  -> контент не возникает (её выбирает только `securityWrapper`, т.е. цель не поглощается получателем).
+  Обёртки держатся `JS::PersistentRooted`.
+- Часть 1, удержание: 3 раунда (`GarbageCollectNow`, `CycleCollectNow`, `GarbageCollectNow`) без обработки событий;
+  затем ячейка цели обязана быть живой (`ObjectCellLive`: компактная — без бита смерти, иначе — на своём месте в
+  `objectCells`; проверка до чтения, чтобы не читать освобождённое), и чтение через Xray обязано вернуть заранее
+  записанное значение: `vgeValue` = 7391041, `data` = "7391042". Путь удержания по коду: корень -> `RootMarker`
+  (VgeJsRuntime.cpp:39-45) -> якорь обёртки (прокси создаются с якорем, VgeJsProxies.cpp:1450) -> `Anchor::Trace`
+  -> объект V8 обёртки -> `TraceWrapper` -> `TraceCellSlots` -> `privateSlot`.
+- Часть 2, ключ карты: корни сняты, 3 раунда; цель (б) обязана умереть; запись `CompartmentExtra::wrappers` системного
+  компартмента с ключом-адресом цели обязана исчезнуть (`ForgetWrapperKey` в `FreeDeadCompactCells`); прямой
+  размер карты печатается до и после (в нём есть и чужие записи, умирающие в тех же уборках, поэтому решает
+  наличие ключа, а не разность). Переиспользование адреса доказывается: новые рефлекторы `Text` создаются
+  (и держатся) до тех пор, пока адрес не совпадёт со старой целью, не больше 100000; не совпал — «условие не
+  воспроизведено», FAIL. После совпадения новая обёртка того же адреса обязана вести на новую цель.
+- Мутации — define в moz.build каталога jsapi на одну сборку (запись в журнал о сборке, затем define убирается и
+  сборка повторяется): `VGE_MUTATION_SKIP_WRAPPER_PRIVATE` (`TraceCellSlots` не трассирует `privateSlot` у прокси-
+  обёрток) — часть 1 обязана упасть у обеих целей (ячейка мертва или значение неверно);
+  `VGE_MUTATION_SKIP_FORGET_WRAPPER_KEY` (`FreeDeadCompactCells` и `FreeObjectCell` не зовут `ForgetWrapperKey`) —
+  часть 2 обязана упасть на записи карты.
+- Ожидание до запуска: на обычной сборке обе части PASS, обёртка — Xray (`xpc::IsXrayWrapper`), развёртка даёт
+  цель; на каждой мутации — FAIL своей части.
+- Результат, первый заход: обычная сборка — обе части PASS (Xray обеих целей, `PreservingWrapper` no, 7391041 и
+  "7391042" через Xray, ключ карты ушёл, карта 7 -> 5, адрес переиспользован с первого рефлектора). Мутация
+  `SKIP_WRAPPER_PRIVATE` (define в jsapi/moz.build, в backend.mk объектной сборки есть, obj пересобран) — тоже PASS:
+  стенд в таком виде недействителен.
+- ДЕФЕКТ, найден по коду: слоты прокси трассировались дважды, а `handler->trace` — дважды. `TraceAnchoredCell` звал
+  `TraceCellSlots` (у прокси обходил private, reserved, expando), затем `TraceCellHooks` -> `clasp->doTrace`, а у
+  любого прокси это `ProxyTrace` (proxies/VgeJsProxies.cpp:946-962: expando, private, reserved и `handler->trace`),
+  и затем ещё раз `handler->trace`. У каждого прокси cOps — `js::ProxyClassOps`: флаг `JSCLASS_IS_PROXY` ставит
+  только макрос `PROXY_CLASS_WITH_EXT` (js/public/Proxy.h:727-729), он же задаёт cOps. Лишняя работа маркировки на
+  каждом прокси (100000 на тестовой странице) и мутация, отключавшая только один из путей. Исправлено:
+  `TraceCellSlots` у прокси ничего не делает, `TraceCellHooks` зовёт только `clasp->doTrace`; `ShapeFor` проверяет
+  release-assert `cOps == &js::ProxyClassOps` у прокси-формы; expando в `ProxyTrace` — через
+  `js::UnsafeTraceManuallyBarrieredEdge` (поле объекта, не корень; реализация та же, `onObjectEdge`). Мутация
+  перенесена в `ProxyTrace`. Снимок кучи V8 (временный `PrintRetainers`) пути не дал — рёбра шима (якорь -> слоты
+  ячейки) в нём не видны; инструмент удалён.
+- Результат, второй заход (мутации — строкой `DEFINES` в moz.build на одну сборку, затем строка убрана; в итоговой
+  сборке `VGE_MUTATION` нет ни в backend.mk jsapi и jsapi/proxies, ни в `git diff -- '*moz.build'`):
+  `SKIP_WRAPPER_PRIVATE` — обе цели DEAD после уборок, часть 1 FAIL, часть 2 не запускалась, код выхода 1;
+  `SKIP_FORGET_WRAPPER_KEY` — часть 1 PASS, ключ после смерти цели остался (карта 7 -> 7), часть 2 FAIL, код
+  выхода 1; обычная сборка — обе части PASS, код выхода 0. Совпадает с ожиданием.
+
+### Открытые пункты (по приоритету)
+
+1. (ответ по коду — раздел выше; остаётся стенд) Держит ли private кросс-компартментной обёртки цель при чёрной маркировке V8 и в сером проходе. Ячейка прокси
+   хранит цель как `JS::Value` в `values()->privateSlot`; чёрная маркировка V8 слоты ячеек не видит (`Anchor::Trace`
+   метит только `mWrapper`), серый проход видит их через `Anchor::TraceGray` -> `TraceCellSlots`. Если цель
+   держится только серым проходом — обёртка, достижимая из JS, при сборке без серого прохода теряет цель:
+   use-after-free. Проверить по коду (как шим прокидывает цель CCW в V8) до всего ниже.
+2. Ключи `CompartmentExtra::wrappers` мёртвых якорных целей (VgeJsRealms.cpp:290-307): «чужая обёртка»
+   недостижима, пока обёртка держит цель (значение — слабый `Global`, `find` проверяет `IsEmpty`); остаётся
+   утечка записи на каждую мёртвую обёрнутую цель. Правка: бит `wrapperKey` в якоре -> тег 0x2 мёртвого слова ->
+   `ForgetWrapperKey` в `FreeDeadCompactCells` (эпилог, до `SweepDyingRealms`); старый путь — в
+   `FinalizeAnchoredCell`. Стенд — нативный в runtime (обычная страница обёртку не-глобального рефлектора не
+   создаёт: компартмент на origin): второй глобал с системными principals, `JS_WrapObject` Text-узла, смерть, новый
+   Text; стенд обязан доказать переиспользование адреса (freeList LIFO: первый новый Text после эпилога получает
+   последний освобождённый адрес; не совпал — «условие не воспроизведено», ошибка, не PASS); замер — прямой размер
+   карты (без `computed_`); мутация — env-флаг пропуска `ForgetWrapperKey` в тестовой сборке, без отката кода.
+3. Компактная ячейка прокси: `ProxyDataLayout` + `values()` встроены в ячейку (js/public/Proxy.h:446-470,
+   `ProxyDataOffset` = 8), поэтому ячейка прокси = форма + handler + expando + private + reserved × N (+ `Anchor*`),
+   пулы по размеру; запись `ProxyRecord` в `st.proxies` (unordered_map, узел на каждый прокси,
+   VgeJsProxies.cpp `NewProxyCell`) переезжает в биты якоря.
+- Скрипты сборки и правки файлов — только инструментами Write/Edit (heredoc в lazy1.sh и в дописке этого журнала
+  01:1x нарушали правило пользователя).
+
+### Скорость: Speedometer 3.1 после переписывания биндингов (решение пользователя 2026-11-21 — сначала скорость)
+
+- Прогон: Magma gen15 (xul.dll 10:27, в нём незакоммиченный раунд CCW — см. docs/deferred-security.md), Chrome
+  (playwright chromium-1228) и Firefox на той же машине; все три с окном, свежий профиль, perf-слот; страница
+  `wrap2.html` берёт `benchmarkClient._formattedCSVResult()` и шлёт итог POST на локальный сервер, конец прогона —
+  появление файла результата (<gecko-src>-build-logs\sp3\<label>.txt), не строка лога.
+- Ожидание до запуска: Chrome около 26.9 и Firefox около 26.8 (прошлые прогоны 2026-11-20); Magma выше прошлых
+  12.4, потому что с тех пор прямые конструкторы, юнионы со словарями и прямые сеттеры убрали часть JSAPI-входов,
+  но ниже Chrome вдвое не закрывает — основная доля времени, по прошлому профилю, в путях вне биндингов.
+- Результат: Magma gen15 10.9 / 10.7 / 10.7 / 11.1, Firefox 22.0 / 23.2, Chrome 24.0 / 25.7 / 24.8 / 25.6. Firefox
+  (тот же Gecko) близок к Chrome, разрыв Magma/Firefox около 2,1 раза. Самый большой разрыв по подсюитам:
+  TodoMVC-WebComponents 3,50, Charts-chartjs 3,46. Ожидание «выше 12.4» не подтвердилось.
+
+### Профиль Charts-chartjs: главный поток ждёт фоновую серую маркировку в CC
+
+- Профиль Gecko (stackwalk + js, 1 мс, GeckoMain), Magma gen15, `suites=Charts-chartjs&iterationCount=150`,
+  окно 18,8 с, занято 9946 мс: `CC (Free Snow White)` — 2004 мс (20%). Стек: `SnowWhiteKiller::Trace` ->
+  `js::gc::detail::CellIsMarkedGrayIfKnown` -> `CanCheckGrayBits` -> `EnsureGrayBits` ->
+  `std::future<GrayResult>::get()` — главный поток ждёт, пока фоновая задача достроит серые биты после сборки V8
+  (VgeJsHeapGraph.cpp:751-761 `std::async`, применение — `GrayApplyTask`).
+- В SM `CellIsMarkedGrayIfKnown` ничего не ждёт: «серый» только если бит серый и `CanCheckGrayBits` (js/src/gc/GC.cpp
+  6075-6083); при невалидных серых битах ответ false. У нас пока расчёт идёт, `grayBitsValid` и так false
+  (`InvalidateGrayBits`, VgeJsHeapGraph.cpp:817), но `CanCheckGrayBits` блокировал до готовности.
+- Правка: `CanCheckGrayBits` применяет результат только если он уже готов (`wait_for(0)`), иначе — false без ожидания.
+  Остальные потребители, которым нужны точные биты (`UnmarkGrayGCThingRecursively`, `TraceWeakMaps`,
+  `MaybeClearWeakRefTargets`), ждут как прежде.
+- Ожидание до прогона: в профиле chartjs нет `std::future<GrayResult>::get` под `SnowWhiteKiller`; Charts-chartjs
+  (один прогон, 10 итераций) с 140 мс к примерно 110 мс за итерацию (снимаются ~20% занятого времени главного потока).
+  В сборку также входит `GetPromiseResult` (сырое значение, как SM) — в дереве с прошлого раунда; guard в Codegen.py
+  в сборку `binaries` не попадает (биндинги генерируются в export).
+- Результат gen16 (одна подсюита, 10 итераций): Charts-chartjs 154 мс за итерацию — ожидание не подтвердилось.
+  Ожидание CC шло в простое между шагами (`IdleTaskRunner` -> `CCRunnerFired`) и в измеряемое время не входило.
+  Ожидание не исчезло, а переехало: `nsCycleCollector::BeginCollection` -> `FixGrayBits` -> `js::AreGCGrayBitsValid`
+  -> `EnsureGrayBits` -> `future::get` — 2033 мс в нативном профиле. Оставлено открытым пунктом (простой, не шаг теста).
+- Почему первый профиль не показал работу внутри шага: наш `JS::ProfilingFrameIterator` (jsapi/gc/VgeJsProfiling.cpp
+  352-409) отдаёт всем JS-кадрам один адрес стека — SP листа; при слиянии с нативным стеком у сэмплов внутри JS не
+  остаётся ни одного нативного кадра (проверено: 0 из 4556 сэмплов под `runSync`). Профиль только со `stackwalk`
+  (без `js`) показывает нативные кадры через JIT — по нему дальше.
+- Нативный профиль шага `click` (5257 мс): `SkCanvas::drawPath` -> `SkBitmapDevice` 2611 мс — canvas растеризуется
+  Skia на CPU; `CanvasRenderingContext2D_Binding::v8_fill` 1838 мс. В логе запуска
+  `ACCELERATED_CANVAS2D: blocked Disabled by GPU Process disabled` (gfxPlatform.cpp:3351-3354). Pref
+  `gfx.canvas.accelerated.allow-in-parent=true` включает feature, но цель остаётся Skia: ускоренный canvas создаётся
+  только в процессе контента (`CanvasRenderingContext2D::TryAcceleratedTarget`, CanvasRenderingContext2D.cpp:1967-1972).
+- Разложение разрыва (одна подсюита Charts-chartjs, 10 итераций): Firefox 41 мс (ускоренный canvas), Firefox с
+  `gfx.canvas.accelerated=false` 80 мс, Magma 143 мс (canvas на CPU). Из 102 мс разрыва 39 мс — canvas на CPU вместо
+  GPU (конфигурация однопроцессного Gecko), 63 мс — JS-сторона при одинаковом программном canvas (V8, вызовы API, шим).
+
+### Прототипы DOM заполнялись по свойству с переходом карты на каждое
+
+- Нативный профиль шага `click` без Skia (3307 сэмплов): 416 (12,6%) — `HTMLElement.style` ->
+  `CSSStyleProperties_Binding::CreateInterfaceObjects` -> `JS_DefineProperties` -> `DefineNativeAccessorById` ->
+  `v8::Object::DefineProperty`; под ним `TransitionToAccessorProperty`, `ShareDescriptor`, `CopyInsertDescriptor` —
+  каждое из сотен свойств CSS добавляется переходом карты с копией массива дескрипторов (квадратично по числу
+  свойств), на каждой новой странице (каждая итерация Speedometer грузит страницу заново).
+- Механизм V8 для этого: объект, ставший прототипом, переводится в словарь (режим настройки прототипа):
+  `v8::Object::SetPrototype` -> `MapUpdater::ApplyPrototypeTransition` -> `CopyForPrototypeTransition` ->
+  `Map::SetPrototype(..., enable_prototype_setup_mode = true)` (map.cc:1911, map.h:742) -> `OptimizeAsPrototype` ->
+  `NormalizeProperties` (js-objects.cc:5100-5140); при первом использовании через IC `MakePrototypesFast`
+  (js-objects.cc:5063) один раз переводит его в быстрый режим.
+- Правка, первая версия (gen17): `JS_DefineProperties` и `JS_DefineFunctions` перед циклом делали объект прототипом
+  служебного объекта (`SetPrototype`), если его класс — прототип интерфейса DOM (`JSCLASS_IS_DOMIFACEANDPROTOJSCLASS`
+  и `IsInterfacePrototype(mType)`, dom/bindings/DOMJSClass.h:463-479, 569-590). Критик: это включение внутренней
+  эвристики V8 через мусорный объект, обход. Окончательная форма: прототип интерфейса DOM — прототип с рождения (его
+  класс так объявлен), поэтому он отмечается при создании, в `JS_NewObjectWithGivenProto` (BindingUtils.cpp:1233
+  создаёт его там), прямым вызовом нового API форка `v8::vge::MarkAsPrototype` (include/v8-vge.h, src/api/api.cc) ->
+  `JSObject::OptimizeAsPrototype` (тот же путь, что V8 проходит для F.prototype, js-function.cc:890). Служебный объект
+  и правка в `JS_DefineProperties`/`JS_DefineFunctions` удалены. Экземпляры не трогаются (у прототипной карты нет
+  общих карт).
+- Ожидание до прогона: в нативном профиле `click` под `CreateInterfaceObjects` нет `ShareDescriptor` и
+  `TransitionToAccessorProperty`, доля `CreateInterfaceObjects` падает с 12,6% к нескольким процентам (остаются
+  создание функций-аксессоров); Charts-chartjs (одна подсюита) на 5–10 мс быстрее 143 мс.
+- Результат gen17: `CreateInterfaceObjects` 416 -> 260 сэмплов (12,6% -> 8,0% от `click` без Skia), `ShareDescriptor` и
+  `TransitionToAccessorProperty` из верха ушли; остаток — создание функций-аксессоров (`NewNativeFunction` 119).
+  Charts-chartjs 139 мс за итерацию (разброс итераций 119–196).
+
+### Повторная ленивая компиляция: кэш кода снимался до выполнения, делазификации не собирались
+
+- Тот же профиль: `Runtime_CompileLazy` 467 сэмплов (14,3% от `click` без Skia) — функции страницы компилируются
+  заново на каждой итерации, хотя модуль берётся из кэша скриптов в памяти.
+- В SM, пока идёт сбор делазификаций, лениво скомпилированные функции дописываются в тот же стенсил, что лежит в
+  кэше скриптов, и следующая загрузка получает их скомпилированными (контракт: js/public/experimental/JSStencil.h
+  248-255 — возвращается тот же стенсил, что передан в Start). Gecko начинает сбор при каждом создании модуля из кэша
+  (dom/script/ModuleLoader.cpp:350-363) и останавливает его через `AbortCollectingDelazifications` после события load
+  (`ScriptLoader::MaybeUpdateDiskCache` -> `StopCollectingDelazifications`, ScriptLoader.cpp:4355-4375) или при уничтожении.
+- У нас `StartCollectingDelazifications` только ставил флаг (VgeJsStencil.cpp:754-766), кэш кода снимался при первом
+  создании, до выполнения (`EnsureCodeCache`, :658) — в нём только функции верхнего уровня.
+- Правка: Start запоминает стенсил в `ScriptData::collectingStencil`; Abort пересоздаёт `stencil->codeCache` через
+  `v8::ScriptCompiler::CreateCodeCache` по выполненному скрипту или модулю (`V8ModuleOfScript`, VgeJsModules.cpp) —
+  в кэш попадают функции, скомпилированные за время сбора; следующее создание читает его `kConsumeCodeCache`.
+- Ожидание до прогона: в нативном профиле `click` доля `Runtime_CompileLazy` падает с 14,3% (функции, скомпилированные
+  до события load, больше не компилируются); Charts-chartjs быстрее 139 мс.
+- Результат: gen18 — 359 сэмплов (11,8%), gen19 — 430 (13,7%), не снято. Счётчики путей (gen20, `VGE_BINDING_STATS`):
+  ни одного `stencil-module-*` и `stencil-executed-cache-stored` — модули chartjs не берутся из кэша скриптов Gecko,
+  а компилируются каждую итерацию заново; правка gen18 на этом пути не работает.
+
+### Кэш компиляции изолята V8 не совпадал: уникальный referrerId в опциях хоста
+
+- `OriginFor` (VgeJsScripts.cpp:508-526) клал в `host_defined_options` `[тип, referrerId]`, а `referrerId` новый на
+  каждое создание (`NewReferrerId`). Ключ кэша компиляции изолята сравнивает эти опции поэлементно
+  (`ScriptCacheKey::MatchesScript`, src/objects/compilation-cache-table.cc:283-296); кэш включён и для модулей
+  (src/codegen/compiler.cc:4068-4082, исключены только extension и REPL). Поэтому повторная загрузка того же скрипта
+  в новом iframe никогда не попадала в кэш V8 и компилировала всё заново, включая ленивые функции. Chrome (Blink)
+  кладёт в опции хоста данные, одинаковые для одного скрипта, и попадает в кэш.
+- Правка (форма Blink): опции хоста — только тип скрипта. Жизнь `ScriptData` привязывается слабой ссылкой к
+  настоящему массиву опций скрипта после компиляции (`LinkCompiledScript`; массив берётся новым API форка
+  `v8::vge::ScriptHostDefinedOptions` для `UnboundScript`/`UnboundModuleScript` и
+  `Function::GetScriptOrigin().GetHostDefinedOptions()`); при общем скрипте на несколько реалмов к одному массиву
+  привязано несколько `ScriptData`. `gScriptsByV8Id` — multimap, `ScriptDataByV8Id(id, реалм)` выбирает по реалму:
+  `GetScriptedCallerGlobal`/`GetScriptedCallerPrivate` — incumbent-реалм (`Isolate::GetIncumbentContext`),
+  `ScriptForFunction` — реалм создания функции, SavedFrames — текущий реалм (principals) и любой `ScriptData`
+  скрипта (`mutedErrors`); при заданном реалме без совпадения ответ — nullptr (критик), вызывающий идёт своим
+  запасным путём. Ссылающийся скрипт для `import()` находится по тождеству настоящего массива опций хоста, который
+  V8 передаёт в колбэк (`aHostDefined`), и реалму вызова (`ScriptDataForImport` по `ScriptLink`): разные скрипты
+  (в том числе разные inline-скрипты одного документа) — разные V8-скрипты и разные массивы.
+- Остаётся: при общем скрипте (одинаковые текст, имя и опции) в одном реалме два экземпляра с разными параметрами
+  загрузки (nonce) для `import()` неразличимы; principals кадра SavedFrames при общем скрипте разных origin берутся из
+  текущего реалма — в отложенных вопросах безопасности.
+- Сборка gen21 остановлена: правки ScriptDataForImport вносились во время компиляции (нарушение правила), пересобрано
+  как gen22.
+- Результат gen22 (профиль Gecko stackwalk, 1 мс, `suites=Charts-chartjs&iterationCount=150`, те же условия, что
+  gen19): `Runtime_CompileLazy` и разбор (`Parser::*`) из шага `click` ушли (gen19 — 430 сэмплов, 13,7%); сэмплов
+  `click` без Skia 3138 -> 2681; счёт подсюиты под профайлером 7.00 (gen19) -> 7.86. Ошибки в логе прежние
+  (Places, shader cache).
+- Регрессионные стенды gen22 — как gen15/gen18. Стенд `test/run-script-lifetime.py` на gen22: FAIL, два пункта.
+  (а) Хост завершился с 0x80000003: `MOZ_RELEASE_ASSERT(!state->inV8Gc, "FinishIncrementalGC called inside a V8 GC
+  callback")` (jsapi/gc/VgeJsGc.cpp:462) при завершении воркера: `GCEpilogue` (jsapi/VgeJsRuntime.cpp:607-610) зовёт
+  `JSGC_END` -> `WorkerJSRuntime::CustomGCCallback` -> синхронный CC -> `BeginCollection` ->
+  `FinishAnyIncrementalGCInProgress` (nsCycleCollector.cpp:3937, 3580-3585), а `cycleOpen`/`inV8Gc` сбрасываются
+  позже, в `GcState::Epilogue` (jsapi/gc/VgeJsGcState.cpp:188, 204). Состояние введено коммитом b953828d70
+  (2026-11-21 05:33), не правками этого раунда; в SM `JSGC_END` приходит после конца сборки. Открытый пункт.
+  (б) После сборки осталось 76 `ScriptData` (допуск 50, 2026-11-18 было 26). Подозрение на правку gen16:
+  `CanCheckGrayBits` без ожидания отвечает «не серый», пока фоновый расчёт не готов; если сборка V8 случилась посреди
+  инкрементального CC, объекты для CC выглядят чёрными и циклы не собираются; в SM такого окна нет (серые биты валидны
+  сразу после сборки). На скорость правка не влияла (ожидание было в простое) — возвращено прежнее поведение (ждать),
+  проверка — тот же стенд на gen23.
+- gen23 (ожидание серых битов возвращено): осталось 126 — число скачет между прогонами (76, 126), правка серых битов не
+  причина; во всех прогонах падали все 8 воркеров.
+- Правка падения (gen24): `Trampoline` откладывает `JSGC_END` (`GcState::endPending`), если `inV8Gc` ещё стоит;
+  `GcState::Epilogue` в конце ветки major — после `cycleOpen = false`, `GC_CYCLE_END` и телеметрии — его доставляет;
+  порядок SM (`JSGC_END` после конца сборки). Minor-сборка и шаг инкрементальной маркировки `JSGC_END` не шлют
+  (`IsMajor(currentType)`), поэтому и не откладывают; отложенный END живёт только внутри цепочки эпилогов той же сборки
+  V8. Результат gen24: `run-script-lifetime.py` PASS, падений нет, осталось 26 `ScriptData` (как 2026-11-18). Утечка
+  была следствием падений воркеров. Ожидание в `CanCheckGrayBits` оставлено (семантика SM).
+- Путь общего скрипта (критик): тот же стенд без `--no-compilation-cache` на gen24 — FAIL, осталось 126 `ScriptData`,
+  из них с ячейкой 24, живых привязок к V8-скриптам 126: 100 `ScriptData` мёртвых фреймов (50 фреймов × 2 модуля)
+  держит только привязка к общему V8-скрипту, а скрипт держит кэш компиляции V8. Каждая перезагрузка того же скрипта,
+  пока он в кэше, добавляла `ScriptData` с `privateValue` (LoadedScript своего документа) — утечка.
+- Правка (gen25): `ForgetRealmScripts` (из `DestroyRealm`, VgeJsRuntime.cpp:440-460, когда объекты реалма мертвы и
+  кадров из него быть не может) снимает привязки `ScriptData` этого реалма к V8-скриптам (`ScriptLink`) и отпускает
+  данные (`MaybeReleaseScriptData`). Ожидание: оба варианта стенда (с кэшем компиляции и без) — PASS, осталось около 26.
+- gen25: с кэшем всё ещё 126. Перепись gen26 (добавлены `without_realm` и число реалмов): реалмы фреймов умерли
+  (`realms 3`), у 100 `ScriptData` реалм обнулён, привязки остались — ошибка порядка в правке: первый цикл
+  (`gScriptsByV8Id`) обнулял `realm`, второй (`gReferrers`) уже не находил совпадений. gen27: порядок исправлен.
+  Вариант без кэша — PASS 26; вариант с кэшем при 6 проходах сборки по 300 мс — 126 при `realms 55` (реалмы фреймов
+  ещё не умерли); с `passes=30&interval=500` — PASS 26.
+- Профиль gen28 (Charts-chartjs, счёт под профайлером 8.05): `DefineNativeAccessorById` 294 сэмпла, из них
+  `NewNativeFunctionImpl` 181 (держатель, `v8::Function::New`, ячейка `NewObjectCell` 60) и `IdToFunctionName` 79 —
+  имя `"get x"`/`"set x"` собирается и интернируется заново для каждого аксессора на каждой странице.
+- Правка (gen29): имена аксессоров кэшируются в рантайме по закреплённому атому имени свойства
+  (`JSRuntime::getterNames`/`setterNames`, значение — закреплённый атом); ключ берётся только у закреплённых атомов
+  (`PropertySpecNameToPermanentId` закрепляет имена свойств DOM), иначе прежний путь. Объём ограничен числом
+  аксессоров DOM, как постоянные атомы SM. Ожидание: `IdToFunctionName` под `DefineNativeAccessorById` около нуля.
+- Результат gen29: `IdToFunctionName` 92 — кэш не попадал: `JS::PropertySpecNameToPermanentId` (classes/VgeJsFunctions.cpp
+  808-813) не закреплял атом и каждый раз атомизировал имя из строки спецификации (в SM id постоянный).
+- Правка (gen30): `PropertySpecNameToPermanentId` кэширует закреплённый атом по указателю на статическую строку имени
+  (`JSRuntime::permanentNames`); символы и целые id — прежний путь. Ожидание: `PropertyNameToId` и `IdToFunctionName`
+  под `CreateInterfaceObjects` около нуля.
+- Результат gen30: `CreateInterfaceObjects` 294 -> 248 сэмплов, имена ушли; остаток — `NewNativeFunctionImpl` 156
+  (`NewObjectCell` 52, `v8::Function::New` 46 — новая `SharedFunctionInfo` на каждую функцию каждой страницы).
+
+### Функции-аксессоры из шаблона на изолят (форма Blink), ячейка функции — по требованию
+
+- Критик: два кэша подряд вокруг одного места; системная форма — `FunctionTemplate` на изолят: одна
+  `SharedFunctionInfo` на нативную функцию на весь изолят, имя и длина в шаблоне.
+- Препятствие: callback-и брали вызываемую функцию (ячейку с native/jitinfo) из держателя в `info.Data()`, а
+  нативные функции Gecko берут JitInfo из вызываемой функции. В `FunctionCallbackInfo` слот `kTargetIndex` — либо
+  `JSFunction`, либо `FunctionTemplateInfo` (оптимизированный вызов), см. v8 src/api/api.cc:12411-12431, поэтому
+  вызываемую функцию оттуда надёжно не взять.
+- Форма: запись `NativeTemplate {native, jitinfo, nargs, имя, шаблон}` на изолят (`ClassesState::nativeTemplates`,
+  ключ — native, jitinfo, nargs, get/set, закреплённый атом имени свойства); данные шаблона — `v8::External` на запись;
+  имя — `SetClassName` (имя функции шаблона берётся из class_name, v8 src/objects/templates.cc:49-56). Реалм вызова —
+  текущий контекст (callback выполняется в контексте вызываемой функции); вызываемая функция, когда нужна (медленный
+  путь, статистика), — `template->GetFunction(текущий контекст)` (кэш инстанцирования V8 на контекст). Ячейка
+  функции создаётся лениво в `ObjectFromV8`: новый API форка `v8::vge::ApiFunctionData` отдаёт данные API-функции, и
+  запись из множества `nativeTemplateSet` даёт слоты native/jitinfo/имя. `DefineNativeAccessorById` ставит аксессор
+  на объект V8 напрямую (`DefineTemplateAccessorById`: `AutoNoResolve`, `PropertyDescriptor`, атрибуты как
+  `PropertyDescriptor::Accessor`), без ячеек. Кэш имён аксессоров (gen29) удалён — имя считается только при создании
+  шаблона; постоянные id имён свойств (gen30) остаются — это семантика SM и ключ шаблона.
+- Ожидание: под `DefineNativeAccessorById` нет `v8::Function::New`, `NewObjectCell`, `IdToFunctionName`; доля
+  `CreateInterfaceObjects` в шаге `click` заметно ниже 248 сэмплов; регрессионные стенды и стенд жизни скриптов как
+  раньше.
+- Результат gen31: `CreateInterfaceObjects` 248 -> 193; `Function::New`, ячейка и имена ушли; остаётся
+  `InstantiateFunction` 50 (первое создание в контексте, модель затрат Chrome). Семантика (test/accessor-template-check.html,
+  против Firefox): name/length, атрибуты, один геттер на повторные обращения, чужой this и `new` — TypeError, геттер фрейма
+  свой и с Function.prototype фрейма — совпадает; отличие `toString` («function get nodeName()») записано в
+  tools/engine-differences.tsv. Контекст callback-а = контекст создания callee: `Generate_CallFunction` входит в
+  `JSFunction::context_` (v8 builtins-x64.cc:2637-2640), оптимизированный код не встраивает API-вызовы между
+  контекстами (:4864-4865). gen32: `FindNativeAccessorTemplate` на `unordered_map`. Стенды gen32: как раньше
+  (rpc — первый прогон без вывода за 15 с, повтор с 40 с совпал с эталоном), script-lifetime PASS в обоих вариантах.
+
+### TodoMVC-WebComponents: полный захват стека на каждый колбэк
+
+- Нативный профиль (gen32, `suites=TodoMVC-WebComponents&iterationCount=150`), шаг `click` 1207 сэмплов:
+  `v8::StackTrace::CurrentStackTrace` — 147 (12%) своего времени, плюс `OptimizedJSFrame::Summarize` 23. Вызывающие:
+  `JS::HideScriptedCaller` из `AutoEntryScript` (реакции custom elements), `DirectEnterEntry` (`CallSetup` колбэков
+  жизненного цикла и обработчиков событий), `AutoNoJSAPI`; и `CallerIsHidden` из `GetScriptedCallerGlobal`
+  (`addEventListener`, `requestAnimationFrame`). `CurrentFrameCount` (classes/VgeJsClassesMisc.cpp) строил полный
+  стек до 65536 кадров на каждый вызов — O(глубины) на колбэк; в SM `HideScriptedCaller` помечает текущую активацию, O(1).
+- Правка (gen33): вместо числа кадров запоминается адрес верхнего JS-кадра — новый API форка
+  `v8::vge::TopmostJavaScriptFrame` (`JavaScriptStackFrameIterator`, fp первого JS-кадра; при работе нативного кода
+  верхний кадр — выход из JS, v8 src/execution/frames.cc:380-384, frames.h:1880-1888). «Скрыт», если верхний JS-кадр тот
+  же, что при `HideScriptedCaller`; новый вход в JS даёт кадр выше — вызывающий виден. Семантика прежняя, O(1).
+- Ожидание: `CurrentStackTrace` под `HideScriptedCaller`/`CallerIsHidden` исчезает (остаётся `TopFrame` с одним кадром);
+  стенд колбэков (cb) как раньше.
+
+- Результат gen33: `CurrentStackTrace` ушёл (остался `StackFrameIterator::Advance` 10); шаг `click` 1207 -> 1061;
+  счёт подсюиты под профайлером 13.1 -> 15.4. Стенды как раньше, cb совпадает с Firefox.
+
+### Сборка самого Gecko: без PGO и LTO, канал Nightly с диагностическими проверками
+
+- Профиль WebComponents gen33 по владельцу: Gecko (DOM 35%, layout 10%, стили 5%) — половина шага `click`, около
+  35 мс на итерацию, тогда как Firefox проходит весь тест за 20 мс (sp3-firefox-r1): та же работа Gecko у нас медленнее,
+  чем весь Firefox. Эмуляция JSAPI — 21% по владельцу, размазана (DescriptorFromV8 2,2%, ObjectFromV8 2%,
+  DirectReflectorFields 1,7%, NewObjectCell 1,5%).
+- Конфигурация нашей сборки (config.status объектной папки): `MOZ_PGO` пуст, LTO нет, `NIGHTLY_BUILD=1`,
+  `EARLY_BETA_OR_EARLIER=1`, `MOZ_DIAGNOSTIC_ASSERT_ENABLED=1`. Эталон сравнения — релизный Firefox (PGO, кросс-языковой
+  LTO, релизный канал без диагностических проверок). V8 у нас с PGO и ThinLTO (docs/v8-pgo.md), сам xul — нет.
+- Следующий шаг: сборка Gecko так, как поставляется Firefox — PGO по нашей нагрузке, LTO, релизный канал; сначала
+  прочитать процедуру Mozilla (build/pgo, mozconfig релиза), затем сравнить подсюиты.
+- Процедура Mozilla (прочитано): сборка с `--enable-profile-generate=cross` (browser/config/mozconfigs/win64/
+  profile-generate), прогон нагрузки с `LLVM_PROFILE_FILE` (build/pgo/profileserver.py:186-187), `llvm-profdata merge`
+  (:283-297), затем `MOZ_LTO=cross`, `--enable-profile-use=cross`, `--with-pgo-profile-path` (build/mozconfig.common:25-29).
+  Для clang-cl флаги — build/moz.configure/lto-pgo.configure:139-215 (рантайм профиля подключает сам clang, на Windows
+  `-enable-name-compression=false`). Наши конфигурации: vge/bedrock/config/mozconfig-pgo-generate и mozconfig-pgo-use.
+  На C: 31 ГБ свободно, объектная папка 18 ГБ — вторую инструментированную папку не завожу, PGO в той же папке.
+- Нагрузка для профиля: полный Speedometer 3.1 (wrap2.html), регрессионные страницы test/*, стенд жизни скриптов.
+- Канал: `--as-milestone=release` (build/moz.configure/init.configure, `milestone`: «a1» -> релиз) выключает
+  `NIGHTLY_BUILD`, `EARLY_BETA_OR_EARLIER` и `MOZ_DIAGNOSTIC_ASSERT_ENABLED` (moz.configure:158-167); это меняет и
+  набор возможностей, доступных только в Nightly — как у релизного Firefox, с которым сравниваем. Флаги `--disable-*`
+  не меняются.
+- До прогона стендов на релизной сборке: значения по умолчанию у префов под `#ifdef NIGHTLY_BUILD`
+  (modules/libpref/init/StaticPrefList.yaml) станут релизными, поэтому стенды, сверенные с Nightly-поведением (dpn с
+  nightly pref и, возможно, другие), разойдутся с прежними эталонами не из-за регрессии; их сравнивать с релизным
+  Firefox (эталоны firefox-*.log уже сняты с релизного Firefox из C:\Program Files\Mozilla Firefox).
+- По частям (критик): (1) vge/bedrock/config/mozconfig-release-lto — релиз + `MOZ_LTO=cross` без PGO, профиль
+  WebComponents; (2) mozconfig-pgo-generate (релиз + `--enable-profile-generate=cross`), обучение, mozconfig-pgo-use
+  (релиз + LTO + `--enable-profile-use=cross`). Первая инструментированная сборка была как Nightly и остановлена —
+  профиль Nightly-кода не совпал бы с релизной сборкой.
+- Первая релизная сборка упала на VgeJsDebug.cpp: трассировщик исполнения (`JS::ExecutionTrace`, `ValueSummary`,
+  `JS_TracerSummaryWriter`) объявлен в js/public/Debug.h:55-511 под `#ifdef MOZ_EXECUTION_TRACING`, а флаг включён
+  только в Nightly (js/moz.configure:415-428). SpiderMonkey в релизе не собирает ExecutionTracer.cpp вовсе
+  (js/src/debugger/moz.build:32), вызовы в dom/debugger тоже под флагом. Наш трассировщик обёрнут тем же условием.
+- Второй сбой: `JS::AutoAssertNoGC` без `MOZ_DIAGNOSTIC_ASSERT_ENABLED` определён в js/public/GCAPI.h:1094-1100
+  пустым и встроенным; наше определение в gc/VgeJsGc.cpp закрыто этим условием. `noGcDepth` читается только в
+  `MOZ_ASSERT` (gc/VgeJsGcState.cpp:145), поведение релиза не меняется. Остальные места js/public с условием канала
+  проверены: CompileOptions.h и ProtoKey.h — встроенные, ErrorInterceptor вызывается только под
+  `MOZ_JS_DEV_ERROR_INTERCEPTOR` (xpcom/base/CycleCollectedJSRuntime.cpp:895).
+- Третий сбой: `lld-link: error: Invalid record` на линковке xul.dll. `MOZ_LTO=cross` кладёт в линковку биткод Rust, а
+  rustc из rustup stable (1.99.1) собран на LLVM 23.1.1, lld из ~/.mozbuild/clang — 22.1.8; старый LLVM не читает
+  биткод нового. Релиз Mozilla для Windows собирается clang 22 (taskcluster/kinds/toolchain/clang.yml:598, алиас
+  win64-clang) и Rust 1.95.0 (rust.yml:303, алиас win64-rust). Поставлен rustup 1.95.0 (LLVM 22.1.2), три
+  релизные mozconfig задают `RUSTC`/`CARGO` на него (опции env, build/moz.configure/rust.configure:8-9). Минимум
+  дерева 1.90.0 (python/mozboot/mozboot/util.py:18). Обычная dev-сборка остаётся на stable.
+- Четвёртый сбой, на финальной линковке xul.dll: `linking module flags 'EnableSplitLTOUnit': IDs have conflicting
+  values: 'i32 1' from wee8.lib api.obj, and 'i32 0' from dom/bindings/...`. Chromium build/config/compiler/BUILD.gn:779-782
+  ставит `-fsplit-lto-unit` всякому ThinLTO; он нужен только для whole-program-vtables и CFI (там же :883), у нас
+  `use_whole_program_vtables = false`. Gecko и Rust Mozilla его не ставят. Без LTO в Gecko конфликта не было: в LTO
+  шёл только биткод V8. Флаг в V8 теперь только при `use_whole_program_vtables`; V8 пересобирается с тем же
+  профилем PGO (v8.profdata), затем Gecko перелинковывается.
+- Результат release+LTO (без PGO), профиль WebComponents тем же способом, что prof-wc-g33 (results в
+  gecko-build-logs/sp3/prof-wc-rl.*): счёт подсюиты под профайлером 15.4 -> 18.3; итерация 67.4 -> 56.9 мс
+  (Adding100Items 37.3 -> 32.7, CompletingAllItems 15.5 -> 11.9, DeletingAllItems 14.6 -> 12.3). Firefox без
+  профайлера — 20 мс (Adding100Items/Sync 6.8 против нашего 25.7). По владельцу на всём прогоне: Gecko ~41%
+  (прочее 30%, layout 6%, стили 4%), эмуляция JSAPI 23%, system 23% (ntdll и аллокатор mozglue). С LTO и ICF
+  часть имён в стеке может быть свёрнутыми одинаковыми функциями (`JS::GCThingTraceKind` 3% в эмуляции) — проверять
+  дизассемблером, прежде чем строить на них выводы.
+- Вклад «релиз+LTO» отдельно от PGO: WebComponents под профайлером +19% (15.4 -> 18.3) в тех же условиях.
+- Стенды на release+LTO (results/*-rl.log): fsic, ero, uf, dp, wg, ws, cb, co, ccw, стенд обёрток — как Firefox;
+  rpc как свой эталон. dpn теперь совпадает с релизным Firefox целиком (shadow-builtin true, как
+  dp-firefox-noshadow) — расхождение было каналом Nightly. xos отличался от gen33 строками site-open-init (было
+  TypeError, стало true); эталон Firefox снят до добавления строк init, свежий релизный Firefox (xos-firefox2)
+  совпадает с release+LTO строка в строку. xov, xod, ccwr — как на gen33 (известные расхождения, deferred-security).
+
+### Группа «system» в профиле WebComponents и две находки в нашем GC
+
+- Профиль снят с `MOZ_PROFILER_STARTUP`, поэтому «system» за весь прогон (22.6%) включает запуск: OpenFile загрузчика
+  модулей, CreateDevice, NSS. В окне подсюиты (первый и последний сэмпл с CustomElementReactionsStack, 16.4 с,
+  7950 занятых сэмплов) system — 1462 (18%). Разложено по первому кадру xul (scratch sp3system.py):
+  - CFG: ntdll+0x8cd00..0x8cd23 — диспетчер Control Flow Guard (дизассемблер: выборка из битовой карты, `jmpq *%rax`),
+    ~260 сэмплов, размазан по косвенным вызовам DOM. Firefox собирается с тем же `-guard:cf` (config.status
+    MOZ_HARDENING_CFLAGS), это цена защиты, не трогается.
+  - аллокатор mozjemalloc (arena_dalloc, MallocSmall, je_malloc, PHC) ~300; LockContended 69 — почти весь из
+    `profiler_capture_backtrace_into` (маркеры профайлера со стеком), без профайлера его нет.
+  - `nsAppShell::ScheduleNativeEventCallback` (PostMessage) 99, IME `AssociateIMEContext` 51 — работа виджета Gecko.
+  - наше: `EnsureGrayBits` ждёт фоновую задачу серых битов (ZwWaitForAlertByThreadId) — 86 сэмплов. Вызывают CC:
+    `FragmentOrElement::CanSkip` из forgetSkippable (55) и `SnowWhiteKiller` (33) через `CellIsMarkedGrayIfKnown`.
+    В SM `CanCheckGrayBits` при недействительных битах отвечает false без ожидания (js/src/gc/GC.cpp:6064); у нас
+    gc/VgeJsHeapGraph.cpp `CanCheckGrayBits` вызывал `EnsureGrayBits`, то есть блокировал главный поток до конца
+    фоновой сборки. Правка: применяет результат, только если задача уже готова, иначе «неизвестно», как SM. Полный CC
+    по-прежнему ждёт биты через `AreGCGrayBitsValid`.
+- `JS::GCThingTraceKind` (3% эмуляции, 261 сэмпл; CC: BuildGraph 95, CollectWhite 85, ScanRoots 81): `KindOfCell`
+  (gc/VgeJsTracing.cpp) перебирал все формы рантайма, чтобы понять, объект ли ячейка, — O(числа форм) на каждый
+  JS-объект графа CC. В SM вид читается из арены за O(1). Ячейки лежат в чанках, у каждого пула свои (строки,
+  символы, BigInt, скрипты — один пул; объекты и компактные объекты — свои), поэтому вид хранится в заголовке
+  чанка (`Chunk::holdsObjects`, VgeJsHeap.cpp, static_assert на место до FirstArenaOffset): объект — по чанку,
+  остальное — по `tail.kind`, как раньше.
+- `ScriptDataByV8Id` (64 сэмпла из `GetScriptedCallerGlobal` <- `GetIncumbentGlobal` <- addEventListener): перебор
+  мультимапы по id скрипта до записи нужного realm. С кэшем изолята один скрипт общий для realm всех iframe, и
+  записи умерших realm остаются с `realm = nullptr` (VgeJsScripts.cpp:1309), пока жива ScriptData. Длина
+  перебора не измерена — сначала счётчик, потом правка.
+- Ожидание: в профиле WebComponents исчезают ожидание в `EnsureGrayBits` (86) и `GCThingTraceKind` (261 сэмпл в окне);
+  стенды как на release+LTO.
+- Результат (prof-wc-rl2): `GCThingTraceKind`/`KindOfCell` в профиле нет; ожидания в путях CC нет. Счёт 17.6 против 18.3
+  у rl — CC работает в простое (IdleTaskRunner) между итерациями, а не в измеряемых шагах, так что счёт этой работой
+  не определяется. Стенд жизни скриптов упал в обоих вариантах: осталось 76 (без кэша) и 126 (с кэшем) ScriptData при
+  пределе 50, живых realm 54, `held 74` — iframe не собираются. Причина по коду: пока фоновая задача серых битов не
+  готова (VGEGRAYAPPLY build ~97 мс), `CanCheckGrayBits` отвечал «неизвестно», и `forgetSkippable`/`CanSkip`
+  принимали узлы за живые и выкидывали их из purple buffer — циклы iframe CC больше не видел. В SM биты действительны
+  сразу после GC, окна нет; это то же, что откатили в gen16. Ожидание возвращено: при нашем фоновом построении
+  серых битов CC обязан их дождаться. Без ожидания можно только сделав биты готовыми к концу GC (построение внутри
+  GC, как в SM), а не ответом «неизвестно». Проверка: стенд жизни скриптов в обоих вариантах на сборке с возвратом.
+
+- Сборка с возвратом ожидания (KindOfCell остаётся): стенд жизни скриптов PASS в обоих вариантах (peak 10126,
+  left 26). Утечку давал ответ «неизвестно», не релизный канал.
+
+### Записи мёртвых realm в индексе скриптов по id V8
+
+- `ForgetRealmScripts` обнулял realm, а запись оставалась в `gScriptsByV8Id`, пока ScriptData держат ячейка или
+  функция (`ScriptDataInUse`, VgeJsScripts.cpp:155). С кэшем изолята один id общий для realm всех iframe, и перебор
+  в `GetScriptedCallerGlobal` (на каждый addEventListener) растёт на запись с каждым iframe.
+- Правка: записи мёртвого realm переносятся в `gRetiredScriptsByV8Id` (сначала собирается множество ScriptData этого
+  realm, потому что цикл по `gReferrers` обнуляет realm раньше). Запрос с realm идёт только в живой индекс; запрос без
+  realm (имя вызывающего, setIntroductionInfoToCaller, isMuted ошибок, SavedFrames, профилирование) — сначала живой,
+  потом retired. Горячие пути (`GetScriptedCallerGlobal`, `GetScriptedCallerPrivate`) передают realm и в retired не
+  ходят. `DeleteScriptData` стирает из обоих; перепись и очистка потока учитывают оба.
+- Ожидание: `ScriptDataByV8Id` уходит из профиля WebComponents; стенд жизни скриптов PASS в обоих вариантах.
+
+- Результат retired: стенд жизни скриптов PASS в обоих вариантах, но `ScriptDataByV8Id` в профиле остался (70 сэмплов
+  против 69). Перепись (новые поля VGESCRIPTS: retired, max_per_id, realms_of_max_id, max_per_id_realm) на
+  WebComponents (gecko-build-logs/sp3/census-wc.log): за прогон живых realm 45 -> 119 -> 307, после последней сборки
+  287; retired 0; max_per_id 19 -> 56 -> 150 при realms_of_max_id = max_per_id и max_per_id_realm 1. То есть
+  одна запись на realm, а iframe каждой итерации за прогон не собираются — список на id растёт по записи за итерацию,
+  и `equal_range` проходит его целиком на каждом addEventListener.
+- Правка: индекс `gScriptsByV8IdAndRealm` (ключ — id V8 и realm). Запрос с realm — `find` за O(1); без realm — живой
+  индекс по id, потом retired. Смена realm у зарегистрированной ScriptData только через `SetScriptDataRealm`
+  (инстанцирование стенсила, VgeJsStencil.cpp; `ForgetRealmScripts`), он переносит записи индекса; остальные
+  присваивания realm идут до регистрации.
+- Там же (критик, VgeJsClassesMisc.cpp:37): `GetScriptedCallerGlobal`/`GetScriptedCallerPrivate` строили
+  `v8::StackTrace` из одного кадра с именем и колонкой ради id скрипта. Теперь `v8::StackTrace::CurrentScriptId`
+  (публичный API, v8-debug.h:203): тот же `VisitStack`, его визитор синхронизирован со `StackFrameBuilder`
+  (isolate.cc:2023), фильтр по security origin тот же (опции без `kExposeFramesAcrossSecurityOrigins`), без
+  `StackFrameInfo` и массива. `DescribeScriptedCaller` оставлен на `TopFrame` — ему нужны строка и колонка.
+- Ожидание: `ScriptDataByV8Id` и `CurrentStackTrace` под `GetScriptedCallerGlobal` уходят из профиля; стенды и стенд
+  жизни скриптов как раньше.
+
+- Результат (prof-wc-rl4): `ScriptDataByV8Id` 70 -> 2 сэмпла, `GetScriptedCallerGlobal` инклюзивно ~105 -> ~24;
+  стенд жизни скриптов PASS в обоих вариантах; стенды как раньше, xos совпадает с xos-firefox2. Счёт 18.3.
+
+### iframe итераций Speedometer не собираются за прогон: запросы GC Gecko выбрасывались
+
+- Перепись: живых realm до 307 за 150 итераций WebComponents. Лог census-wc: за весь прогон 4 мажорных GC V8, крупные
+  CC сразу за ними (freed_gc 34821, 69368, 177849) — iframe не держатся навсегда, они ждут редкого мажорного GC.
+- Причина по коду: `JS::StartIncrementalGC` (gc/VgeJsGc.cpp) с e829682303 («V8 owns GC scheduling») выбрасывал
+  причины PAGE_HIDE, CC_FINISHED, FULL_GC_TIMER, INTER_SLICE_GC, USER_INACTIVE (тогда каждый запрос был полной
+  блокирующей сборкой и давал паузы), остальные — `MemoryPressureNotification(kModerate)`, то есть разметка с
+  kReduceMemoryFootprint (heap.cc:4030-4035). PAGE_HIDE — запрос Gecko при уходе документа
+  (layout/base/nsDocumentViewer.cpp:1209), Firefox выполняет его инкрементальной сборкой (nsJSEnvironment.cpp:906-925,
+  опции Normal/Shrink).
+- Правка: API форка `v8::vge::StartIncrementalGarbageCollection(isolate, reduce_memory)` (v8-vge.h, api.cc) — если
+  инкрементальная разметка остановлена, `Heap::StartIncrementalMarking` с kNoFlags или kReduceMemoryFootprint, причина
+  kExternalFinalize (так cpp-heap запрашивает разметку от встраивающего, cpp-heap.cc:676; kApi в enum нет, kUnknown
+  запрещён gc-tracer.cc:352). `JS::StartIncrementalGC`: все причины, кроме INTER_SLICE_GC (срез идущей сборки; V8
+  двигает разметку своими задачами, `IncrementalGCSlice` пустой), при закрытом цикле запускают её; Shrink ->
+  reduce_memory. На время старта `drivingGc` и причина/опции Gecko, чтобы Prologue разметки отдал JSGC_BEGIN с ней;
+  мажорный Prologue при открытом цикле причину старта больше не перезаписывает. JSGC_BEGIN/END — один раз на цикл
+  (Prologue разметки при !cycleOpen, Epilogue major).
+- `ContextDisposedNotification(true)` уже вызывается из `js::SetRealmIsDyingHint` — для зависимого контекста iframe
+  V8 ставит idle minor GC (heap.cc:1799-1805); false (сброс лимита, memory reducer) — для независимого, как главный
+  фрейм у Blink. Оставлено.
+- Ожидание: realms в переписи WebComponents держатся около числа живых iframe (единицы-десятки), мажорных GC и CC за
+  прогон больше; стенд жизни скриптов и стенды как раньше.
+- Результат (census-wc2, без профайлера): счёт WebComponents 20.7 (census-wc, прошлая сборка, тот же режим) -> 24.59;
+  мажорных GC 7 вместо 4; стенд жизни скриптов PASS в обоих вариантах; стенды как на rl4. Ожидание по realm не
+  подтвердилось: 45 -> 119 -> 235 -> 287, падают только к концу (250, 192, 154), retired 0, max_per_id 150. Умирающие
+  realm — без скриптов (начальные about:blank iframe, примерно половина); realm документов со скриптами доживают,
+  у почти всех ScriptData `held` (holders: модули держат ScriptData через ModuleData, VgeJsModules.cpp:30-38).
+  `SweepDyingRealms` (VgeJsRuntime.cpp) уничтожает realm только при `liveCells == 0`. Следующий разрез: помечены ли
+  эти realm умирающими (`VGEREALMS live/with_cells/dying/dying_cells/dying_entered` в переписи): не помечены — глобал
+  жив и держит граф GC/CC; помечены с живыми ячейками — держат наши ячейки.
+- Результат (census-wc3): в конце прогона live 154, with_cells 154, dying 0; в пике live 251, dying 95. realm
+  документов Gecko умирающими не помечает — окна живы, держит не наш учёт ячеек.
+- Лог CC (`MOZ_CC_LOG_ALL=1 MOZ_CC_ALL_TRACES=all MOZ_CC_DISABLE_GC_LOG=1 MOZ_CC_LOG_DIRECTORY`, nsCycleCollector.cpp:
+  300-350, 1654; 30 итераций, gecko-build-logs/cclog, разбор scratch ccroots.py): окон index.html прошлых итераций 26,
+  в мусоре 0. У каждого JS-глобал `JS Object (Window)` и WindowProxy помечены `gc.marked` — сборщик мусора считает
+  глобал чёрным (достижимым из сильных корней), и CC такое окно не соберёт. Speedometer удаляет iframe
+  (`removeChild`, benchmark-runner.mjs:393-397), так что правило чёрных глобалов («текущее внутреннее окно с
+  docshell», nsJSEnvironment.cpp, e829682303) срабатывать не должно; `realm->context` слабая (`WatchRealmContext`
+  при создании realm, VgeJsRealms.cpp:725). Разрез: счётчики `VGEBLACKGLOBALS live_window` / `entered` — сколько
+  глобалов делают чёрными наши два пути.
+- Результат разреза (census-wc4): `VGEBLACKGLOBALS live_window` 3-4 из 44..287 realm, `entered` 0 во всех 14 GC —
+  наши два пути чёрных глобалов окна старых iframe не держат. Значит, сильные ручки на объекты realm.
+- Найдены по коду две (первую — критик): (1) `RealmExtra::arrayIteratorProto/arrayValues/arrayIteratorNext`
+  (classes/VgeJsFunctions.cpp, первая конвертация sequence в realm) ставятся сильными после `KeepRealmIntrinsics`,
+  который ослабляет остальные интринсики; (2) `RealmExtra::copiedProperties` (classes/VgeJsClassesMisc.cpp,
+  `JS_InitializePropertiesFromCompatibleNativeObject` — копирование неподделываемых свойств на каждый новый Window,
+  Document, Location) держал сильными `source` и getter/setter/value — функции и объекты своего realm. Сильный
+  `v8::Global` на объект realm держит его нативный контекст и глобал, для GC это корень — окно навсегда чёрное.
+  Остальные поля RealmExtra: `keyObject` слабый плюс приватное свойство глобала, `domainToken` — символ,
+  `innerGlobal` слабый после `KeepRealmIntrinsics`, ctors/protos/selfHosted ослаблены там же; wrappers компартмента
+  слабые.
+- Правка: `KeepOnRealmGlobal` (VgeJsRealms.cpp) кладёт значение приватным свойством на глобал realm (как
+  `KeepRealmIntrinsics`, `GetRealmKeyObject`); интринсики массива держатся массивом на глобале, ручки SetWeak. В
+  copiedProperties `source`, имена и значения-объекты SetWeak (их держит сам source); примитивы сильные (контекст не
+  держат). Кэш действителен, только если ни одна ручка не опустела (`CopiedPropertiesAlive`), иначе пересобирается.
+- Ожидание: VGEREALMS live в конце прогона WebComponents — около числа живых iframe; стенд жизни скриптов PASS в
+  обоих вариантах; стенды как раньше.
+- Результат (census-wc5): realm умирают по ходу прогона — dying с первых переписей (37 на второй), пик live 173
+  вместо 287, в конце 11 вместо 154; ScriptData в конце 186 вместо 3189. Обе сильные ручки были корнем. Счёт 24.9
+  против 24.59 — в пределах разброса: живые iframe стоили в основном памяти, не скорости. Стенд жизни скриптов PASS в
+  обоих вариантах.
+- Хвост: в пике dying до 123 при dying_cells до 63272 — Gecko realm уже отпустил, а `SweepDyingRealms` ждёт
+  `liveCells == 0`; ячейки умирающего realm уходят за несколько GC. В Firefox мёртвый компартмент уходит в первом
+  GC после CC. Задача по памяти, взвешивать по профилю.
+- Дефект по пути: `js::DumpHeap` (gc/VgeJsRuntimeMisc.cpp:508) падает с 0xc0000005 в `v8::String::Utf8Value` на имени
+  узла снимка — лог GC Gecko (gc-edges) на этом хосте не пишется; к тому же он выводит id узлов снимка V8, а не адреса
+  ячеек, и с логом CC не сопоставляется. Задача: DumpHeap в формате SM (адреса ячеек, корни), без падения.
+
+### Профиль WebComponents после ee24dbfcb6: ожидание серых битов вне шагов
+
+- prof-wc-rl6 (счёт под профайлером 22.0): 40% занятых сэмплов главного потока (3944) — ожидание в `EnsureGrayBits`
+  <- `CellIsMarkedGrayIfKnown` (CC), `ZwWaitForAlertByThreadId`; было 86 мс: мажорных GC больше, CC после каждого ждёт
+  фоновую задачу серых битов. Разрез по маркерам шагов Speedometer (UserTiming measure `-sync`/`-async`, 752 шага;
+  scratch waitsplit.py): сэмплов ожидания в шагах 15, вне шагов 2555; занятых всего в шагах 3225, вне 5908. На счёт не
+  влияет. Верх профиля для скорости считается только по сэмплам внутри шагов (`SP3_STEPS_ONLY=1` в scratch
+  sp3groups.py).
+
+### PGO: инструментированная сборка
+
+- Профиль rl7 только по шагам (SP3_STEPS_ONLY, 3165 занятых сэмплов, счёт 25.15 без профайлера, 22.0 под ним): Gecko
+  ~48% (прочее 35.6, layout 8.3, стили 4.1), эмуляция 18.4, V8 runtime 12.8, system 12.7 (CFG 3.8, аллокатор ~4,
+  ожидание серых битов 0.16). Верх плоский (крупнейшие функции 0.5-1.5%), поэтому следующий шаг — PGO для Gecko.
+- Первая инструментированная сборка упала на линковке xul.dll: `undefined symbol:
+  js_irregexp_add_range_to_zone_list`. Ссылается Rust-крейт склейки irregexp SpiderMonkey `properties_glue`
+  (js/src/irregexp/properties_glue/src/lib.rs:11), символ определён в C++ irregexp SpiderMonkey
+  (js/src/irregexp/util/ZoneShimFFI.cpp), которого в нашей сборке нет. Крейт попадал в gkrust через `jsrust_shared`
+  (фича `icu4x`, toolkit/library/rust/gkrust-features.mozbuild:77-78). В LTO-сборке невызываемая функция выбрасывалась,
+  без LTO (инструментированная) — нет. Саму фичу `icu4x` убрать нельзя: на ней `icu_capi` и `unicode-bidi-ffi` для
+  intl/components и intl/bidi. Правка: `properties_glue` вынесен в отдельную фичу `irregexp-icu4x`
+  (js/src/rust/shared/Cargo.toml, lib.rs), которую сборка без SpiderMonkey не включает.
+
+- Обучение: прогон Speedometer не записал профиль главного процесса. Две причины. (1) Окно результата не закрывалось:
+  `window.close()` в харнессе (scratch sp3root/wrap2.html) блокируется для окна, открытого не скриптом, пока
+  `dom.allow_scripts_to_close_windows` выключен (dom/base/nsGlobalWindowOuter.cpp:6117-6127, all.js:766) — Magma его
+  не включала, харнесс ждал и убивал процесс (`taskkill /F`), профиль не записывался, окно висело на экране минутами.
+  Харнесс (`tools/check.py`, scratch sp3run.py) теперь всегда добавляет `dom.allow_scripts_to_close_windows=true` в
+  `VGE_PREFS`. (2) При штатном закрытии Magma падала в `JS_ShutDown`: `v8::V8::Dispose` -> `Check failed:
+  group->reference_count_.load() == 1` — жив изолят-помощник компиляции вне главного потока. Он жил в `thread_local`
+  (scripts/VgeJsStencil.cpp) на потоках пула Gecko, которые переживают `JS_ShutDown`; стенды компиляцию вне главного
+  потока не запускают, Speedometer — да. Правка: изоляты-помощники — пул библиотеки; поток на время работы берёт
+  изолят под `v8::Locker` (`HelperLease`), `JS_ShutDown` уничтожает пул до `V8::Dispose` (`DisposeHelperIsolates`).
+
+- Проверка выхода (pgo-exitcheck, WebComponents, 2 итерации): окно закрылось сразу после результата, код 0, профиль
+  главного процесса записан. Assert в `DisposeHelperIsolates` заменён ожиданием (condition_variable): в
+  `ShutdownXPCOM` `TaskController::Shutdown` (xpcom/build/XPCOMInit.cpp:754) идёт после `JS_ShutDown` (через
+  `nsComponentManagerImpl::Shutdown`, :682), потоки пула живы. Осталось: флаг «помощники закрыты» — после
+  `DisposeHelperIsolates` новая аренда не выдаётся (вносится до pgo-use; функции VgeJsStencil.cpp, изменённые после
+  обучения, пойдут в pgo-use без профиля).
+- Полный Speedometer: выход после результата занимает около 3 минут (pgo-train-sp3b дошёл до `JS_ShutDown` через
+  182 с; на 2 итерациях одной подсюиты — мгновенно). Харнесс ждал 60 с и убивал процесс. Для обучения ожидание
+  400 с. Задача: найти, что занимает 3 минуты при выходе после полного прогона.
+- Обучение (pgo-train-sp3d): полный Speedometer, Magma вышла сама через 132 с после результата, код 0; плюс
+  регрессионные стенды. 116 файлов .profraw слиты `llvm-profdata merge` (~/.mozbuild/clang) в
+  <gecko-src>-pgo/merged.profdata (126 МБ, Total count 1.08e11); сырые файлы удалены.
+- После обучения в scripts/VgeJsStencil.cpp добавлены `gHelpersClosed` и `gHelpersCreating`: после начала
+  `DisposeHelperIsolates` аренда не выдаётся (компиляция стенсила отменяется как при `cancelRequested`,
+  `RunOnHelperIsolate` возвращает false, `CompileForESM` — Failed с текстом), выход ждёт и изоляты в создании. Эти
+  функции VgeJsStencil.cpp (AcquireHelper, HelperLease, DisposeHelperIsolates, RunOnHelperIsolate, компиляция стенсила)
+  и `JS::CompileForESM` идут в pgo-use без профиля (хеш не совпадёт).
+
+### Задача: PGO Gecko не линкуется с V8, собранным со своим PGO
+
+- Сборка mozconfig-pgo-use упала на линковке xul.dll: `lld-link: error: Function Import: link error: linking module
+  flags 'ProfileSummary': IDs have conflicting values` — биткод wee8.lib (V8, ThinLTO с профилем v8.profdata) и
+  объектов Gecko (<gecko-src>-pgo/merged.profdata) несёт разные `ProfileSummary`, кросс-модульный импорт ThinLTO
+  их не совмещает. Не чинится сегодня. Варианты для решения: один общий профиль для V8 и Gecko (обучение одной
+  инструментированной сборкой обеих частей) или V8 без собственного профиля внутри сборки с профилем Gecko.
+
+### Задача: серые биты готовы к концу сборки V8
+
+- Разрез для неё: `BuildGrayResult` делает две работы — цвета (индекс серых, reblack, `out.gray`; их ждёт
+  `CellIsMarkedGrayIfKnown`) и граф рёбер для полного CC (jsEdges, слабые карты, WeakRef). Цвета можно отдавать
+  сразу, граф — позже. Не по цели скорости (ожидание вне шагов), задача по задержке.
+
+- Сейчас серые биты строит фоновая задача (`BuildGrayResult` через `std::async`, gc/VgeJsHeapGraph.cpp) около 97 мс
+  после каждой major-сборки, и главный поток ждёт её в `EnsureGrayBits`, если CC спрашивает раньше. В SM биты
+  действительны к концу GC. Системная форма — строить серые биты внутри сборки V8, чтобы к её концу они были
+  готовы. Сейчас ожидание приходится на простой (CC в IdleTaskRunner) и на счёт не влияет — запись, не правка.
+- Ожидание до замера release+LTO: профиль WebComponents (тот же, что prof-wc-g33) — доля Gecko в шаге `click`
+  меньше, чем на gen33 (~35 мс); доля шима не меняется (V8 собран отдельно, уже PGO+ThinLTO).
+- Обучение: инструментированная Magma через scratch sp3run.py (полный Speedometer) и стенды, `LLVM_PROFILE_FILE` в
+  <gecko-src>-pgo/raw/%p-%m.profraw, слияние `llvm-profdata merge` из ~/.mozbuild/clang (тот же clang 22, что
+  собирает Gecko) в <gecko-src>-pgo/merged.profdata. Условие замера: профиль обучен на Speedometer и наших
+  страницах — так же, как Mozilla обучает на своём наборе страниц; это подгоняет код под эту нагрузку.
+- Ожидание: подсюиты Speedometer в профиле Gecko (DOM, layout, стили) быстрее; сравнение — тот же профиль
+  WebComponents и одна подсюита до и после.
+
+### Задача: медленный старт WebGPU на test/webgpu-renderpass-check.html
+
+- gen32: за 15 с страница не вывела ни одной строки `rpcheck` (results/rpc-g32.log), ошибок JS нет; повтор с 40 с
+  (results/rpc-g32b.log) — все 23 строки, совпадают с эталоном. Раньше (gen15–gen27) за 15 с успевала. Адаптер WebGPU
+  должен подниматься за доли секунды — это дефект, на Speedometer не влияет. Сделать: замерить секунды до первой
+  строки `rpcheck` и найти фазу ожидания (`requestAdapter` / `requestDevice` / первый `submit`) — по отметкам времени из
+  самой страницы и нативному профилю этого окна.
+- Сбор делазификаций в стенсил (gen18) и счётчики `stencil-*` удалены: на пути Speedometer они не срабатывали (модули
+  не берутся из кэша скриптов Gecko), а повторная компиляция снята кэшем изолята; на пути кэша скриптов Gecko
+  компиляция из исходника тоже попадает в кэш изолята.
+- Ожидание до прогона: в нативном профиле `click` доля `Runtime_CompileLazy` падает с 13,7% до малой (функции
+  берутся из кэша изолята со второй итерации); регрессионные стенды без изменений.

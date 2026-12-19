@@ -1,0 +1,7 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>away</title>
+<script>
+console.log("wpprobe away " + (window === self && self === globalThis ? "PASS" : "FAIL"));
+setTimeout(() => history.back(), 300);
+</script>

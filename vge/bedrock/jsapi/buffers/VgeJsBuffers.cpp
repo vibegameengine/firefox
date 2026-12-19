@@ -205,7 +205,7 @@ JSObject* NewTypedArray(JSContext* aCx, JS::Scalar::Type aType,
                         size_t aNelements) {
   mozilla::CheckedInt<size_t> bytes =
       mozilla::CheckedInt<size_t>(aNelements) * ElementSize(aType);
-  if (!bytes.isValid() || aNelements > v8::Uint8Array::kMaxLength) {
+  if (!bytes.isValid() || bytes.value() > v8::Uint8Array::kMaxLength) {
     ReportTooLarge(aCx, aType);
     return nullptr;
   }
@@ -238,17 +238,20 @@ JSObject* NewTypedArrayFromArray(JSContext* aCx, JS::Scalar::Type aType,
     int64_t raw = lengthInt->Value();
     length = raw < 0 ? 0 : uint64_t(raw);
   }
-  if (length > v8::Uint8Array::kMaxLength) {
+  mozilla::CheckedInt<size_t> bytes =
+      mozilla::CheckedInt<size_t>(length) * ElementSize(aType);
+  if (length > v8::Uint8Array::kMaxLength || !bytes.isValid() ||
+      bytes.value() > v8::Uint8Array::kMaxLength) {
     ReportTooLarge(aCx, aType);
     return nullptr;
   }
-  v8::Local<v8::ArrayBuffer> buffer = v8::ArrayBuffer::New(
-      aCx->isolate, size_t(length) * ElementSize(aType));
+  v8::Local<v8::ArrayBuffer> buffer =
+      v8::ArrayBuffer::New(aCx->isolate, bytes.value());
   v8::Local<v8::TypedArray> view = MakeView(aType, buffer, 0, size_t(length));
-  for (uint32_t i = 0; i < length; i++) {
+  for (size_t i = 0; i < size_t(length); i++) {
     v8::Local<v8::Value> element;
-    if (!source->Get(ctx, i).ToLocal(&element) ||
-        view->Set(ctx, i, element).IsNothing()) {
+    if (!source->Get(ctx, uint32_t(i)).ToLocal(&element) ||
+        view->Set(ctx, uint32_t(i), element).IsNothing()) {
       v8.Check(tryCatch);
       return nullptr;
     }
@@ -331,9 +334,24 @@ JSObject* NewBufferForContents(JSContext* aCx, size_t aNbytes, void* aData,
     ReportError(aCx, JSMSG_BAD_ARRAY_LENGTH);
     return nullptr;
   }
-  std::unique_ptr<v8::BackingStore> store = v8::ArrayBuffer::NewBackingStore(
-      aData, aNbytes, aDeleter, aDeleterData);
-  return NewArrayBufferFromStore(aCx, std::move(store));
+  // V8 Sandbox requires ArrayBuffer backing stores to live inside the V8
+  // sandbox cage; external pointers from js_malloc / mmap / Gecko allocators
+  // trigger a fatal V8 CHECK in NewBackingStore(void*, ...). Copy into a
+  // V8-owned sandbox backing store and immediately release the caller buffer.
+  std::unique_ptr<v8::BackingStore> store =
+      v8::ArrayBuffer::NewBackingStore(aCx->isolate, aNbytes);
+  if (!store) {
+    ReportError(aCx, JSMSG_BAD_ARRAY_LENGTH);
+    return nullptr;
+  }
+  if (aNbytes > 0 && aData && store->Data()) {
+    memcpy(store->Data(), aData, aNbytes);
+  }
+  JSObject* obj = NewArrayBufferFromStore(aCx, std::move(store));
+  if (obj && aDeleter) {
+    aDeleter(aData, aNbytes, aDeleterData);
+  }
+  return obj;
 }
 
 }
@@ -354,8 +372,21 @@ const JSClass TypedArrayImmutableClasses[JS::Scalar::MaxTypedArrayViewType] = {
 #undef VGE_TA_CLASS
 
 v8::Local<v8::Private> PrivateKey(v8::Isolate* aIsolate, const char* aName) {
-  return v8::Private::ForApi(
+  JSContext* cx = Cx();
+  JSRuntime* rt = cx && cx->isolate == aIsolate ? cx->runtime : nullptr;
+  if (rt) {
+    for (const auto& [name, key] : rt->privateKeys) {
+      if (name == aName) {
+        return key.Get(aIsolate);
+      }
+    }
+  }
+  v8::Local<v8::Private> key = v8::Private::ForApi(
       aIsolate, v8::String::NewFromUtf8(aIsolate, aName).ToLocalChecked());
+  if (rt) {
+    rt->privateKeys.emplace_back(aName, v8::Global<v8::Private>(aIsolate, key));
+  }
+  return key;
 }
 
 JSObject* Unwrapped(JSObject* aObj) {
@@ -902,7 +933,10 @@ bool JS::PinArrayBufferOrViewLength(JSObject* aObj, bool aPin) {
   }
   v8::Local<v8::ArrayBuffer> buffer = obj.As<v8::ArrayBuffer>();
   if (aPin) {
-    v8::Local<v8::Symbol> detachKey = v8::Symbol::New(cx->isolate);
+    if (cx->runtime->pinDetachKey.IsEmpty()) {
+      cx->runtime->pinDetachKey.Reset(cx->isolate, v8::Symbol::New(cx->isolate));
+    }
+    v8::Local<v8::Symbol> detachKey = cx->runtime->pinDetachKey.Get(cx->isolate);
     buffer->SetDetachKey(detachKey);
     obj->SetPrivate(ctx, key, detachKey).Check();
   } else {
@@ -1337,8 +1371,17 @@ void* JS::CreateMappedArrayBufferContents(int aFd, size_t aOffset,
   SYSTEM_INFO info;
   GetSystemInfo(&info);
   size_t granularity = info.dwAllocationGranularity;
-  size_t alignedOffset = aOffset - (aOffset % granularity);
-  size_t alignedLength = aLength + (aOffset % granularity);
+  if (granularity == 0) {
+    return nullptr;
+  }
+  size_t delta = aOffset % granularity;
+  size_t alignedOffset = aOffset - delta;
+  mozilla::CheckedInt<size_t> checkedLen =
+      mozilla::CheckedInt<size_t>(aLength) + delta;
+  if (!checkedLen.isValid() || checkedLen.value() == 0) {
+    return nullptr;
+  }
+  size_t alignedLength = checkedLen.value();
   HANDLE file = reinterpret_cast<HANDLE>(intptr_t(aFd));
   HANDLE mapping =
       CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -1391,6 +1434,5 @@ bool JS::Call(JSContext* aCx, JS::Handle<JS::Value> aThisv,
            .ToLocal(&result)) {
     return v8.Check(tryCatch);
   }
-  aRval.set(ValueFromV8(aCx, result));
-  return true;
+  return ValueFromV8(aCx, result, aRval);
 }

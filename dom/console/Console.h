@@ -30,6 +30,9 @@ class ConsoleCallDataRunnable;
 class ConsoleProfileRunnable;
 class MainThreadConsoleData;
 
+using ConsoleSink = void (*)(int aLevel, const nsAString& aMessage);
+extern ConsoleSink gConsoleSink;
+
 class Console final : public nsIObserver, public nsSupportsWeakReference {
  public:
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL

@@ -13,7 +13,14 @@
 #include "HttpLog.h"
 #include "LoadContextInfo.h"
 #include "SerializedLoadContext.h"
+#include "TRRLoadInfo.h"
 #include "TRRServiceChannel.h"
+#include "mozilla/StaticMutex.h"
+#include "mozilla/net/NeckoChannelParams.h"
+#include "nsIProtocolProxyService.h"
+#include "nsISystemProxySettings.h"
+#include "nsProxyInfo.h"
+#include "nsTHashMap.h"
 #include "Tickler.h"
 #include "mozilla/AntiTrackingRedirectHeuristic.h"
 #include "mozilla/AppShutdown.h"
@@ -335,6 +342,7 @@ static const char* gCallbackPrefs[] = {
     DOM_SECURITY_PREFIX,
     "image.http.accept",
     "image.jxl.enabled",
+    "network.proxy.",
     nullptr,
 };
 
@@ -539,6 +547,9 @@ nsresult nsHttpHandler::Init() {
   }
 
   UpdateParentalControlsEnabled(false /* wait for completion */);
+  if (NS_IsMainThread()) {
+    PublishStandardHeaders();
+  }
   return NS_OK;
 }
 
@@ -555,6 +566,9 @@ void nsHttpHandler::UpdateParentalControlsEnabled(bool waitForCompletion) {
       bool localEnabled = false;
       pc->GetParentalControlsEnabled(&localEnabled);
       sParentalControlsEnabled = localEnabled;
+      if (gHttpHandler && NS_IsMainThread()) {
+        gHttpHandler->PublishStandardHeaders();
+      }
 
       // Cache the state of parental controls via preference
       if (!AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
@@ -752,6 +766,12 @@ nsresult nsHttpHandler::AddStandardRequestHeaders(
     const nsCString& aLanguageOverride) {
   nsresult rv;
 
+  if (!NS_IsMainThread()) {
+    return AddSnapshotRequestHeaders(request, aIsHTTPS, aContentPolicyType,
+                                     aShouldResistFingerprinting,
+                                     aLanguageOverride);
+  }
+
   // Add the "User-Agent" header
   rv = request->SetHeader(nsHttp::User_Agent,
                           UserAgent(aShouldResistFingerprinting), false,
@@ -822,6 +842,62 @@ nsresult nsHttpHandler::AddStandardRequestHeaders(
   return NS_OK;
 }
 
+nsresult nsHttpHandler::AddSnapshotRequestHeaders(
+    nsHttpRequestHead* aRequest, bool aIsHTTPS,
+    ExtContentPolicyType aContentPolicyType, bool aShouldResistFingerprinting,
+    const nsCString& aLanguageOverride) {
+  RefPtr<StandardHeaders> headers = CurrentStandardHeaders();
+  NS_ENSURE_TRUE(headers, NS_ERROR_NOT_AVAILABLE);
+
+  nsresult rv = aRequest->SetHeader(
+      nsHttp::User_Agent,
+      aShouldResistFingerprinting ? headers->mResistingUserAgent
+                                  : headers->mUserAgent,
+      false, nsHttpHeaderArray::eVarietyRequestDefault);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsAutoCString accept;
+  if (aContentPolicyType == ExtContentPolicy::TYPE_DOCUMENT ||
+      aContentPolicyType == ExtContentPolicy::TYPE_SUBDOCUMENT) {
+    accept.Assign(headers->mDocumentAccept);
+  } else if (aContentPolicyType == ExtContentPolicy::TYPE_IMAGE ||
+             aContentPolicyType == ExtContentPolicy::TYPE_IMAGESET) {
+    accept.Assign(headers->mImageAccept);
+  } else if (aContentPolicyType == ExtContentPolicy::TYPE_STYLESHEET) {
+    accept.Assign(ACCEPT_HEADER_STYLE);
+  } else if (aContentPolicyType == ExtContentPolicy::TYPE_JSON) {
+    accept.Assign(ACCEPT_HEADER_JSON);
+  } else if (aContentPolicyType == ExtContentPolicy::TYPE_TEXT) {
+    accept.Assign(ACCEPT_HEADER_TEXT);
+  } else {
+    accept.Assign(ACCEPT_HEADER_ALL);
+  }
+  rv = aRequest->SetHeader(nsHttp::Accept, accept, false,
+                           nsHttpHeaderArray::eVarietyRequestOverride);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  const nsCString& acceptLanguage = aLanguageOverride.IsEmpty()
+                                        ? headers->mAcceptLanguages
+                                        : aLanguageOverride;
+  if (!acceptLanguage.IsEmpty()) {
+    rv = aRequest->SetHeader(nsHttp::Accept_Language, acceptLanguage, false,
+                             nsHttpHeaderArray::eVarietyRequestOverride);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  if (headers->mSafeHint) {
+    rv = aRequest->SetHeader(nsHttp::Prefer, "safe"_ns, false,
+                             nsHttpHeaderArray::eVarietyRequestDefault);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  (void)aRequest->SetHeader(nsHttp::Accept_Encoding,
+                            aIsHTTPS ? headers->mHttpsAcceptEncodings
+                                     : headers->mHttpAcceptEncodings,
+                            false, nsHttpHeaderArray::eVarietyRequestDefault);
+  return NS_OK;
+}
+
 nsresult nsHttpHandler::AddConnectionHeader(nsHttpRequestHead* request,
                                             uint32_t caps) {
   // RFC2616 section 19.6.2 states that the "Connection: keep-alive"
@@ -846,14 +922,23 @@ bool nsHttpHandler::IsAcceptableEncoding(const char* enc, bool isSecure) {
   // we used to accept x-foo anytime foo was acceptable, but that's just
   // continuing bad behavior.. so limit it to known x-* patterns
   bool rv;
+  RefPtr<StandardHeaders> headers;
+  if (!NS_IsMainThread()) {
+    headers = CurrentStandardHeaders();
+    if (!headers) {
+      return false;
+    }
+  }
+  const nsCString& secure = headers ? headers->mDictionaryAcceptEncodings
+                                    : mDictionaryAcceptEncodings;
+  const nsCString& plain =
+      headers ? headers->mHttpAcceptEncodings : mHttpAcceptEncodings;
   if (isSecure) {
     // Should be a superset of mAcceptEncodings (unless someone messes with
     // prefs)
-    rv = nsHttp::FindToken(mDictionaryAcceptEncodings.get(), enc,
-                           HTTP_LWS ",") != nullptr;
+    rv = nsHttp::FindToken(secure.get(), enc, HTTP_LWS ",") != nullptr;
   } else {
-    rv = nsHttp::FindToken(mHttpAcceptEncodings.get(), enc, HTTP_LWS ",") !=
-         nullptr;
+    rv = nsHttp::FindToken(plain.get(), enc, HTTP_LWS ",") != nullptr;
   }
   // gzip and deflate are inherently acceptable in modern HTTP - always
   // process them if a stream converter can also be found.
@@ -1271,7 +1356,38 @@ uint32_t nsHttpHandler::MaxSocketCount() {
 
 // static
 void nsHttpHandler::PrefsChanged(const char* pref, void* self) {
+  if (pref && StringBeginsWith(nsDependentCString(pref), "network.proxy."_ns)) {
+    static_cast<nsHttpHandler*>(self)->ForgetOriginProxies();
+    return;
+  }
   static_cast<nsHttpHandler*>(self)->PrefsChanged(pref);
+  static_cast<nsHttpHandler*>(self)->PublishStandardHeaders();
+}
+
+void nsHttpHandler::PublishStandardHeaders() {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (mAcceptLanguagesIsDirty) {
+    (void)SetAcceptLanguages();
+  }
+  RefPtr<StandardHeaders> headers = new StandardHeaders();
+  headers->mUserAgent = UserAgent(false);
+  headers->mResistingUserAgent = UserAgent(true);
+  headers->mAcceptLanguages = mAcceptLanguages;
+  headers->mHttpAcceptEncodings = mHttpAcceptEncodings;
+  headers->mHttpsAcceptEncodings = mHttpsAcceptEncodings;
+  headers->mDictionaryAcceptEncodings = mDictionaryAcceptEncodings;
+  headers->mDocumentAccept = mDocumentAcceptHeader;
+  headers->mImageAccept = mImageAcceptHeader;
+  headers->mSafeHint = mSafeHintEnabled || sParentalControlsEnabled;
+  MutexAutoLock lock(mStandardHeadersLock);
+  mStandardHeaders = std::move(headers);
+}
+
+already_AddRefed<nsHttpHandler::StandardHeaders>
+nsHttpHandler::CurrentStandardHeaders() {
+  MutexAutoLock lock(mStandardHeadersLock);
+  RefPtr<StandardHeaders> headers = mStandardHeaders;
+  return headers.forget();
 }
 
 void nsHttpHandler::PrefsChanged(const char* pref) {
@@ -2250,6 +2366,135 @@ nsresult nsHttpHandler::CreateTRRServiceChannel(
                               proxyResolveFlags, proxyURI, aLoadInfo, result);
 }
 
+nsresult nsHttpHandler::CreateOffMainThreadChannel(
+    nsIURI* aURI, nsIProxyInfo* aProxyInfo, nsILoadInfo* aLoadInfo,
+    nsIChannel** aResult) {
+  RefPtr<TRRServiceChannel> channel = new TRRServiceChannel();
+  channel->SetResolvedProxyInfo(aProxyInfo);
+  nsresult rv = channel->SetPrivate(
+      aLoadInfo->GetOriginAttributes().IsPrivateBrowsing());
+  NS_ENSURE_SUCCESS(rv, rv);
+  return SetupChannelInternal(channel, aURI, aProxyInfo, 0, nullptr, aLoadInfo,
+                              aResult);
+}
+
+namespace {
+
+StaticMutex sOriginProxyMutex MOZ_UNANNOTATED;
+nsTHashMap<nsCStringHashKey, nsTArray<ProxyInfoCloneArgs>>* sOriginProxies =
+    nullptr;
+Maybe<bool> sProxyDependsOnPath;
+uint64_t sProxyGeneration = 0;
+
+bool OriginProxyKey(nsIURI* aURI, nsACString& aKey) {
+  nsAutoCString scheme, hostPort;
+  if (!aURI || NS_FAILED(aURI->GetScheme(scheme)) ||
+      NS_FAILED(aURI->GetAsciiHostPort(hostPort))) {
+    return false;
+  }
+  aKey = scheme + "://"_ns + hostPort;
+  return true;
+}
+
+}  // namespace
+
+void nsHttpHandler::ForgetOriginProxies() {
+  StaticMutexAutoLock lock(sOriginProxyMutex);
+  if (sOriginProxies) {
+    sOriginProxies->Clear();
+  }
+  sProxyDependsOnPath.reset();
+  ++sProxyGeneration;
+}
+
+bool nsHttpHandler::ProxyDependsOnPath() {
+  MOZ_ASSERT(NS_IsMainThread());
+  nsCOMPtr<nsIProtocolProxyService> proxyService =
+      do_GetService(NS_PROTOCOLPROXYSERVICE_CONTRACTID);
+  uint32_t type = nsIProtocolProxyService::PROXYCONFIG_PAC;
+  if (!proxyService || NS_FAILED(proxyService->GetProxyConfigType(&type))) {
+    return true;
+  }
+  if (type == nsIProtocolProxyService::PROXYCONFIG_PAC ||
+      type == nsIProtocolProxyService::PROXYCONFIG_WPAD) {
+    return true;
+  }
+  if (type != nsIProtocolProxyService::PROXYCONFIG_SYSTEM) {
+    return false;
+  }
+  nsCOMPtr<nsISystemProxySettings> system =
+      do_GetService(NS_SYSTEMPROXYSETTINGS_CONTRACTID);
+  if (!system) {
+    return false;
+  }
+  nsAutoCString pacURI;
+  return NS_FAILED(system->GetPACURI(pacURI)) || !pacURI.IsEmpty();
+}
+
+uint64_t nsHttpHandler::OriginProxyGeneration() {
+  StaticMutexAutoLock lock(sOriginProxyMutex);
+  return sProxyGeneration;
+}
+
+void nsHttpHandler::RememberOriginProxy(nsIURI* aURI, nsIProxyInfo* aProxyInfo,
+                                        uint64_t aGeneration) {
+  nsAutoCString key;
+  if (!OriginProxyKey(aURI, key)) {
+    return;
+  }
+  Maybe<bool> dependsOnPath;
+  {
+    StaticMutexAutoLock lock(sOriginProxyMutex);
+    if (aGeneration != sProxyGeneration) {
+      return;
+    }
+    dependsOnPath = sProxyDependsOnPath;
+  }
+  if (!dependsOnPath) {
+    dependsOnPath = Some(ProxyDependsOnPath());
+    StaticMutexAutoLock lock(sOriginProxyMutex);
+    sProxyDependsOnPath = dependsOnPath;
+  }
+  if (*dependsOnPath) {
+    return;
+  }
+  nsTArray<ProxyInfoCloneArgs> args;
+  if (nsCOMPtr<nsProxyInfo> info = do_QueryInterface(aProxyInfo)) {
+    nsProxyInfo::SerializeProxyInfo(info, args);
+  }
+  StaticMutexAutoLock lock(sOriginProxyMutex);
+  if (aGeneration != sProxyGeneration) {
+    return;
+  }
+  if (!sOriginProxies) {
+    sOriginProxies =
+        new nsTHashMap<nsCStringHashKey, nsTArray<ProxyInfoCloneArgs>>();
+  }
+  sOriginProxies->InsertOrUpdate(key, std::move(args));
+}
+
+bool nsHttpHandler::LookupOriginProxy(nsIURI* aURI,
+                                      nsIProxyInfo** aProxyInfo) {
+  nsAutoCString key;
+  if (!OriginProxyKey(aURI, key)) {
+    return false;
+  }
+  nsTArray<ProxyInfoCloneArgs> args;
+  {
+    StaticMutexAutoLock lock(sOriginProxyMutex);
+    if (!sOriginProxies) {
+      return false;
+    }
+    auto entry = sOriginProxies->Lookup(key);
+    if (!entry) {
+      return false;
+    }
+    args = entry.Data().Clone();
+  }
+  *aProxyInfo = nsProxyInfo::DeserializeProxyInfo(args).take();
+  return true;
+}
+
 //-----------------------------------------------------------------------------
 // nsHttpHandler::nsIHttpProtocolHandler
 //-----------------------------------------------------------------------------
@@ -2402,6 +2647,7 @@ nsHttpHandler::Observe(nsISupports* subject, const char* topic,
       mAltSvcCache->ClearAltServiceMappings();
     }
   } else if (!strcmp(topic, NS_NETWORK_LINK_TOPIC)) {
+    ForgetOriginProxies();
     if (mConnMgr) {
       rv = mConnMgr->PruneDeadConnections();
       if (NS_FAILED(rv)) {
@@ -2451,6 +2697,7 @@ nsHttpHandler::Observe(nsISupports* subject, const char* topic,
   } else if (!strcmp(topic, "intl:app-locales-changed")) {
     // If the locale changed, there's a chance the accept language did too
     mAcceptLanguagesIsDirty = true;
+    PublishStandardHeaders();
   } else if (!strcmp(topic, "network:reset-http3-excluded-list")) {
     MutexAutoLock lock(mHttpExclusionLock);
     mExcludedHttp3Origins.Clear();
@@ -3027,6 +3274,9 @@ void nsHttpHandler::SetHttpHandlerInitArgs(const HttpHandlerInitArgs& aArgs) {
   mCompatDevice = aArgs.mCompatDevice();
   mDeviceModelId = aArgs.mDeviceModelId();
   mUserAgentIsDirty = true;
+  if (NS_IsMainThread()) {
+    PublishStandardHeaders();
+  }
 }
 
 void nsHttpHandler::SetDeviceModelId(const nsACString& aModelId) {

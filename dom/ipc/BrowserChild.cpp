@@ -452,6 +452,17 @@ bool BrowserChild::DoUpdateZoomConstraints(
   return true;
 }
 
+namespace vge::bedrock {
+void AttachContentAutoscroll(mozilla::dom::EventTarget* aTarget);
+void HandleContentFind(nsIDocShell* aDocShell, const nsAString& aPayload,
+                       nsAString& aOutReply);
+void HandleContentEditCommand(nsIDocShell* aDocShell,
+                              const nsAString& aCommand);
+void HandleContentCdpCommand(mozilla::dom::BrowserChild* aChild,
+                             const nsAString& aJson);
+void VgeCdpOnContentDetach(mozilla::dom::BrowserChild* aChild);
+}
+
 nsresult BrowserChild::Init(mozIDOMWindowProxy* aParent,
                             WindowGlobalChild* aInitialWindowChild,
                             nsIOpenWindowInfo* aOpenWindowInfo) {
@@ -533,6 +544,10 @@ nsresult BrowserChild::Init(mozIDOMWindowProxy* aParent,
   // We've all set up, make sure our visibility state is consistent. This is
   // important for OOP iframes, which start off as hidden.
   UpdateVisibility();
+
+  if (chromeHandler) {
+    vge::bedrock::AttachContentAutoscroll(chromeHandler);
+  }
 
   return NS_OK;
 }
@@ -787,6 +802,8 @@ void BrowserChild::DestroyWindow() {
 
 void BrowserChild::ActorDestroy(ActorDestroyReason why) {
   mIPCOpen = false;
+
+  vge::bedrock::VgeCdpOnContentDetach(this);
 
   DestroyWindow();
 
@@ -2771,6 +2788,29 @@ mozilla::ipc::IPCResult BrowserChild::RecvAsyncMessage(
   AUTO_PROFILER_LABEL_DYNAMIC_LOSSY_NSSTRING("BrowserChild::RecvAsyncMessage",
                                              OTHER, aMessage);
   MMPrinter::Print("BrowserChild::RecvAsyncMessage", aMessage, aData);
+
+  if (StringBeginsWith(aMessage, u"VgeFind:"_ns)) {
+    nsCOMPtr<nsIDocShell> ds = do_GetInterface(mWebNav);
+    nsAutoString reply;
+    vge::bedrock::HandleContentFind(ds, Substring(aMessage, 8), reply);
+    if (!reply.IsEmpty()) {
+      auto empty = MakeRefPtr<mozilla::dom::ipc::StructuredCloneData>();
+      empty->CopyExternalData("", 0);
+      (void)SendAsyncMessage(u"VgeFindResult:"_ns + reply, WrapNotNull(empty.get()));
+    }
+    return IPC_OK();
+  }
+
+  if (StringBeginsWith(aMessage, u"VgeEdit:"_ns)) {
+    nsCOMPtr<nsIDocShell> ds = do_GetInterface(mWebNav);
+    vge::bedrock::HandleContentEditCommand(ds, Substring(aMessage, 8));
+    return IPC_OK();
+  }
+
+  if (StringBeginsWith(aMessage, u"VgeCdpCmd:"_ns)) {
+    vge::bedrock::HandleContentCdpCommand(this, Substring(aMessage, 10));
+    return IPC_OK();
+  }
 
   if (!mBrowserChildMessageManager) {
     return IPC_OK();

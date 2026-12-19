@@ -66,9 +66,24 @@ void* RetryAllocation(js::AllocFunction aFunc, arena_id_t aArena,
   return nullptr;
 }
 
+thread_local bool tInInterruptTrampoline = false;
+
+struct ScopedInterruptGuard {
+  bool& flag;
+  explicit ScopedInterruptGuard(bool& aFlag) : flag(aFlag) { flag = true; }
+  ~ScopedInterruptGuard() { flag = false; }
+};
+
 void InterruptTrampoline(v8::Isolate* aIsolate, void* aData) {
   JSContext* cx = static_cast<JSContext*>(aData);
-  if (!JS_CheckForInterrupt(cx)) {
+  GcState& state = StateOf(cx->runtime);
+  state.interruptQueued.store(false, std::memory_order_release);
+  bool keepRunning = true;
+  {
+    ScopedInterruptGuard guard(tInInterruptTrampoline);
+    keepRunning = JS_CheckForInterrupt(cx);
+  }
+  if (!keepRunning) {
     aIsolate->TerminateExecution();
   }
 }
@@ -186,6 +201,35 @@ JS_PUBLIC_API JSString* JS_NewLatin1String(
   return StringFromV8(cx, str);
 }
 
+static void ReportAssociatedMemory(JSContext* aCx, GcState& aState,
+                                   int64_t aDelta) {
+  constexpr int64_t kReportStep = 64 * 1024;
+  aState.unreportedAssociatedMemory += aDelta;
+  if (aState.inV8Gc || aState.reportingAssociatedMemory) {
+    return;
+  }
+  if (aState.unreportedAssociatedMemory >= kReportStep ||
+      aState.unreportedAssociatedMemory <= -kReportStep) {
+    int64_t delta = aState.unreportedAssociatedMemory;
+    aState.unreportedAssociatedMemory = 0;
+    aState.reportingAssociatedMemory = true;
+    aCx->isolate->AdjustAmountOfExternalAllocatedMemory(delta);
+    aState.reportingAssociatedMemory = false;
+  }
+}
+
+namespace vge::jsapi::gc {
+
+void FlushAssociatedMemory(v8::Isolate* aIsolate, GcState& aState) {
+  if (aState.unreportedAssociatedMemory < 0) {
+    int64_t delta = aState.unreportedAssociatedMemory;
+    aState.unreportedAssociatedMemory = 0;
+    aIsolate->AdjustAmountOfExternalAllocatedMemory(delta);
+  }
+}
+
+}
+
 JS_PUBLIC_API void JS::AddAssociatedMemory(JSObject* obj, size_t nbytes,
                                            JS::MemoryUse use) {
   if (!nbytes) {
@@ -195,8 +239,9 @@ JS_PUBLIC_API void JS::AddAssociatedMemory(JSObject* obj, size_t nbytes,
   if (!cx) {
     return;
   }
-  StateOf(cx->runtime).associatedMemory += nbytes;
-  cx->isolate->AdjustAmountOfExternalAllocatedMemory(int64_t(nbytes));
+  GcState& state = StateOf(cx->runtime);
+  state.associatedMemory += nbytes;
+  ReportAssociatedMemory(cx, state, int64_t(nbytes));
 }
 
 JS_PUBLIC_API void JS::RemoveAssociatedMemory(JSObject* obj, size_t nbytes,
@@ -209,8 +254,11 @@ JS_PUBLIC_API void JS::RemoveAssociatedMemory(JSObject* obj, size_t nbytes,
     return;
   }
   GcState& state = StateOf(cx->runtime);
-  state.associatedMemory -= std::min(state.associatedMemory, nbytes);
-  cx->isolate->AdjustAmountOfExternalAllocatedMemory(-int64_t(nbytes));
+  size_t removed = std::min(state.associatedMemory, nbytes);
+  state.associatedMemory -= removed;
+  if (removed) {
+    ReportAssociatedMemory(cx, state, -int64_t(removed));
+  }
 }
 
 JS_PUBLIC_API void JS::SetOutOfMemoryCallback(JSContext* cx,
@@ -249,8 +297,13 @@ JS_PUBLIC_API void JS_ResetInterruptCallback(JSContext* cx, bool enable) {
 
 JS_PUBLIC_API void JS_RequestInterruptCallback(JSContext* cx) {
   GcState& state = StateOf(cx->runtime);
-  state.interruptRequested = true;
-  cx->isolate->RequestInterrupt(InterruptTrampoline, cx);
+  state.interruptRequested.store(true, std::memory_order_release);
+  if (tInInterruptTrampoline) {
+    return;
+  }
+  if (!state.interruptQueued.exchange(true, std::memory_order_acq_rel)) {
+    cx->isolate->RequestInterrupt(InterruptTrampoline, cx);
+  }
 }
 
 JS_PUBLIC_API void JS_RequestInterruptCallbackCanWait(JSContext* cx) {
@@ -263,6 +316,14 @@ JS_PUBLIC_API bool JS_CheckForInterrupt(JSContext* cx) {
     return true;
   }
   if (state.interruptCallbackDisabled) {
+    return true;
+  }
+  v8::HandleScope scope(cx->isolate);
+  v8::Local<v8::Context> v8Ctx =
+      cx->isolate->InContext() ? cx->isolate->GetCurrentContext()
+                               : v8::Local<v8::Context>();
+  DirectRealmScope realmScope(cx, v8Ctx);
+  if (!cx->realm() || !cx->realm()->principals) {
     return true;
   }
   bool stop = false;
@@ -371,6 +432,9 @@ JS_PUBLIC_API bool JS_SetICUMemoryFunctions(JS_ICUAllocFn allocFn,
                                             JS_ICUFreeFn freeFn) {
   UErrorCode status = U_ZERO_ERROR;
   u_setMemoryFunctions(nullptr, allocFn, reallocFn, freeFn, &status);
+  if (U_SUCCESS(status)) {
+    vge::jsapi::InitGeckoSharedICU();
+  }
   return U_SUCCESS(status);
 }
 

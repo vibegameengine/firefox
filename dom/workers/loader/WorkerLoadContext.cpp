@@ -36,13 +36,18 @@ WorkerLoadContext* ThreadSafeRequestHandle::GetContext() {
 }
 
 bool ThreadSafeRequestHandle::ExecutionScheduled() const {
-  AssertIsOnMainThread();
   return mExecutionScheduled;
 }
 
 void ThreadSafeRequestHandle::SetExecutionScheduled() {
-  AssertIsOnMainThread();
   mExecutionScheduled = true;
+}
+
+already_AddRefed<workerinternals::loader::ScriptLoaderRunnable>
+ThreadSafeRequestHandle::GetRunnable() {
+  MutexAutoLock lock(mMutex);
+  RefPtr<workerinternals::loader::ScriptLoaderRunnable> runnable = mRunnable;
+  return runnable.forget();
 }
 
 void ThreadSafeRequestHandle::SetRunnable(

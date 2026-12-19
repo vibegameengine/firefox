@@ -2700,6 +2700,10 @@ bool nsPresContext::IsRootContentDocumentCrossProcess() const {
   return mDocument->IsTopLevelContentDocument();
 }
 
+namespace vge::bedrock {
+void NotifyContentFirstPaint(mozilla::dom::Document* aDoc);
+}
+
 void nsPresContext::NotifyNonBlankPaint() {
   MOZ_ASSERT(!mHadNonBlankPaint);
   mHadNonBlankPaint = true;
@@ -2710,6 +2714,9 @@ void nsPresContext::NotifyNonBlankPaint() {
     }
 
     mFirstNonBlankPaintTime = TimeStamp::Now();
+    if (mDocument) {
+      ::vge::bedrock::NotifyContentFirstPaint(mDocument);
+    }
   }
   if (IsChrome() && IsRoot()) {
     if (nsCOMPtr<nsIWidget> rootWidget = GetRootWidget()) {

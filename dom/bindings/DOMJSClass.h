@@ -508,6 +508,19 @@ typedef JSObject* (*WebIDLDeserializer)(JSContext* aCx,
 
 using WrapperCacheGetter = nsWrapperCache* (*)(JSObject*);
 
+struct DOMProxyNativeHooks {
+  int (*indexedGet)(JSContext* aCx, void* aNative, uint32_t aIndex,
+                    void* aOut);
+  int (*namedGet)(JSContext* aCx, void* aNative, const void* aProperty,
+                  void* aOut);
+  int (*namedSet)(JSContext* aCx, void* aNative, const void* aProperty,
+                  void* aValue);
+  int (*namedDelete)(JSContext* aCx, void* aNative, const void* aProperty);
+  bool hasIndexedGetter;
+  bool hasNamedGetter;
+  bool (*countsMissingProps)();
+};
+
 // Special JSClass for reflected DOM objects.
 struct DOMJSClass {
   // It would be nice to just inherit from JSClass, but that precludes pure
@@ -541,6 +554,8 @@ struct DOMJSClass {
   // A callback to get the wrapper cache for C++ objects that don't inherit from
   // nsISupports, or null.
   WrapperCacheGetter mWrapperCacheGetter;
+
+  const DOMProxyNativeHooks* mProxyNativeHooks;
 
   static const DOMJSClass* FromJSClass(const JSClass* base) {
     MOZ_ASSERT(base->flags & JSCLASS_IS_DOMJSCLASS);

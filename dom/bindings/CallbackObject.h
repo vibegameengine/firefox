@@ -20,6 +20,7 @@
 
 #include "js/Exception.h"
 #include "js/RootingAPI.h"
+#include "js/TracingAPI.h"
 #include "js/Wrapper.h"
 #include "jsapi.h"
 #include "mozilla/AlreadyAddRefed.h"
@@ -29,6 +30,7 @@
 #include "mozilla/Maybe.h"
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/dom/AutoDirectEntryScript.h"
 #include "mozilla/dom/AutoEntryScript.h"
 #include "mozilla/dom/BindingCallContext.h"
 #include "mozilla/dom/ScriptSettings.h"
@@ -51,6 +53,16 @@ class AutoSetAsyncStackForNewCalls;
 class Realm;
 class Value;
 }  // namespace JS
+
+namespace vge::jsapi {
+bool DirectHandleEquals(const DirectHandle& aLeft, const DirectHandle& aRight);
+JSObject* DirectHandleToObject(const DirectHandle& aHandle);
+void DirectHandleTraceGC(const DirectHandle& aHandle, JSTracer* aTracer);
+bool DirectHandleIsGray(const DirectHandle& aHandle);
+void DirectHandleExpose(const DirectHandle& aHandle);
+JSObject* DirectHandleNoteCC(const DirectHandle& aHandle);
+bool DirectIncumbentIsCurrent(JSContext* aCx);
+}  // namespace vge::jsapi
 
 namespace mozilla {
 
@@ -82,8 +94,11 @@ class CallbackObjectBase {
   // argument can safely rely on the callback being non-null so long as it
   // doesn't trigger any scripts before it accesses it.
   JSObject* CallbackOrNull() const {
-    mCallback.exposeToActiveJS();
-    return CallbackPreserveColor();
+    JSObject* cb = CallbackPreserveColor();
+    if (cb) {
+      mCallback.exposeToActiveJS();
+    }
+    return cb;
   }
 
   JSObject* CallbackGlobalOrNull() const {
@@ -98,16 +113,31 @@ class CallbackObjectBase {
   JSObject* GetCreationStack() const { return mCreationStack; }
 
   void MarkForCC() {
-    mCallback.exposeToActiveJS();
+    if (mCallback) {
+      mCallback.exposeToActiveJS();
+    } else if (mDirectCallback) {
+      vge::jsapi::DirectHandleExpose(mDirectCallback);
+    }
     mCallbackGlobal.exposeToActiveJS();
     mCreationStack.exposeToActiveJS();
+  }
+
+  bool HasRawCallback() const { return mCallback.unbarrieredGet() != nullptr; }
+  bool HasCallback() const {
+    return mCallback.unbarrieredGet() != nullptr || bool(mDirectCallback);
   }
 
   /*
    * This getter does not change the color of the JSObject meaning that the
    * object returned is not guaranteed to be kept alive past the next CC.
    */
-  JSObject* CallbackPreserveColor() const { return mCallback.unbarrieredGet(); }
+  JSObject* CallbackPreserveColor() const {
+    if (!mCallback.unbarrieredGet() && mDirectCallback) {
+      const_cast<JS::Heap<JSObject*>&>(mCallback) =
+          vge::jsapi::DirectHandleToObject(mDirectCallback);
+    }
+    return mCallback.unbarrieredGet();
+  }
   JSObject* CallbackGlobalPreserveColor() const {
     return mCallbackGlobal.unbarrieredGet();
   }
@@ -149,6 +179,8 @@ class CallbackObjectBase {
   bool IsBlackForCC() const {
     // Play it safe in case this gets called after unlink.
     return (!mCallback || !JS::ObjectIsMarkedGray(mCallback)) &&
+           (!mDirectCallback ||
+            !vge::jsapi::DirectHandleIsGray(mDirectCallback)) &&
            (!mCallbackGlobal || !JS::ObjectIsMarkedGray(mCallbackGlobal)) &&
            (!mCreationStack || !JS::ObjectIsMarkedGray(mCreationStack)) &&
            (!mIncumbentJSGlobal ||
@@ -160,8 +192,14 @@ class CallbackObjectBase {
            (!mIncumbentGlobal || mIncumbentJSGlobal);
   }
 
+  const vge::jsapi::DirectHandle& DirectCallback() const {
+    return mDirectCallback;
+  }
+
+  vge::jsapi::DirectHandle& DirectCallbackSlot() { return mDirectCallback; }
+
  protected:
-  virtual ~CallbackObjectBase() = default;
+  virtual ~CallbackObjectBase() { vge::jsapi::DirectHandleClear(mDirectCallback); }
 
   // Provide a way to clear this object's pointers to GC things after the
   // callback has been run. Note that CallbackOrNull() will return null after
@@ -176,6 +214,7 @@ class CallbackObjectBase {
   friend class mozilla::PromiseJobRunnable;
 
   inline void ClearJSReferences() {
+    vge::jsapi::DirectHandleClear(mDirectCallback);
     mCallback = nullptr;
     mCallbackGlobal = nullptr;
     mCreationStack = nullptr;
@@ -185,10 +224,10 @@ class CallbackObjectBase {
   inline void InitNoHold(JSObject* aCallback, JSObject* aCallbackGlobal,
                          JSObject* aCreationStack,
                          nsIGlobalObject* aIncumbentGlobal) {
-    MOZ_ASSERT(aCallback && !mCallback);
+    MOZ_ASSERT(!mCallback);
     MOZ_ASSERT(aCallbackGlobal);
-    MOZ_DIAGNOSTIC_ASSERT(JS::GetCompartment(aCallback) ==
-                          JS::GetCompartment(aCallbackGlobal));
+    MOZ_DIAGNOSTIC_ASSERT(!aCallback || JS::GetCompartment(aCallback) ==
+                                            JS::GetCompartment(aCallbackGlobal));
     MOZ_ASSERT(JS_IsGlobalObject(aCallbackGlobal));
     mCallback = aCallback;
     mCallbackGlobal = aCallbackGlobal;
@@ -203,8 +242,8 @@ class CallbackObjectBase {
   }
 
   void ClearJSObjects() {
-    MOZ_ASSERT_IF(mIncumbentJSGlobal, mCallback);
-    if (mCallback) {
+    MOZ_ASSERT_IF(mIncumbentJSGlobal, HasCallback());
+    if (HasCallback()) {
       ClearJSReferences();
     }
   }
@@ -217,6 +256,7 @@ class CallbackObjectBase {
   // its members, directly itself, this code won't call f(), or get its members,
   // on the code's behalf.
   JS::Heap<JSObject*> mCallback;
+  vge::jsapi::DirectHandle mDirectCallback;
   // mCallbackGlobal is the global that we were in when we created the
   // callback. In particular, it is guaranteed to be same-compartment with
   // aCallback. We store it separately, because we have no way to recover the
@@ -262,6 +302,12 @@ class MOZ_STACK_CLASS CallSetup {
             CallbackObjectBase::ExceptionHandling aExceptionHandling,
             JS::Realm* aRealm = nullptr);
 
+  struct DirectEntry {};
+  CallSetup(DirectEntry, CallbackObjectBase* aCallback, ErrorResult& aRv,
+            const char* aExecutionReason,
+            CallbackObjectBase::ExceptionHandling aExceptionHandling,
+            JS::Realm* aRealm = nullptr);
+
   MOZ_CAN_RUN_SCRIPT ~CallSetup();
 
   // We better not get copy-constructed
@@ -288,6 +334,10 @@ class MOZ_STACK_CLASS CallSetup {
             CallbackObjectBase::ExceptionHandling aExceptionHandling,
             JS::Realm* aRealm, bool aIsMainThread,
             CycleCollectedJSContext* aCCJS);
+
+  void InitCallback(CallbackObjectBase* aCallback, const char* aExecutionReason,
+                    bool aIsJSImplementedWebIDL, CycleCollectedJSContext* aCCJS,
+                    ErrorResult& aRv);
 
   bool ShouldRethrowException(JS::Handle<JS::Value> aException);
 
@@ -316,6 +366,8 @@ class MOZ_STACK_CLASS CallSetup {
   // And now members whose construction/destruction order we need to control.
   Maybe<AutoEntryScript> mAutoEntryScript;
   Maybe<AutoIncumbentScript> mAutoIncumbentScript;
+  Maybe<AutoDirectEntryScript> mDirectEntryScript;
+  Maybe<AutoDirectIncumbentScript> mDirectIncumbentScript;
 
   Maybe<JS::Rooted<JSObject*>> mRootedCallable;
   Maybe<JS::AutoSetAsyncStackForNewCalls> mAsyncStackSetter;
@@ -394,6 +446,8 @@ class CallbackObject : public nsISupports,
   explicit CallbackObject(CallbackObject* aCallbackObject) {
     Init(aCallbackObject->mCallback, aCallbackObject->mCallbackGlobal,
          aCallbackObject->mCreationStack, aCallbackObject->mIncumbentGlobal);
+    vge::jsapi::DirectHandleCopy(mDirectCallback,
+                                 aCallbackObject->mDirectCallback);
   }
 
   // For use from subclasses that want to be traced for a bit then possibly
@@ -421,6 +475,10 @@ class CallbackObject : public nsISupports,
   }
 
   bool operator==(const CallbackObject& aOther) const {
+    if (mDirectCallback && aOther.mDirectCallback) {
+      return vge::jsapi::DirectHandleEquals(mDirectCallback,
+                                            aOther.mDirectCallback);
+    }
     JSObject* wrappedThis = CallbackPreserveColor();
     JSObject* wrappedOther = aOther.CallbackPreserveColor();
     if (!wrappedThis || !wrappedOther) {

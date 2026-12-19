@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head><title>window slot getter</title></head>
+<body>
+<iframe id="same" srcdoc="<p>same</p>"></iframe>
+<iframe id="cross" src="data:text/html,<p>cross</p>"></iframe>
+<script>
+const results = [];
+const check = (name, fn) => {
+  let outcome;
+  try {
+    outcome = JSON.stringify(fn());
+  } catch (error) {
+    outcome = `throws ${error.name}`;
+  }
+  results.push(`${name} ${outcome}`);
+};
+window.addEventListener("load", () => {
+  const getter = Object.getOwnPropertyDescriptor(window, "document").get;
+  check("own-document", () => getter.call(window) === document);
+  check("bare-document", () => document === window.document);
+  check("repeat", () => {
+    let same = true;
+    for (let i = 0; i < 1000; i++) same = same && document === window.document;
+    return same;
+  });
+  check("same-origin-frame", () => {
+    const frame = document.getElementById("same").contentWindow;
+    return getter.call(frame) === frame.document;
+  });
+  check("cross-origin-frame", () => {
+    const frame = document.getElementById("cross").contentWindow;
+    return typeof getter.call(frame);
+  });
+  check("cross-origin-direct", () => {
+    const frame = document.getElementById("cross").contentWindow;
+    return typeof frame.document;
+  });
+  check("self", () => self === window && window.window === window);
+  check("plain-object-this", () => typeof getter.call({}));
+  for (const line of results) console.log(`wscheck ${line}`);
+  console.log("wscheck done");
+});
+</script>
+</body>
+</html>

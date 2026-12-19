@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="host"><div id="a"></div><span id="b"></span></div>
+<iframe id="frame" srcdoc="<script>window.makeListener = (log) => function () { log(this === window ? 'frame-this-window' : 'frame-this-other'); };</script>"></iframe>
+<script>
+const out = [];
+const pending = [];
+function report(name, fn) {
+  try {
+    out.push(`${name} = ${JSON.stringify(fn())}`);
+  } catch (error) {
+    out.push(`${name} throws ${error.constructor.name}: ${error.message}`);
+  }
+}
+function captureErrors(fn) {
+  const seen = [];
+  const onError = (e) => { seen.push(`${e.error === undefined ? "undefined" : typeof e.error}:${e.message}`); e.preventDefault(); };
+  window.addEventListener("error", onError);
+  try { fn(); } finally { window.removeEventListener("error", onError); }
+  return seen;
+}
+const host = document.getElementById("host");
+
+report("listener-throw-error", () => captureErrors(() => { const t = document.createElement("i"); t.addEventListener("x", () => { throw new Error("e1"); }); t.dispatchEvent(new Event("x")); }));
+report("listener-throw-string", () => captureErrors(() => { const t = document.createElement("i"); t.addEventListener("x", () => { throw "s1"; }); t.dispatchEvent(new Event("x")); }));
+report("listener-throw-proxy", () => captureErrors(() => { const t = document.createElement("i"); t.addEventListener("x", () => { throw new Proxy({}, {}); }); t.dispatchEvent(new Event("x")); }));
+report("listener-throw-continues", () => { const log = []; const t = document.createElement("i"); t.addEventListener("x", () => { throw new Error("first"); }); t.addEventListener("x", () => log.push("second")); captureErrors(() => t.dispatchEvent(new Event("x"))); return log; });
+report("listener-removed-during-call", () => { const log = []; const t = document.createElement("i"); const second = () => log.push("second"); t.addEventListener("x", () => { log.push("first"); t.removeEventListener("x", second); }); t.addEventListener("x", second); t.dispatchEvent(new Event("x")); return log; });
+report("listener-this-and-arg", () => { let r = null; const t = document.createElement("i"); t.addEventListener("x", function (e) { r = [this === t, e.type, e.currentTarget === t]; }); t.dispatchEvent(new Event("x")); return r; });
+report("listener-handleEvent", () => { let r = null; const t = document.createElement("i"); const h = { handleEvent(e) { r = [this === h, e.type]; } }; t.addEventListener("x", h); t.dispatchEvent(new Event("x")); return r; });
+report("listener-handleEvent-getter-throws", () => captureErrors(() => { const t = document.createElement("i"); t.addEventListener("x", { get handleEvent() { throw new TypeError("getter"); } }); t.dispatchEvent(new Event("x")); }));
+report("listener-bound", () => { let r = null; const t = document.createElement("i"); const o = { tag: "bound" }; t.addEventListener("x", function () { r = this.tag; }.bind(o)); t.dispatchEvent(new Event("x")); return r; });
+report("listener-proxy-callable", () => { let r = null; const t = document.createElement("i"); t.addEventListener("x", new Proxy(function () {}, { apply(target, self, args) { r = args[0].type; } })); t.dispatchEvent(new Event("x")); return r; });
+report("foreach-thisarg", () => { const r = []; const self = { k: 1 }; new URLSearchParams("a=1&b=2").forEach(function (v, k) { r.push(`${k}${v}${this.k}`); }, self); return r; });
+report("foreach-throws", () => new URLSearchParams("a=1").forEach(() => { throw new RangeError("fe"); }));
+report("treewalker-accept", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, (n) => n.tagName === "SPAN" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP); const n = w.nextNode(); return n && n.id; });
+report("treewalker-throw-rethrow", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, () => { throw new SyntaxError("nf"); }); return w.nextNode(); });
+report("treewalker-throw-primitive-rethrow", () => { try { document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, () => { throw 7; }).nextNode(); } catch (e) { return e; } return "no-throw"; });
+report("treewalker-object-filter", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, { acceptNode(n) { return n.id === "a" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP; } }); const n = w.nextNode(); return n && n.id; });
+report("handler-onclick-return-false", () => { const t = document.createElement("i"); t.onclick = () => false; const e = new MouseEvent("click", { cancelable: true }); t.dispatchEvent(e); return e.defaultPrevented; });
+report("handler-onclick-return-true", () => { const t = document.createElement("i"); t.onclick = () => true; const e = new MouseEvent("click", { cancelable: true }); t.dispatchEvent(e); return e.defaultPrevented; });
+report("handler-onclick-this", () => { let r = null; const t = document.createElement("i"); t.onclick = function (e) { r = [this === t, e.type]; }; t.dispatchEvent(new MouseEvent("click")); return r; });
+report("handler-onclick-string-attribute", () => { const t = document.createElement("i"); t.setAttribute("onclick", "window.__attr = event.type + ':' + (this === arguments[0].currentTarget); return false;"); const e = new MouseEvent("click", { cancelable: true }); t.dispatchEvent(e); return [window.__attr, e.defaultPrevented]; });
+report("handler-onerror-five-args", () => { const saved = window.onerror; let r = null; window.onerror = (msg, src, line, col, err) => { r = [typeof msg, typeof src, typeof line, typeof col, err && err.message]; return true; }; const t = document.createElement("i"); t.addEventListener("x", () => { throw new Error("oe"); }); t.dispatchEvent(new Event("x")); window.onerror = saved; return r; });
+report("handler-onerror-return-true-suppresses", () => { const saved = window.onerror; let prevented = null; window.onerror = () => true; const probe = (e) => { prevented = e.defaultPrevented; }; window.addEventListener("error", probe); const t = document.createElement("i"); t.addEventListener("x", () => { throw new Error("sup"); }); t.dispatchEvent(new Event("x")); window.removeEventListener("error", probe); window.onerror = saved; return prevented; });
+report("handler-onbeforeunload-string", () => { const saved = window.onbeforeunload; window.onbeforeunload = () => "leave"; const e = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(e); window.onbeforeunload = saved; return e.defaultPrevented; });
+report("handler-nonfunction-ignored", () => { const t = document.createElement("i"); t.onclick = 5; return t.onclick; });
+report("acceptnode-string-one", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, () => "1"); const n = w.nextNode(); return n && n.id; });
+report("acceptnode-fraction", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, () => 1.5); const n = w.nextNode(); return n && n.id; });
+report("acceptnode-object-valueof", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, () => ({ valueOf() { return 3; } })); const n = w.nextNode(); return n && n.id; });
+report("acceptnode-undefined", () => { const w = document.createTreeWalker(host, NodeFilter.SHOW_ELEMENT, () => undefined); const n = w.nextNode(); return n === null ? "null" : n.id; });
+report("mutationobserver-records", () => { const mo = new MutationObserver(() => {}); mo.observe(host, { childList: true }); host.appendChild(document.createElement("b")); const r = mo.takeRecords().map((m) => m.type); mo.disconnect(); return r; });
+pending.push(new Promise((resolve) => {
+  const element = document.getElementById("frame");
+  const run = () => {
+    report("frame-listener-this", () => { const frame = element.contentWindow; const log = []; const fn = frame.makeListener((s) => log.push(s)); frame.addEventListener("x", fn); frame.dispatchEvent(new frame.Event("x")); return log; });
+    report("frame-listener-on-parent", () => { const frame = element.contentWindow; const log = []; const t = document.createElement("i"); t.addEventListener("x", frame.makeListener((s) => log.push(s))); t.dispatchEvent(new Event("x")); return log; });
+    report("frame-listener-throw-report", () => captureErrors(() => { const frame = element.contentWindow; const t = document.createElement("i"); t.addEventListener("x", new frame.Function("throw new frame.Error('fr')".replace("frame.", ""))); t.dispatchEvent(new Event("x")); }));
+    resolve();
+  };
+  if (element.contentWindow && element.contentWindow.makeListener) run(); else element.addEventListener("load", run, { once: true });
+}));
+
+pending.push(new Promise((resolve) => { requestAnimationFrame((t) => { out.push(`raf = ${typeof t}`); resolve(); }); }));
+pending.push(new Promise((resolve) => { setTimeout((a, b) => { out.push(`settimeout-args = ${JSON.stringify([a, b])}`); resolve(); }, 0, "x", 2); }));
+pending.push(new Promise((resolve) => { setTimeout(() => { try { setTimeout(() => { throw new Error("timer"); }, 0); } finally { setTimeout(resolve, 10); } }, 0); }));
+pending.push(Promise.resolve(5).then((v) => { out.push(`then = ${v}`); }));
+pending.push(Promise.reject(new Error("rej")).catch((e) => { out.push(`catch = ${e.message}`); }));
+pending.push(new Promise((resolve) => { const mo = new MutationObserver((records, observer) => { out.push(`mutationobserver-callback = ${JSON.stringify([records.length, observer === mo])}`); mo.disconnect(); resolve(); }); mo.observe(host, { attributes: true }); host.setAttribute("data-m", "1"); }));
+pending.push(new Promise((resolve) => { queueMicrotask(() => { out.push("queuemicrotask = ran"); resolve(); }); }));
+
+const timerErrors = [];
+window.addEventListener("error", (e) => { timerErrors.push(e.message); e.preventDefault(); });
+
+Promise.all(pending).then(() => {
+  out.push(`timer-error-events = ${JSON.stringify(timerErrors)}`);
+  for (const line of out) {
+    console.log(`cbcheck ${line}`);
+  }
+  console.log("cbcheck done");
+  setTimeout(() => window.close(), 200);
+});
+</script>

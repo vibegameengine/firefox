@@ -101,6 +101,9 @@ class CanvasContext final : public nsICanvasRenderingContextInternal,
   void InvalidateCanvasContent();
 
  private:
+  RefPtr<Texture> NewFrameTexture();
+
+  WireHandle mCurrentTextureHandle;
   gfx::IntSize mCanvasSize;
   std::unique_ptr<dom::GPUCanvasConfiguration> mConfiguration;
   bool mPendingSwapChainPresent = false;

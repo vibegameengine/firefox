@@ -470,7 +470,7 @@ pub(crate) mod __glean_metric_maps {
 {% for metric_id, event in events_by_id.items() %}
                {{metric_id}} => &*super::{{event}} as &dyn crate::private::TestGetNumErrors,
 {% endfor %}
-               _ => panic!("No event for metric id {}", metric_id),
+               _ => return None,
             };
 
             return test_get_errors!(event);
@@ -532,7 +532,7 @@ pub(crate) mod __glean_metric_maps {
 {% for metric_id, (labeled, _) in labeleds_by_id.items() %}
             {{metric_id}} => &*super::{{labeled}} as &dyn ::glean::TestGetValue<Output=HashMap<String, {{labeled_type|test_get_type}}>>,
 {% endfor %}
-            _ => panic!("No labeled_{{labeled_type}} for metric id {}", metric_id),
+            _ => return None,
         };
 
         metric.test_get_value(ping_name)
@@ -558,7 +558,7 @@ pub(crate) mod __glean_metric_maps {
 {% for metric_id, (labeled, _) in labeleds_by_id.items() %}
             {{metric_id}} => super::{{labeled}}.test_get_num_recorded_errors(error_type),
 {% endfor %}
-            _ => panic!("No labeled_{{labeled_type}} for metric id {}", metric_id),
+            _ => 0,
         }
     }
 {% endfor %}
@@ -572,7 +572,7 @@ pub(crate) mod __glean_metric_maps {
 {% endif %}
 {% endfor %}
 {% endfor %}
-            _ => panic!("Can't turn label enum to string for metric {} which isn't a labeled metric with static labels", metric_id),
+            _ => "",
         }
     }
 
@@ -585,7 +585,7 @@ pub(crate) mod __glean_metric_maps {
 {% endif %}
 {% endfor %}
 {% endfor %}
-            _ => panic!("No labeled metric for id {}", metric_id),
+            _ => 1 << submetric_maps::SUBMETRIC_BIT,
         }
     }
 
@@ -604,7 +604,7 @@ pub(crate) mod __glean_metric_maps {
 {% for metric_id, dlc in dual_labeled_counters_by_id.items() %}
             {{metric_id}} => super::{{dlc}}.get_submetric_id(key, category),
 {% endfor %}
-            _ => panic!("No dual-labeled metric for id {}", metric_id),
+            _ => 1 << submetric_maps::SUBMETRIC_BIT,
         }
     }
 

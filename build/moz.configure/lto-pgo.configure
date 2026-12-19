@@ -409,7 +409,7 @@ def lto(
         #
         # https://github.com/llvm/llvm-project/blob/e7694f34ab6a12b8bb480cbfcb396d0a64fe965f/llvm/lib/Target/X86/X86.td#L1165-L1187
         if target.cpu == "x86_64":
-            ldflags.append("-mllvm:-mcpu=x86-64")
+            ldflags.append("-mllvm:-mcpu=x86-64-v3")
         # We do not need special flags for arm64.  Hooray for fixed-length
         # instruction sets.
     else:
@@ -424,7 +424,7 @@ def lto(
     # binary size growth while still getting good performance.
     # (For hot functions, PGO will put a multiplier on this limit.)
     if c_compiler.type == "clang-cl":
-        ldflags.append("-mllvm:-import-instr-limit=10")
+        ldflags.append("-mllvm:-import-instr-limit=100")
     elif target.kernel == "Darwin":
         ldflags.append("-Wl,-mllvm,-import-instr-limit=10")
     elif c_compiler.type == "clang":

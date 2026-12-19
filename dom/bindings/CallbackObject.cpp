@@ -39,22 +39,14 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(CallbackObject)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_BEGIN(CallbackObject)
-  JSObject* callback = tmp->CallbackPreserveColor();
+  const bool hasCb = tmp->HasCallback();
 
   if (!aRemovingAllowed) {
     // If our callback has been cleared, we can't be part of a garbage cycle.
-    return !callback;
+    return !hasCb;
   }
 
-  // mCallback is always wrapped for the CallbackObject's incumbent global. In
-  // the case where the real callback is in a different compartment, we have a
-  // cross-compartment wrapper, and it will automatically be cut when its
-  // compartment is nuked. In the case where it is in the same compartment, we
-  // have a reference to the real function. Since that means there are no
-  // wrappers to cut, we need to check whether the compartment is still alive,
-  // and drop the references if it is not.
-
-  if (!callback) [[unlikely]] {
+  if (!hasCb) [[unlikely]] {
     return true;
   }
   if (tmp->mIncumbentGlobal &&
@@ -68,19 +60,27 @@ NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_BEGIN(CallbackObject)
 NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_END
 
 NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_IN_CC_BEGIN(CallbackObject)
-  return !tmp->mCallback;
+  return !tmp->HasCallback();
 NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_IN_CC_END
 
 NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_THIS_BEGIN(CallbackObject)
-  return !tmp->mCallback;
+  return !tmp->HasCallback();
 NS_IMPL_CYCLE_COLLECTION_CAN_SKIP_THIS_END
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(CallbackObject)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mIncumbentGlobal)
+  if (!tmp->HasRawCallback() && tmp->mDirectCallback &&
+      (cb.WantAllTraces() ||
+       vge::jsapi::DirectHandleIsGray(tmp->mDirectCallback))) {
+    if (JSObject* obj = vge::jsapi::DirectHandleNoteCC(tmp->mDirectCallback)) {
+      cb.NoteJSChild(JS::GCCellPtr(obj));
+    }
+  }
   // If a new member is added here, don't forget to update IsBlackForCC.
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 NS_IMPL_CYCLE_COLLECTION_TRACE_BEGIN(CallbackObject)
   NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mCallback)
+  aCallbacks.Trace(&tmp->mDirectCallback, "mDirectCallback", aClosure);
   NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mCallbackGlobal)
   NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mCreationStack)
   NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mIncumbentJSGlobal)
@@ -89,6 +89,7 @@ NS_IMPL_CYCLE_COLLECTION_TRACE_END
 
 void CallbackObjectBase::Trace(JSTracer* aTracer) {
   JS::TraceEdge(aTracer, &mCallback, "CallbackObject.mCallback");
+  vge::jsapi::DirectHandleTraceGC(mDirectCallback, aTracer);
   JS::TraceEdge(aTracer, &mCallbackGlobal, "CallbackObject.mCallbackGlobal");
   JS::TraceEdge(aTracer, &mCreationStack, "CallbackObject.mCreationStack");
   JS::TraceEdge(aTracer, &mIncumbentJSGlobal,
@@ -98,6 +99,7 @@ void CallbackObjectBase::Trace(JSTracer* aTracer) {
 void CallbackObject::FinishSlowJSInitIfMoreThanOneOwner(JSContext* aCx) {
   MOZ_ASSERT(mRefCnt.get() > 0);
   if (mRefCnt.get() > 1) {
+    vge::jsapi::DirectHandlePromote(mDirectCallback);
     mozilla::HoldJSObjectsWithKey(this);
     if (JS::IsAsyncStackCaptureEnabledForRealm(aCx)) {
       JS::Rooted<JSObject*> stack(aCx);
@@ -106,12 +108,26 @@ void CallbackObject::FinishSlowJSInitIfMoreThanOneOwner(JSContext* aCx) {
       }
       mCreationStack = stack;
     }
-    mIncumbentGlobal = GetIncumbentGlobal();
-    if (mIncumbentGlobal) {
-      // We don't want to expose to JS here (change the color).  If someone ever
-      // reads mIncumbentJSGlobal, that will expose.  If not, no need to expose
-      // here.
-      mIncumbentJSGlobal = mIncumbentGlobal->GetGlobalJSObjectPreserveColor();
+    if (aCx && vge::jsapi::DirectIncumbentIsCurrent(aCx)) {
+      if (JS::Realm* realm = js::GetContextRealm(aCx)) {
+        auto* cachedGlobal = static_cast<nsIGlobalObject*>(
+            vge::jsapi::DirectRealmNativeGlobal(realm));
+        JSObject* realmGlobal = vge::jsapi::DirectRealmGlobal(realm);
+        if (!cachedGlobal && realmGlobal) {
+          cachedGlobal = xpc::NativeGlobal(realmGlobal);
+          vge::jsapi::DirectSetRealmNativeGlobal(realm, cachedGlobal);
+        }
+        if (cachedGlobal) {
+          mIncumbentGlobal = cachedGlobal;
+          mIncumbentJSGlobal = realmGlobal;
+        }
+      }
+    }
+    if (!mIncumbentGlobal) {
+      mIncumbentGlobal = GetIncumbentGlobal();
+      if (mIncumbentGlobal) {
+        mIncumbentJSGlobal = mIncumbentGlobal->GetGlobalJSObjectPreserveColor();
+      }
     }
   } else {
     // We can just forget all our stuff.
@@ -328,7 +344,15 @@ CallSetup::CallSetup(CallbackObjectBase* aCallback, ErrorResult& aRv,
       aExceptionHandling == CallbackObjectBase::eReportExceptions ||
           aExceptionHandling == CallbackObjectBase::eRethrowExceptions,
       !aRealm);
+  InitCallback(aCallback, aExecutionReason, aIsJSImplementedWebIDL, aCCJS,
+               aRv);
+}
 
+void CallSetup::InitCallback(CallbackObjectBase* aCallback,
+                             const char* aExecutionReason,
+                             bool aIsJSImplementedWebIDL,
+                             CycleCollectedJSContext* aCCJS,
+                             ErrorResult& aRv) {
   JS::RootedTuple<JSObject*, JSObject*, JSObject*> roots(aCCJS->RootingCx());
 
   // Compute the caller's subject principal (if necessary) early, before we
@@ -414,6 +438,82 @@ CallSetup::CallSetup(JS::Handle<JSObject*> aCallbackGlobal,
                     /*aWebIDLCallerPrincipal=*/nullptr, aExecutionReason, aRv);
 }
 
+CallSetup::CallSetup(DirectEntry, CallbackObjectBase* aCallback,
+                     ErrorResult& aRv, const char* aExecutionReason,
+                     CallbackObjectBase::ExceptionHandling aExceptionHandling,
+                     JS::Realm* aRealm)
+    : CallSetup(aRv, aExceptionHandling, aRealm, NS_IsMainThread(),
+                CycleCollectedJSContext::Get()) {
+  if (!aCallback->DirectCallback() && aCallback->HasRawCallback()) {
+    vge::jsapi::DirectCountPath("callback-handle-lazy-fill");
+    vge::jsapi::DirectHandleSetObject(aCallback->DirectCallbackSlot(),
+                                      aCallback->CallbackPreserveColor());
+  }
+  JS::Realm* callbackRealm =
+      vge::jsapi::DirectHandleRealm(aCallback->DirectCallback());
+  JSObject* callbackGlobal = vge::jsapi::DirectRealmGlobal(callbackRealm);
+  if (!callbackGlobal) {
+    vge::jsapi::DirectCountPath("callback-entry-jsapi-fallback");
+    InitCallback(aCallback, aExecutionReason,
+                 /* aIsJSImplementedWebIDL = */ false,
+                 CycleCollectedJSContext::Get(), aRv);
+    return;
+  }
+  if (aCallback->HasRawCallback()) {
+    JS::ExposeObjectToActiveJS(aCallback->CallbackPreserveColor());
+  } else {
+    vge::jsapi::DirectHandleExpose(aCallback->DirectCallback());
+  }
+  auto* globalObject = static_cast<nsIGlobalObject*>(
+      vge::jsapi::DirectRealmNativeGlobal(callbackRealm));
+  if (!globalObject) {
+    vge::jsapi::DirectCountPath("callback-entry-global-cache-fill");
+    globalObject = xpc::NativeGlobal(callbackGlobal);
+    vge::jsapi::DirectSetRealmNativeGlobal(callbackRealm, globalObject);
+  }
+  if (mIsMainThread) {
+    if (nsPIDOMWindowInner* win = globalObject->GetAsInnerWindow()) {
+      if (!win->HasActiveDocument()) {
+        aRv.ThrowNotSupportedError(
+            "Refusing to execute function from window whose document is no "
+            "longer active.");
+        return;
+      }
+    }
+  }
+  if (globalObject->IsScriptForbiddenInRealm(callbackRealm)) {
+    aRv.ThrowNotSupportedError(
+        "Refusing to execute function from global in which script is "
+        "disabled.");
+    return;
+  }
+  if (!globalObject->HasJSGlobal()) {
+    aRv.ThrowNotSupportedError(
+        "Refusing to execute function from global which is being torn down.");
+    return;
+  }
+  AutoAllowLegacyScriptExecution exemption;
+  mDirectEntryScript.emplace(globalObject, callbackRealm, aExecutionReason,
+                             mIsMainThread);
+  if (nsIGlobalObject* incumbent = aCallback->IncumbentGlobalOrNull()) {
+    if (!incumbent->HasJSGlobal()) {
+      aRv.ThrowNotSupportedError(
+          "Refusing to execute function because our incumbent global is being "
+          "torn down.");
+      return;
+    }
+    mDirectIncumbentScript.emplace(incumbent);
+  }
+  JSContext* cx = mDirectEntryScript->cx();
+  if (JSObject* creationStack = aCallback->GetCreationStack()) {
+    vge::jsapi::DirectCountPath("callback-async-stack-savedframe");
+    JS::Rooted<JSObject*> stack(cx, creationStack);
+    mAsyncStackSetter.emplace(cx, stack, aExecutionReason);
+  }
+  mCx = cx;
+  mCallContext.emplace(cx, nullptr);
+}
+
 bool CallSetup::ShouldRethrowException(JS::Handle<JS::Value> aException) {
   if (mExceptionHandling == CallbackObjectBase::eRethrowExceptions) {
     MOZ_ASSERT(!mRealm);
@@ -435,6 +535,37 @@ bool CallSetup::ShouldRethrowException(JS::Handle<JS::Value> aException) {
 }
 
 CallSetup::~CallSetup() {
+  if (mDirectEntryScript) {
+    mAsyncStackSetter.reset();
+    mCallContext.reset();
+    const bool mayRethrow =
+        mExceptionHandling == CallbackObjectBase::eRethrowExceptions ||
+        (mRealm &&
+         mExceptionHandling == CallbackObjectBase::eRethrowContentExceptions);
+    if (mayRethrow) {
+      mErrorResult.MightThrowJSException();
+    }
+    if (mDirectEntryScript->AdoptAndCheckException()) {
+      const bool rethrow =
+          mayRethrow &&
+          (mExceptionHandling == CallbackObjectBase::eRethrowExceptions ||
+           mDirectEntryScript->ExceptionRealm() == mRealm);
+      if (rethrow) {
+        mDirectEntryScript->RethrowInto(mErrorResult);
+      } else {
+        mDirectEntryScript->ReportException();
+        if (mErrorResult.IsJSContextException()) {
+          mErrorResult.Throw(NS_ERROR_UNEXPECTED);
+        }
+      }
+    }
+    mDirectIncumbentScript.reset();
+    mDirectEntryScript.reset();
+    if (CycleCollectedJSContext* ccjs = CycleCollectedJSContext::Get()) {
+      ccjs->LeaveMicroTask();
+    }
+    return;
+  }
   // To get our nesting right we have to destroy our JSAutoRealm first.
   // In particular, we want to do this before we try reporting any exceptions,
   // so we end up reporting them while in the realm of our entry point,

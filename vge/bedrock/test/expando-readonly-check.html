@@ -1,0 +1,92 @@
+<!doctype html>
+<html>
+<head><title>expando read-only</title></head>
+<body>
+<div id="host"></div>
+<script>
+"use strict";
+const results = [];
+const check = (name, fn) => {
+  let outcome;
+  try {
+    outcome = JSON.stringify(fn());
+  } catch (error) {
+    outcome = `throws ${error.name}: ${error.message}`;
+  }
+  results.push(`${name} ${outcome}`);
+};
+check("div-anchor", () => { const d = document.createElement("div"); d.anchor = 1; return d.anchor; });
+check("section-anchor", () => { const d = document.createElement("section"); d.anchor = 2; return d.anchor; });
+check("in-proto", () => "anchor" in document.createElement("div"));
+check("owner", () => {
+  let o = document.createElement("div");
+  while (o && !Object.getOwnPropertyDescriptor(o, "anchor")) o = Object.getPrototypeOf(o);
+  if (!o) return "none";
+  const d = Object.getOwnPropertyDescriptor(o, "anchor");
+  return [o.constructor && o.constructor.name, typeof d.get, typeof d.set, "value" in d];
+});
+check("shadow-anchor", () => {
+  const root = document.getElementById("host").attachShadow({ mode: "open" });
+  root.innerHTML = "<div class='p'></div>";
+  const p = root.querySelector(".p");
+  p.anchor = 3;
+  return p.anchor;
+});
+check("class-method", () => {
+  class C { set(e) { e.anchor = 4; return e.anchor; } }
+  return new C().set(document.createElement("div"));
+});
+check("form-anchor", () => { const f = document.createElement("form"); f.anchor = 5; return f.anchor; });
+check("form-expando", () => { const f = document.createElement("form"); f.somethingNew = 6; return f.somethingNew; });
+check("form-in-doc", () => { const f = document.createElement("form"); document.body.append(f); f.anchor = 7; const v = f.anchor; f.remove(); return v; });
+check("ul-anchor", () => { const u = document.createElement("ul"); u.anchor = 8; return u.anchor; });
+check("form-descriptor", () => { const f = document.createElement("form"); f.anchor = 9; const d = Object.getOwnPropertyDescriptor(f, "anchor"); return d && [d.value, d.writable, d.enumerable, d.configurable]; });
+check("form-assign-twice", () => { const f = document.createElement("form"); f.anchor = 1; f.anchor = 2; return f.anchor; });
+check("template-form", () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const t = document.createElement("template");
+  t.innerHTML = "<section><form class='pop popover' style='display:none'><input name='x'></form><ul class='u popover'></ul></section>";
+  const shadow = host.attachShadow({ mode: "closed" });
+  shadow.appendChild(document.importNode(t.content, true));
+  const form = shadow.querySelector(".pop");
+  const ul = shadow.querySelector(".u");
+  form.anchor = "a";
+  ul.anchor = "b";
+  return [form.anchor, ul.anchor];
+});
+check("template-form-noimport", () => {
+  const t = document.createElement("template");
+  t.innerHTML = "<form class='pop'></form>";
+  const form = t.content.querySelector(".pop");
+  form.anchor = "c";
+  return form.anchor;
+});
+check("form-named-twice", () => {
+  const f = document.createElement("form");
+  f.innerHTML = "<input type='text' id='task-name'><select id='confirm-repetition'><option>1</option></select>";
+  document.body.append(f);
+  const out = [];
+  f.anchor = "x"; out.push(f.anchor);
+  f.anchor = "y"; out.push(f.anchor);
+  f.remove();
+  return out;
+});
+check("form-named-twice-strict-fn", () => {
+  const f = document.createElement("form");
+  f.innerHTML = "<input id='a1'>";
+  const set = function (o, v) { "use strict"; o.anchor = v; return o.anchor; };
+  return [set(f, 1), set(f, 2), set(f, 3)];
+});
+check("other-names", () => {
+  const d = document.createElement("div");
+  const names = ["anchor", "link", "big", "bold", "fixed", "blink", "small", "sub", "sup", "strike", "italics", "fontcolor", "fontsize"];
+  const failed = [];
+  for (const n of names) { try { d[n] = 1; if (d[n] !== 1) failed.push(n); } catch (e) { failed.push(n); } }
+  return failed;
+});
+for (const line of results) console.log(`erocheck ${line}`);
+console.log("erocheck done");
+</script>
+</body>
+</html>

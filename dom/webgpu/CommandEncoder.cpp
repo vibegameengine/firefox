@@ -4,75 +4,33 @@
 
 #include "CommandEncoder.h"
 
+#include <vector>
+
+#include "Blas.h"
+#include "NeuralRenderer.h"
 #include "Buffer.h"
 #include "CommandBuffer.h"
 #include "ComputePassEncoder.h"
 #include "Device.h"
 #include "ExternalTexture.h"
 #include "RenderPassEncoder.h"
+#include "Texture.h"
 #include "TextureView.h"
+#include "Tlas.h"
 #include "Utility.h"
+#include "dawn/webgpu.h"
 #include "mozilla/dom/WebGPUBinding.h"
 #include "mozilla/webgpu/CanvasContext.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
+#include "vge/webgpu/VgeDawnEnums.h"
 
 namespace mozilla::webgpu {
 
 GPU_IMPL_CYCLE_COLLECTION(CommandEncoder, mParent, mExternalTextures)
 GPU_IMPL_JS_WRAP(CommandEncoder)
 
-void CommandEncoder::ConvertTextureDataLayoutToFFI(
-    const dom::GPUTexelCopyBufferLayout& aLayout,
-    ffi::WGPUFfiTexelCopyBufferLayout* aLayoutFFI) {
-  *aLayoutFFI = {};
-  aLayoutFFI->offset = aLayout.mOffset;
-
-  if (aLayout.mBytesPerRow.WasPassed()) {
-    aLayoutFFI->bytes_per_row = &aLayout.mBytesPerRow.Value();
-  } else {
-    aLayoutFFI->bytes_per_row = nullptr;
-  }
-
-  if (aLayout.mRowsPerImage.WasPassed()) {
-    aLayoutFFI->rows_per_image = &aLayout.mRowsPerImage.Value();
-  } else {
-    aLayoutFFI->rows_per_image = nullptr;
-  }
-}
-
-void CommandEncoder::ConvertTextureCopyViewToFFI(
-    const dom::GPUTexelCopyTextureInfo& aCopy,
-    ffi::WGPUTexelCopyTextureInfo* aViewFFI) {
-  *aViewFFI = {};
-  aViewFFI->texture = aCopy.mTexture->GetId();
-  aViewFFI->mip_level = aCopy.mMipLevel;
-  const auto& origin = aCopy.mOrigin;
-  if (origin.IsRangeEnforcedUnsignedLongSequence()) {
-    const auto& seq = origin.GetAsRangeEnforcedUnsignedLongSequence();
-    aViewFFI->origin.x = seq.Length() > 0 ? seq[0] : 0;
-    aViewFFI->origin.y = seq.Length() > 1 ? seq[1] : 0;
-    aViewFFI->origin.z = seq.Length() > 2 ? seq[2] : 0;
-  } else if (origin.IsGPUOrigin3DDict()) {
-    const auto& dict = origin.GetAsGPUOrigin3DDict();
-    aViewFFI->origin.x = dict.mX;
-    aViewFFI->origin.y = dict.mY;
-    aViewFFI->origin.z = dict.mZ;
-  } else {
-    MOZ_CRASH("Unexpected origin type");
-  }
-  aViewFFI->aspect = ConvertTextureAspect(aCopy.mAspect);
-}
-
-static ffi::WGPUTexelCopyTextureInfo ConvertTextureCopyView(
-    const dom::GPUTexelCopyTextureInfo& aCopy) {
-  ffi::WGPUTexelCopyTextureInfo view = {};
-  CommandEncoder::ConvertTextureCopyViewToFFI(aCopy, &view);
-  return view;
-}
-
-CommandEncoder::CommandEncoder(Device* const aParent, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId,
-                 ffi::wgpu_client_drop_command_encoder),
+CommandEncoder::CommandEncoder(Device* const aParent,
+                               WGPUCommandEncoder aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuCommandEncoderRelease),
       ChildOf(aParent) {}
 
 CommandEncoder::~CommandEncoder() = default;
@@ -88,150 +46,202 @@ void CommandEncoder::CopyBufferToBuffer(
     const Buffer& aSource, BufferAddress aSourceOffset,
     const Buffer& aDestination, BufferAddress aDestinationOffset,
     const dom::Optional<BufferAddress>& aSize) {
-  // In Javascript, `size === undefined` means "copy from source offset to end
-  // of buffer". wgpu_client_command_encoder_copy_buffer_to_buffer uses a value
-  // of UINT64_MAX to encode this. If the requested copy size was UINT64_MAX,
-  // fudge it to a different value that will still be rejected for misalignment
-  // on the device timeline.
-  BufferAddress size;
+  uint64_t size;
   if (aSize.WasPassed()) {
-    if (aSize.Value() == std::numeric_limits<uint64_t>::max()) {
-      size = std::numeric_limits<uint64_t>::max() - 4;
-    } else {
-      size = aSize.Value();
-    }
+    size = aSize.Value() == WGPU_WHOLE_SIZE ? WGPU_WHOLE_SIZE - 4
+                                             : aSize.Value();
   } else {
-    size = std::numeric_limits<uint64_t>::max();
+    size = WGPU_WHOLE_SIZE;
   }
-
-  ffi::wgpu_client_command_encoder_copy_buffer_to_buffer(
-      GetClient(), GetId(), aSource.GetId(), aSourceOffset,
-      aDestination.GetId(), aDestinationOffset, size);
+  wgpuCommandEncoderCopyBufferToBuffer(
+      GetHandle<WGPUCommandEncoder>(), aSource.GetHandle<WGPUBuffer>(),
+      aSourceOffset, aDestination.GetHandle<WGPUBuffer>(), aDestinationOffset,
+      size);
 }
 
 void CommandEncoder::CopyBufferToTexture(
     const dom::GPUTexelCopyBufferInfo& aSource,
     const dom::GPUTexelCopyTextureInfo& aDestination,
     const dom::GPUExtent3D& aCopySize) {
-  ffi::WGPUFfiTexelCopyBufferLayout src_layout = {};
-  CommandEncoder::ConvertTextureDataLayoutToFFI(aSource, &src_layout);
-  ffi::wgpu_client_command_encoder_copy_buffer_to_texture(
-      GetClient(), GetId(), aSource.mBuffer->GetId(), &src_layout,
-      ConvertTextureCopyView(aDestination), ConvertExtent(aCopySize));
-
+  WGPUTexelCopyBufferInfo source;
+  if (const char* error = ConvertTexelCopyBuffer(aSource, &source)) {
+    mParent->InjectValidationError(error);
+    return;
+  }
+  const WGPUTexelCopyTextureInfo destination =
+      ConvertTexelCopyTexture(aDestination);
+  const WGPUExtent3D size = ConvertExtent(aCopySize);
+  wgpuCommandEncoderCopyBufferToTexture(GetHandle<WGPUCommandEncoder>(),
+                                        &source, &destination, &size);
   TrackPresentationContext(aDestination.mTexture->mTargetContext);
 }
+
 void CommandEncoder::CopyTextureToBuffer(
     const dom::GPUTexelCopyTextureInfo& aSource,
     const dom::GPUTexelCopyBufferInfo& aDestination,
     const dom::GPUExtent3D& aCopySize) {
-  ffi::WGPUFfiTexelCopyBufferLayout dstLayout = {};
-  CommandEncoder::ConvertTextureDataLayoutToFFI(aDestination, &dstLayout);
-  ffi::wgpu_client_command_encoder_copy_texture_to_buffer(
-      GetClient(), GetId(), ConvertTextureCopyView(aSource),
-      aDestination.mBuffer->GetId(), &dstLayout, ConvertExtent(aCopySize));
+  WGPUTexelCopyBufferInfo destination;
+  if (const char* error = ConvertTexelCopyBuffer(aDestination, &destination)) {
+    mParent->InjectValidationError(error);
+    return;
+  }
+  const WGPUTexelCopyTextureInfo source = ConvertTexelCopyTexture(aSource);
+  const WGPUExtent3D size = ConvertExtent(aCopySize);
+  wgpuCommandEncoderCopyTextureToBuffer(GetHandle<WGPUCommandEncoder>(),
+                                        &source, &destination, &size);
 }
+
 void CommandEncoder::CopyTextureToTexture(
     const dom::GPUTexelCopyTextureInfo& aSource,
     const dom::GPUTexelCopyTextureInfo& aDestination,
     const dom::GPUExtent3D& aCopySize) {
-  ffi::wgpu_client_command_encoder_copy_texture_to_texture(
-      GetClient(), GetId(), ConvertTextureCopyView(aSource),
-      ConvertTextureCopyView(aDestination), ConvertExtent(aCopySize));
-
+  const WGPUTexelCopyTextureInfo source = ConvertTexelCopyTexture(aSource);
+  const WGPUTexelCopyTextureInfo destination =
+      ConvertTexelCopyTexture(aDestination);
+  const WGPUExtent3D size = ConvertExtent(aCopySize);
+  wgpuCommandEncoderCopyTextureToTexture(GetHandle<WGPUCommandEncoder>(),
+                                         &source, &destination, &size);
   TrackPresentationContext(aDestination.mTexture->mTargetContext);
 }
 
 void CommandEncoder::ClearBuffer(const Buffer& aBuffer, const uint64_t aOffset,
                                  const dom::Optional<uint64_t>& aSize) {
-  uint64_t sizeVal = 0xdeaddead;
-  uint64_t* size = nullptr;
-  if (aSize.WasPassed()) {
-    sizeVal = aSize.Value();
-    size = &sizeVal;
-  }
-
-  ffi::wgpu_client_command_encoder_clear_buffer(GetClient(), GetId(),
-                                                aBuffer.GetId(), aOffset, size);
+  wgpuCommandEncoderClearBuffer(
+      GetHandle<WGPUCommandEncoder>(), aBuffer.GetHandle<WGPUBuffer>(), aOffset,
+      aSize.WasPassed() ? aSize.Value() : WGPU_WHOLE_SIZE);
 }
 
 void CommandEncoder::PushDebugGroup(const nsAString& aString) {
-  NS_ConvertUTF16toUTF8 marker(aString);
-  ffi::wgpu_client_command_encoder_push_debug_group(GetClient(), GetId(),
-                                                    &marker);
+  DawnString label(aString);
+  wgpuCommandEncoderPushDebugGroup(GetHandle<WGPUCommandEncoder>(),
+                                   label.Get());
 }
+
 void CommandEncoder::PopDebugGroup() {
-  ffi::wgpu_client_command_encoder_pop_debug_group(GetClient(), GetId());
+  wgpuCommandEncoderPopDebugGroup(GetHandle<WGPUCommandEncoder>());
 }
+
 void CommandEncoder::InsertDebugMarker(const nsAString& aString) {
-  NS_ConvertUTF16toUTF8 marker(aString);
-  ffi::wgpu_client_command_encoder_insert_debug_marker(GetClient(), GetId(),
-                                                       &marker);
+  DawnString label(aString);
+  wgpuCommandEncoderInsertDebugMarker(GetHandle<WGPUCommandEncoder>(),
+                                      label.Get());
 }
 
 already_AddRefed<ComputePassEncoder> CommandEncoder::BeginComputePass(
     const dom::GPUComputePassDescriptor& aDesc) {
-  ffi::WGPUFfiComputePassDescriptor desc = {};
-
-  webgpu::StringHelper label(aDesc.mLabel);
+  DawnString label(aDesc.mLabel);
+  WGPUComputePassDescriptor desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
   desc.label = label.Get();
-
-  ffi::WGPUPassTimestampWrites passTimestampWrites = {};
+  WGPUPassTimestampWrites timestampWrites;
   if (aDesc.mTimestampWrites.WasPassed()) {
-    AssignPassTimestampWrites(aDesc.mTimestampWrites.Value(),
-                              passTimestampWrites);
-    desc.timestamp_writes = &passTimestampWrites;
+    timestampWrites =
+        ConvertPassTimestampWrites(aDesc.mTimestampWrites.Value());
+    desc.timestampWrites = &timestampWrites;
   }
 
-  RawId id = ffi::wgpu_client_command_encoder_begin_compute_pass(
-      GetClient(), GetId(), &desc);
-  RefPtr<ComputePassEncoder> pass = new ComputePassEncoder(this, id);
+  RefPtr<ComputePassEncoder> pass = new ComputePassEncoder(
+      this,
+      wgpuCommandEncoderBeginComputePass(GetHandle<WGPUCommandEncoder>(),
+                                         &desc));
   pass->SetLabel(aDesc.mLabel);
   return pass.forget();
 }
 
 already_AddRefed<RenderPassEncoder> CommandEncoder::BeginRenderPass(
     const dom::GPURenderPassDescriptor& aDesc) {
-  dom::GPURenderPassDescriptor desc{aDesc};
-
-  auto coerceToViewInPlace =
-      [](dom::OwningGPUTextureOrGPUTextureView& texOrView)
-      -> RefPtr<TextureView> {
-    RefPtr<TextureView> view;
-    switch (texOrView.GetType()) {
-      case dom::OwningGPUTextureOrGPUTextureView::Type::eGPUTexture: {
-        dom::GPUTextureViewDescriptor defaultDesc{};
-        RefPtr<Texture> tex = texOrView.GetAsGPUTexture();
-        texOrView.SetAsGPUTextureView() = tex->CreateView(defaultDesc);
-        break;
-      }
-
-      case dom::OwningGPUTextureOrGPUTextureView::Type::eGPUTextureView:
-        // Nothing to do, great!
-        break;
+  nsTArray<RefPtr<TextureView>> implicitViews;
+  auto viewOf = [&](const dom::OwningGPUTextureOrGPUTextureView& aTexOrView)
+      -> TextureView* {
+    if (aTexOrView.IsGPUTextureView()) {
+      return aTexOrView.GetAsGPUTextureView();
     }
-    view = texOrView.GetAsGPUTextureView();
+    const dom::GPUTextureViewDescriptor defaultDesc{};
+    RefPtr<TextureView> view =
+        aTexOrView.GetAsGPUTexture()->CreateView(defaultDesc);
+    implicitViews.AppendElement(view);
     return view;
   };
 
-  for (auto& atOrNull : desc.mColorAttachments) {
-    if (atOrNull.IsNull()) {
-      continue;
+  DawnString label(aDesc.mLabel);
+  std::vector<WGPURenderPassColorAttachment> colorAttachments;
+  colorAttachments.reserve(aDesc.mColorAttachments.Length());
+  for (const auto& attachmentOrNull : aDesc.mColorAttachments) {
+    WGPURenderPassColorAttachment out = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    if (!attachmentOrNull.IsNull()) {
+      const auto& attachment = attachmentOrNull.Value();
+      TextureView* view = viewOf(attachment.mView);
+      out.view = view->GetHandle<WGPUTextureView>();
+      TrackPresentationContext(view->GetTargetContext());
+      if (attachment.mDepthSlice.WasPassed()) {
+        out.depthSlice = attachment.mDepthSlice.Value();
+      }
+      if (attachment.mResolveTarget.WasPassed()) {
+        TextureView* resolve = viewOf(attachment.mResolveTarget.Value());
+        out.resolveTarget = resolve->GetHandle<WGPUTextureView>();
+        TrackPresentationContext(resolve->GetTargetContext());
+      }
+      out.loadOp = vge::webgpu::ToDawn(attachment.mLoadOp);
+      out.storeOp = vge::webgpu::ToDawn(attachment.mStoreOp);
+      if (attachment.mClearValue.WasPassed()) {
+        out.clearValue = ConvertColor(attachment.mClearValue.Value());
+      } else {
+        out.clearValue = WGPUColor{0, 0, 0, 0};
+      }
     }
-    auto& at = atOrNull.Value();
-    TrackPresentationContext(coerceToViewInPlace(at.mView)->GetTargetContext());
-    if (at.mResolveTarget.WasPassed()) {
-      TrackPresentationContext(
-          coerceToViewInPlace(at.mResolveTarget.Value())->GetTargetContext());
-    }
-  }
-  if (desc.mDepthStencilAttachment.WasPassed()) {
-    coerceToViewInPlace(desc.mDepthStencilAttachment.Value().mView);
+    colorAttachments.push_back(out);
   }
 
-  auto id = BeginFfiRenderPass(GetClient(), GetId(), desc);
-  RefPtr<RenderPassEncoder> pass = new RenderPassEncoder(this, id);
-  pass->SetLabel(desc.mLabel);
+  WGPURenderPassDescriptor desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+  desc.label = label.Get();
+  desc.colorAttachmentCount = colorAttachments.size();
+  desc.colorAttachments = colorAttachments.data();
+
+  WGPURenderPassDepthStencilAttachment depthStencil =
+      WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+  if (aDesc.mDepthStencilAttachment.WasPassed()) {
+    const auto& attachment = aDesc.mDepthStencilAttachment.Value();
+    depthStencil.view = viewOf(attachment.mView)->GetHandle<WGPUTextureView>();
+    if (attachment.mDepthLoadOp.WasPassed()) {
+      depthStencil.depthLoadOp =
+          vge::webgpu::ToDawn(attachment.mDepthLoadOp.Value());
+    }
+    if (attachment.mDepthStoreOp.WasPassed()) {
+      depthStencil.depthStoreOp =
+          vge::webgpu::ToDawn(attachment.mDepthStoreOp.Value());
+    }
+    if (attachment.mDepthClearValue.WasPassed()) {
+      depthStencil.depthClearValue = attachment.mDepthClearValue.Value();
+    }
+    depthStencil.depthReadOnly = attachment.mDepthReadOnly;
+    if (attachment.mStencilLoadOp.WasPassed()) {
+      depthStencil.stencilLoadOp =
+          vge::webgpu::ToDawn(attachment.mStencilLoadOp.Value());
+    }
+    if (attachment.mStencilStoreOp.WasPassed()) {
+      depthStencil.stencilStoreOp =
+          vge::webgpu::ToDawn(attachment.mStencilStoreOp.Value());
+    }
+    depthStencil.stencilClearValue = attachment.mStencilClearValue;
+    depthStencil.stencilReadOnly = attachment.mStencilReadOnly;
+    desc.depthStencilAttachment = &depthStencil;
+  }
+
+  if (aDesc.mOcclusionQuerySet.WasPassed()) {
+    desc.occlusionQuerySet =
+        aDesc.mOcclusionQuerySet.Value().GetHandle<WGPUQuerySet>();
+  }
+
+  WGPUPassTimestampWrites timestampWrites;
+  if (aDesc.mTimestampWrites.WasPassed()) {
+    timestampWrites =
+        ConvertPassTimestampWrites(aDesc.mTimestampWrites.Value());
+    desc.timestampWrites = &timestampWrites;
+  }
+
+  RefPtr<RenderPassEncoder> pass = new RenderPassEncoder(
+      this, wgpuCommandEncoderBeginRenderPass(GetHandle<WGPUCommandEncoder>(),
+                                              &desc));
+  pass->SetLabel(aDesc.mLabel);
   return pass.forget();
 }
 
@@ -239,48 +249,146 @@ void CommandEncoder::ResolveQuerySet(QuerySet& aQuerySet, uint32_t aFirstQuery,
                                      uint32_t aQueryCount,
                                      webgpu::Buffer& aDestination,
                                      uint64_t aDestinationOffset) {
-  ffi::wgpu_client_command_encoder_resolve_query_set(
-      GetClient(), GetId(), aQuerySet.GetId(), aFirstQuery, aQueryCount,
-      aDestination.GetId(), aDestinationOffset);
+  wgpuCommandEncoderResolveQuerySet(
+      GetHandle<WGPUCommandEncoder>(), aQuerySet.GetHandle<WGPUQuerySet>(),
+      aFirstQuery, aQueryCount, aDestination.GetHandle<WGPUBuffer>(),
+      aDestinationOffset);
 }
 
-void CommandEncoder::EndComputePass(
-    RawId aComputePassEncoderId, CanvasContextArray& aCanvasContexts,
-    Span<RefPtr<ExternalTexture>> aExternalTextures) {
+void CommandEncoder::BuildAccelerationStructures(
+    const dom::Sequence<dom::GPUBlasBuildEntry>& aBlasBuilds,
+    const dom::Sequence<dom::GPUTlasBuildEntry>& aTlasBuilds) {
+  for (const auto& entry : aBlasBuilds) {
+    std::vector<WGPUBlasTriangleGeometryBuildDescriptor> geoms;
+    geoms.reserve(entry.mGeometries.Length());
+    for (const auto& g : entry.mGeometries) {
+      WGPUBlasTriangleGeometryBuildDescriptor out =
+          WGPU_BLAS_TRIANGLE_GEOMETRY_BUILD_DESCRIPTOR_INIT;
+      out.vertexBuffer = g.mVertexBuffer->GetHandle<WGPUBuffer>();
+      out.vertexOffset = g.mVertexOffset;
+      out.vertexStride = g.mVertexStride;
+      out.vertexCount = g.mVertexCount;
+      out.vertexFormat = vge::webgpu::ToDawn(g.mVertexFormat);
+      if (g.mIndexBuffer.WasPassed()) {
+        out.indexBuffer = g.mIndexBuffer.Value().GetHandle<WGPUBuffer>();
+      }
+      out.indexOffset = g.mIndexOffset;
+      out.indexCount = g.mIndexCount;
+      if (g.mIndexFormat.WasPassed()) {
+        out.indexFormat = vge::webgpu::ToDawn(g.mIndexFormat.Value());
+      }
+      if (g.mTransformBuffer.WasPassed()) {
+        out.transformBuffer =
+            g.mTransformBuffer.Value().GetHandle<WGPUBuffer>();
+      }
+      out.transformOffset = g.mTransformOffset;
+      out.flags = g.mFlags;
+      geoms.push_back(out);
+    }
+    WGPUBlasBuildDescriptor desc = WGPU_BLAS_BUILD_DESCRIPTOR_INIT;
+    desc.geometryCount = geoms.size();
+    desc.geometries = geoms.data();
+    desc.flags = entry.mFlags;
+    wgpuCommandEncoderBuildBlas(GetHandle<WGPUCommandEncoder>(),
+                                entry.mBlas->GetHandle<WGPUBlas>(), &desc);
+  }
+
+  for (const auto& entry : aTlasBuilds) {
+    std::vector<WGPUTlasInstanceDescriptor> instances;
+    instances.reserve(entry.mInstances.Length());
+    for (const auto& inst : entry.mInstances) {
+      WGPUTlasInstanceDescriptor out = WGPU_TLAS_INSTANCE_DESCRIPTOR_INIT;
+      out.blas = inst.mBlas->GetHandle<WGPUBlas>();
+      if (inst.mTransform.WasPassed() && inst.mTransform.Value().Length() == 12) {
+        const auto& t = inst.mTransform.Value();
+        out.m00 = t[0];
+        out.m01 = t[1];
+        out.m02 = t[2];
+        out.m03 = t[3];
+        out.m10 = t[4];
+        out.m11 = t[5];
+        out.m12 = t[6];
+        out.m13 = t[7];
+        out.m20 = t[8];
+        out.m21 = t[9];
+        out.m22 = t[10];
+        out.m23 = t[11];
+      }
+      out.customIndex = inst.mCustomIndex;
+      out.mask = inst.mMask;
+      out.flags = inst.mFlags;
+      instances.push_back(out);
+    }
+    WGPUTlasBuildDescriptor desc = WGPU_TLAS_BUILD_DESCRIPTOR_INIT;
+    desc.instanceCount = instances.size();
+    desc.instances = instances.data();
+    desc.flags = entry.mFlags;
+    wgpuCommandEncoderBuildTlas(GetHandle<WGPUCommandEncoder>(),
+                                entry.mTlas->GetHandle<WGPUTlas>(), &desc);
+  }
+}
+
+void CommandEncoder::EvaluateNeuralRenderer(
+    NeuralRenderer& aNeuralRenderer,
+    const dom::GPUNeuralRendererEvaluateDescriptor& aDesc) {
+  WGPUNeuralRendererEvaluateDescriptor desc =
+      WGPU_NEURAL_RENDERER_EVALUATE_DESCRIPTOR_INIT;
+  desc.color = aDesc.mColor->GetHandle<WGPUTexture>();
+  desc.output = aDesc.mOutput->GetHandle<WGPUTexture>();
+  if (aDesc.mDepth.WasPassed()) {
+    desc.depth = aDesc.mDepth.Value().GetHandle<WGPUTexture>();
+  }
+  if (aDesc.mMotionVectors.WasPassed()) {
+    desc.motionVectors = aDesc.mMotionVectors.Value().GetHandle<WGPUTexture>();
+  }
+  desc.intensity = aDesc.mIntensity;
+  desc.localToneStrength = aDesc.mLocalToneStrength;
+  desc.localStructureStrength = aDesc.mLocalStructureStrength;
+  desc.skinStructureStrength = aDesc.mSkinStructureStrength;
+  desc.style = aDesc.mStyle;
+  desc.paperWhite = aDesc.mPaperWhite;
+  desc.colorStrength = aDesc.mColorStrength;
+  desc.motionVectorScaleX = aDesc.mMotionVectorScaleX;
+  desc.motionVectorScaleY = aDesc.mMotionVectorScaleY;
+  uint32_t flags = 0;
+  if (aDesc.mEnabled) flags |= 1u << 0;
+  if (aDesc.mAutoMask) flags |= 1u << 1;
+  if (aDesc.mTemporal) flags |= 1u << 2;
+  if (aDesc.mReset) flags |= 1u << 3;
+  if (aDesc.mDepthInverted) flags |= 1u << 4;
+  if (aDesc.mOutputSrgb) flags |= 1u << 5;
+  desc.flags = flags;
+  wgpuCommandEncoderEvaluateNeuralRenderer(
+      GetHandle<WGPUCommandEncoder>(),
+      aNeuralRenderer.GetHandle<WGPUNeuralRenderer>(), &desc);
+}
+
+void CommandEncoder::EndPass(CanvasContextArray& aCanvasContexts,
+                             Span<RefPtr<ExternalTexture>> aExternalTextures) {
   for (const auto& context : aCanvasContexts) {
     TrackPresentationContext(context);
   }
   mExternalTextures.AppendElements(aExternalTextures);
-
-  ffi::wgpu_client_compute_pass_encoder_end(GetClient(), aComputePassEncoderId);
 }
 
-void CommandEncoder::EndRenderPass(
-    RawId aRenderPassEncoderId, CanvasContextArray& aCanvasContexts,
-    Span<RefPtr<ExternalTexture>> aExternalTextures) {
-  for (const auto& context : aCanvasContexts) {
-    TrackPresentationContext(context);
+void CommandEncoder::InjectEndedPassError(const char* aMessage) {
+  if (mParent) {
+    mParent->InjectValidationError(aMessage);
   }
-  mExternalTextures.AppendElements(aExternalTextures);
-
-  ffi::wgpu_client_render_pass_encoder_end(GetClient(), aRenderPassEncoderId);
 }
 
 already_AddRefed<CommandBuffer> CommandEncoder::Finish(
     const dom::GPUCommandBufferDescriptor& aDesc) {
-  ffi::WGPUFfiCommandBufferDescriptor desc = {};
-
-  webgpu::StringHelper label(aDesc.mLabel);
+  DawnString label(aDesc.mLabel);
+  WGPUCommandBufferDescriptor desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
   desc.label = label.Get();
 
-  RawId command_buffer_id =
-      ffi::wgpu_client_command_encoder_finish(GetClient(), GetId(), &desc);
-
-  RefPtr<CommandBuffer> comb = new CommandBuffer(
-      mParent, command_buffer_id, std::move(mPresentationContexts),
-      std::move(mExternalTextures));
-  comb->SetLabel(aDesc.mLabel);
-  return comb.forget();
+  RefPtr<CommandBuffer> commandBuffer = new CommandBuffer(
+      mParent,
+      wgpuCommandEncoderFinish(GetHandle<WGPUCommandEncoder>(), &desc),
+      std::move(mPresentationContexts), std::move(mExternalTextures));
+  commandBuffer->SetLabel(aDesc.mLabel);
+  return commandBuffer.forget();
 }
 
 }  // namespace mozilla::webgpu

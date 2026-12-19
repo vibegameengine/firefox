@@ -125,7 +125,30 @@ class JS_HAZ_ROOTED nsWrapperCache {
    * anywhere or pass it into JSAPI functions that may cause the value to
    * escape.
    */
-  JSObject* GetWrapperMaybeDead() const { return mWrapper; }
+  JSObject* GetWrapperMaybeDead() const {
+    return WrapperIsAnchor() ? vge::jsapi::AnchorReflectorCell(WrapperAnchor())
+                             : mWrapper;
+  }
+
+  static constexpr uintptr_t kWrapperAnchorTag = 0x2;
+
+  bool WrapperIsAnchor() const {
+    return uintptr_t(mWrapper) & kWrapperAnchorTag;
+  }
+
+  void* WrapperAnchor() const {
+    return reinterpret_cast<void*>(uintptr_t(mWrapper) & ~kWrapperAnchorTag);
+  }
+
+  bool HasWrapperMaybeDead() const { return mWrapper != nullptr; }
+
+  void SetWrapperAnchor(void* aAnchor) {
+    MOZ_ASSERT(!PreservingWrapper(), "Clearing a preserved wrapper!");
+    MOZ_ASSERT(aAnchor, "Use ClearWrapper!");
+    mWrapper =
+        reinterpret_cast<JSObject*>(uintptr_t(aAnchor) | kWrapperAnchorTag);
+    UnsetWrapperFlags(kWrapperFlagsMask);
+  }
 
 #ifdef DEBUG
  private:
@@ -164,6 +187,12 @@ class JS_HAZ_ROOTED nsWrapperCache {
    * be called from the finalizer for the wrapper.
    */
   void ClearWrapper(JSObject* obj) {
+    if (WrapperIsAnchor()) {
+      if (vge::jsapi::AnchorMatchesObject(WrapperAnchor(), obj)) {
+        ClearWrapper();
+      }
+      return;
+    }
     if (obj == mWrapper) {
       ClearWrapper();
     }
@@ -181,7 +210,7 @@ class JS_HAZ_ROOTED nsWrapperCache {
 #ifdef DEBUG
     AssertUpdatedWrapperZone(aNewObject, aOldObject);
 #endif
-    if (mWrapper) {
+    if (mWrapper && !WrapperIsAnchor()) {
       MOZ_ASSERT(mWrapper == aOldObject);
       mWrapper = aNewObject;
       if (PreservingWrapper() && !JS::ObjectIsTenured(mWrapper)) {
@@ -305,8 +334,10 @@ class JS_HAZ_ROOTED nsWrapperCache {
       return;
     }
 
-    JSObject* wrapper = GetWrapper();  // Read barrier for incremental GC.
-    HoldJSObjects(aScriptObjectHolder, aTracer, JS::GetObjectZone(wrapper));
+    JS::Zone* zone = WrapperIsAnchor()
+                         ? vge::jsapi::AnchorPreserveZone(WrapperAnchor())
+                         : JS::GetObjectZone(GetWrapper());
+    HoldJSObjects(aScriptObjectHolder, aTracer, zone);
     SetPreservingWrapper(true);
 #ifdef DEBUG
     // Make sure the cycle collector will be able to traverse to the wrapper.
@@ -321,7 +352,9 @@ class JS_HAZ_ROOTED nsWrapperCache {
   void ReleaseWrapperWithoutDrop();
 
   void TraceWrapper(JSTracer* aTrc, const char* name) {
-    if (mWrapper) {
+    if (WrapperIsAnchor()) {
+      vge::jsapi::TraceAnchorEdge(aTrc, WrapperAnchor(), name);
+    } else if (mWrapper) {
       js::UnsafeTraceManuallyBarrieredEdge(aTrc, &mWrapper, name);
     }
   }

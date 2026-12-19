@@ -180,6 +180,25 @@ LazyLogModule gBrowserFocusLog("BrowserFocus");
 // from the ones registered by webProgressListeners.
 #define NOTIFY_FLAG_SHIFT 16
 
+namespace mozilla::dom {
+class BrowsingContext;
+class CanonicalBrowsingContext;
+}
+namespace vge::bedrock {
+void HandleRemoteFindResult(mozilla::dom::CanonicalBrowsingContext* aBC,
+                            const nsAString& aReply);
+void HandleRemoteOpenLink(mozilla::dom::CanonicalBrowsingContext* aBC,
+                          const nsAString& aPayload);
+void HandleRemoteFirstPaint(mozilla::dom::CanonicalBrowsingContext* aBC,
+                            const nsAString& aUrl);
+void HandleRemoteContextMenu(mozilla::dom::CanonicalBrowsingContext* aBC,
+                             const nsAString& aPayload);
+void HandleRemoteDomFullscreen(mozilla::dom::CanonicalBrowsingContext* aBC,
+                               const nsAString& aState);
+void HandleRemoteCdpEvent(mozilla::dom::BrowsingContext* aBC,
+                          const nsAString& aJson);
+}
+
 namespace mozilla {
 
 /**
@@ -2324,6 +2343,45 @@ mozilla::ipc::IPCResult BrowserParent::RecvAsyncMessage(
   AUTO_PROFILER_LABEL_DYNAMIC_LOSSY_NSSTRING("BrowserParent::RecvAsyncMessage",
                                              OTHER, aMessage);
   MMPrinter::Print("BrowserParent::RecvAsyncMessage", aMessage, aData);
+
+  if (StringBeginsWith(aMessage, u"VgeFindResult:"_ns)) {
+    ::vge::bedrock::HandleRemoteFindResult(GetBrowsingContext(),
+                                           Substring(aMessage, 14));
+    return IPC_OK();
+  }
+  if (StringBeginsWith(aMessage, u"VgeOpenLink:"_ns)) {
+    ::vge::bedrock::HandleRemoteOpenLink(GetBrowsingContext(),
+                                         Substring(aMessage, 12));
+    return IPC_OK();
+  }
+  if (StringBeginsWith(aMessage, u"VgeFirstPaint:"_ns)) {
+    ::vge::bedrock::HandleRemoteFirstPaint(GetBrowsingContext(),
+                                           Substring(aMessage, 14));
+    return IPC_OK();
+  }
+  if (StringBeginsWith(aMessage, u"VgeContextMenu:"_ns)) {
+    ::vge::bedrock::HandleRemoteContextMenu(GetBrowsingContext(),
+                                            Substring(aMessage, 15));
+    return IPC_OK();
+  }
+  if (StringBeginsWith(aMessage, u"VgeDomFullscreen:"_ns)) {
+    ::vge::bedrock::HandleRemoteDomFullscreen(GetBrowsingContext(),
+                                              Substring(aMessage, 17));
+    return IPC_OK();
+  }
+  if (StringBeginsWith(aMessage, u"VgeCdpEvent:"_ns)) {
+    ::vge::bedrock::HandleRemoteCdpEvent(GetBrowsingContext(),
+                                         Substring(aMessage, 12));
+    return IPC_OK();
+  }
+  if (aMessage.EqualsLiteral("VgeWindowClose")) {
+    if (mFrameElement) {
+      nsContentUtils::DispatchTrustedEvent(
+          mFrameElement->OwnerDoc(), mFrameElement, u"DOMWindowClose"_ns,
+          CanBubble::eYes, Cancelable::eYes);
+    }
+    return IPC_OK();
+  }
 
   if (!ReceiveMessage(aMessage, false, aData, nullptr)) {
     return IPC_FAIL_NO_REASON(this);

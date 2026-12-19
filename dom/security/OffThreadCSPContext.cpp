@@ -64,22 +64,50 @@ void OffThreadCSPContext::EnsureIPCPoliciesRead() {
     return;
   }
 
+  mPolicies = ParsePolicies(mCSPInfo);
+}
+
+bool OffThreadCSPContext::PermitsLoadWithoutViolation(
+    const nsTArray<UniquePtr<const nsCSPPolicy>>& aPolicies,
+    nsILoadInfo* aLoadInfo, nsIURI* aURI, bool aWasRedirected) {
+  CSPDirective directive =
+      CSP_ContentTypeToDirective(aLoadInfo->InternalContentPolicyType());
+  if (directive == nsIContentSecurityPolicy::NO_DIRECTIVE) {
+    return true;
+  }
+  nsAutoString violatedDirective;
+  nsAutoString violatedDirectiveString;
+  for (const UniquePtr<const nsCSPPolicy>& policy : aPolicies) {
+    if (!policy->permits(directive, aLoadInfo, aURI, aWasRedirected, false,
+                         violatedDirective, violatedDirectiveString)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+nsTArray<UniquePtr<const nsCSPPolicy>> OffThreadCSPContext::ParsePolicies(
+    const mozilla::ipc::CSPInfo& aInfo) {
+  MOZ_ASSERT(!NS_IsMainThread());
+
+  nsTArray<UniquePtr<const nsCSPPolicy>> policies;
   nsCOMPtr<nsIURI> selfURI;
   if (NS_WARN_IF(NS_FAILED(
-          NS_NewURI(getter_AddRefs(selfURI), mCSPInfo.selfURISpec())))) {
-    return;
+          NS_NewURI(getter_AddRefs(selfURI), aInfo.selfURISpec())))) {
+    return policies;
   }
 
-  for (const auto& policy : mCSPInfo.policyInfos()) {
+  for (const auto& policy : aInfo.policyInfos()) {
     UniquePtr<const nsCSPPolicy> cspPolicy(
         nsCSPParser::parseContentSecurityPolicy(
             policy.policy(), selfURI, policy.reportOnlyFlag(), nullptr,
             policy.deliveredViaMetaTagFlag(),
             /* aSuppressLogMessages */ true));
     if (cspPolicy) {
-      mPolicies.AppendElement(std::move(cspPolicy));
+      policies.AppendElement(std::move(cspPolicy));
     }
   }
+  return policies;
 }
 
 }  // namespace mozilla::dom

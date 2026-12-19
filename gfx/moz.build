@@ -31,7 +31,6 @@ DIRS += [
     "vr",
     "config",
     "webrender_bindings",
-    "wgpu_bindings",
     "skia",
 ]
 

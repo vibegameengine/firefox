@@ -21,9 +21,9 @@ enum class DecoderType {
 static bool IsAvailableInDefault(DecoderType type) {
   switch (type) {
     case DecoderType::AV1:
-      return StaticPrefs::media_av1_enabled();
+      return StaticPrefs::media_av1_enabled() && IsGkCodecsAvailable();
     case DecoderType::VPX:
-      return true;
+      return IsGkCodecsAvailable();
     default:
       return false;
   }
@@ -32,9 +32,9 @@ static bool IsAvailableInDefault(DecoderType type) {
 static bool IsAvailableInRdd(DecoderType type) {
   switch (type) {
     case DecoderType::AV1:
-      return StaticPrefs::media_av1_enabled();
+      return StaticPrefs::media_av1_enabled() && IsGkCodecsAvailable();
     case DecoderType::VPX:
-      return StaticPrefs::media_rdd_vpx_enabled();
+      return StaticPrefs::media_rdd_vpx_enabled() && IsGkCodecsAvailable();
     default:
       return false;
   }

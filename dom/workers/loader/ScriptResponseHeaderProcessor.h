@@ -34,12 +34,14 @@ class ScriptResponseHeaderProcessor final : public nsIRequestObserver {
   ScriptResponseHeaderProcessor(RefPtr<ThreadSafeWorkerRef>& aWorkerRef,
                                 bool aIsMainScript,
                                 bool aRequiresStrictMimeCheck,
-                                JS::ModuleType aModuleType)
+                                JS::ModuleType aModuleType,
+                                bool aProcessEmbedderPolicy = true)
       : mWorkerRef(aWorkerRef),
         mIsMainScript(aIsMainScript),
         mRequiresStrictMimeCheck(aRequiresStrictMimeCheck),
-        mModuleType(aModuleType) {
-    AssertIsOnMainThread();
+        mModuleType(aModuleType),
+        mProcessEmbedderPolicy(aProcessEmbedderPolicy) {
+    MOZ_ASSERT_IF(aProcessEmbedderPolicy, NS_IsMainThread());
   }
 
   NS_IMETHOD OnStartRequest(nsIRequest* aRequest) override {
@@ -52,7 +54,8 @@ class ScriptResponseHeaderProcessor final : public nsIRequestObserver {
       }
     }
 
-    if (!StaticPrefs::browser_tabs_remote_useCrossOriginEmbedderPolicy()) {
+    if (!mProcessEmbedderPolicy ||
+        !StaticPrefs::browser_tabs_remote_useCrossOriginEmbedderPolicy()) {
       return NS_OK;
     }
 
@@ -87,6 +90,7 @@ class ScriptResponseHeaderProcessor final : public nsIRequestObserver {
   const bool mIsMainScript;
   const bool mRequiresStrictMimeCheck;
   const JS::ModuleType mModuleType;
+  const bool mProcessEmbedderPolicy;
 };
 
 }  // namespace workerinternals::loader

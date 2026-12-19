@@ -2,11 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-using mozilla::webgpu::RawId from "mozilla/webgpu/WebGPUTypes.h";
-using mozilla::webgpu::ExternalTextureSourceDescriptor from "mozilla/webgpu/WebGPUTypes.h";
+[MoveOnly] using class mozilla::ipc::BigBuffer from "mozilla/ipc/BigBuffer.h";
 [MoveOnly] using mozilla::ipc::MutableSharedMemoryHandle from "mozilla/ipc/SharedMemoryHandle.h";
+using mozilla::webgpu::ExternalTextureSourceLayout from "mozilla/webgpu/WebGPUTypes.h";
+using mozilla::webgpu::SwapChainDescriptor from "mozilla/webgpu/WebGPUTypes.h";
+using mozilla::webgpu::WireHandle from "mozilla/webgpu/WebGPUTypes.h";
+using mozilla::layers::RemoteTextureId from "mozilla/layers/LayersTypes.h";
+using mozilla::layers::RemoteTextureOwnerId from "mozilla/layers/LayersTypes.h";
 
-include "mozilla/ipc/ByteBufUtils.h";
+include LayersSurfaces;
 include "mozilla/layers/LayersMessageUtils.h";
 include "mozilla/layers/WebRenderMessageUtils.h";
 include protocol PCanvasManager;
@@ -14,30 +18,32 @@ include protocol PCanvasManager;
 namespace mozilla {
 namespace webgpu {
 
-/**
- * Represents the connection between a WebGPUChild actor that issues WebGPU
- * command from the content process, and a WebGPUParent in the compositor
- * process that runs the commands.
- */
-async protocol PWebGPU
+sync protocol PWebGPU
 {
   manager PCanvasManager;
 
 parent:
-  async Messages(uint32_t nrOfMessages, ByteBuf serializedMessages, ByteBuf[] dataBuffers, MutableSharedMemoryHandle[] shmems);
+  async DawnInjectInstance(WireHandle instance);
+  async DawnCommands(BigBuffer commands);
+  async DawnRegisterShmem(uint64_t id, MutableSharedMemoryHandle handle,
+                          uint64_t size);
+  async DawnDeviceOrigin(nsCString origin);
 
-  // Ideally this would be sent in Messages(), but we need to implement
-  // SurfaceDescriptor serialization first.
-  async CreateExternalTextureSource(
-    RawId deviceId,
-    RawId queueId,
-    RawId externalTextureSourceId,
-    ExternalTextureSourceDescriptor aDesc
-  );
+  async SwapChainCreate(RemoteTextureOwnerId ownerId, SwapChainDescriptor desc);
+  async SwapChainTexture(RemoteTextureOwnerId ownerId, WireHandle texture);
+  async SwapChainPresent(RemoteTextureOwnerId ownerId, WireHandle texture,
+                         RemoteTextureId remoteTextureId);
+  async SwapChainDrop(RemoteTextureOwnerId ownerId, uint32_t txnType,
+                      uint64_t txnId);
 
+  sync PrepareExternalTextureSource(uint64_t sourceId, WireHandle device,
+                                    SurfaceDescriptor surface)
+      returns (ExternalTextureSourceLayout layout);
+  async InjectExternalTextureSource(uint64_t sourceId, WireHandle texture);
+  async DestroyExternalTextureSource(uint64_t sourceId);
 
 child:
-  async ServerMessage(ByteBuf buf);
+  async DawnReturn(BigBuffer commands);
 
   async __delete__();
 };

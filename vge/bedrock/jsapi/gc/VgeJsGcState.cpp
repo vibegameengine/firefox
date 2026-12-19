@@ -1,6 +1,7 @@
 #include "VgeJsGcInternal.h"
 
 #include "js/shadow/Zone.h"
+#include "v8-vge.h"
 
 namespace vge::jsapi::gc {
 
@@ -26,8 +27,7 @@ class WeakSweepTracer final : public JS::CallbackTracer {
       : JS::CallbackTracer(aRuntime, JS::TracerKind::Callback,
                            JS::WeakEdgeTraceAction::Trace) {}
   bool onChild(JS::GCCellPtr aThing, const char* aName) override {
-    CellTail* tail = LiveTail(aThing);
-    return tail != nullptr;
+    return bool(LiveRef(aThing));
   }
 };
 
@@ -130,6 +130,10 @@ void Trampoline(JSContext* aCx, JSGCStatus aStatus, JS::GCReason aReason,
     return;
   }
   if (IsMajor(state.currentType) && state.embedderGcCallback) {
+    if (state.inV8Gc) {
+      state.endPending = true;
+      return;
+    }
     state.embedderGcCallback(aCx, JSGC_END, state.currentReason,
                              state.embedderGcData);
   }
@@ -145,6 +149,10 @@ void Prologue(v8::Isolate* aIsolate, v8::GCType aType,
   InvalidateUbiGraph(state);
   if (aType & v8::kGCTypeIncrementalMarking) {
     state.currentReason = ReasonFor(state, aFlags);
+    if (!state.cycleOpen && state.embedderGcCallback && cx) {
+      state.embedderGcCallback(cx, JSGC_BEGIN, state.currentReason,
+                               state.embedderGcData);
+    }
     state.v8Marking = true;
     ZoneBits::SetMarking(state.runtime->zone, true);
     OpenCycle(state, aIsolate);
@@ -152,15 +160,18 @@ void Prologue(v8::Isolate* aIsolate, v8::GCType aType,
     return;
   }
   if (IsMajor(aType)) {
-    InvalidateGrayBits(state);
-    state.lastWasIncremental = state.cycleOpen;
-    state.currentReason = ReasonFor(state, aFlags);
-    OpenCycle(state, aIsolate);
-    BeginSlice(state);
-    if (state.embedderGcCallback && cx) {
+    const bool cycleWasOpen = state.cycleOpen;
+    state.lastWasIncremental = cycleWasOpen;
+    if (!cycleWasOpen) {
+      state.currentReason = ReasonFor(state, aFlags);
+    }
+    if (!cycleWasOpen && state.embedderGcCallback && cx) {
       state.embedderGcCallback(cx, JSGC_BEGIN, state.currentReason,
                                state.embedderGcData);
     }
+    InvalidateGrayBits(state);
+    OpenCycle(state, aIsolate);
+    BeginSlice(state);
     return;
   }
   if (IsMinor(aType)) {
@@ -181,11 +192,13 @@ void Epilogue(v8::Isolate* aIsolate, v8::GCType aType,
               v8::GCCallbackFlags aFlags, void* aData) {
   GcState& state = *static_cast<GcState*>(aData);
   JSContext* cx = state.runtime->mainContext;
-  state.inV8Gc = false;
+  FlushAssociatedMemory(aIsolate, state);
   if (aType & v8::kGCTypeIncrementalMarking) {
     EndSlice(state);
+    state.inV8Gc = false;
     return;
   }
+  state.inV8Gc = false;
   if (IsMajor(aType)) {
     state.majorNumber++;
     state.v8Marking = false;
@@ -196,8 +209,8 @@ void Epilogue(v8::Isolate* aIsolate, v8::GCType aType,
     EndSlice(state);
     state.cycleEnd = mozilla::TimeStamp::Now();
     state.heapAfterCycle = V8HeapUsed(aIsolate);
-    FireSlice(state, JS::GC_CYCLE_END);
     state.cycleOpen = false;
+    FireSlice(state, JS::GC_CYCLE_END);
     if (state.telemetryCallback) {
       state.telemetryCallback(
           JSMetric::GC_MS,
@@ -207,6 +220,13 @@ void Epilogue(v8::Isolate* aIsolate, v8::GCType aType,
                               JSTelemetryData(size_t(state.currentReason)));
       state.telemetryCallback(JSMetric::GC_NON_INCREMENTAL,
                               JSTelemetryData(!state.lastWasIncremental));
+    }
+    if (state.endPending) {
+      state.endPending = false;
+      if (state.embedderGcCallback && cx) {
+        state.embedderGcCallback(cx, JSGC_END, state.currentReason,
+                                 state.embedderGcData);
+      }
     }
     return;
   }
@@ -275,6 +295,29 @@ size_t V8HeapUsed(v8::Isolate* aIsolate) {
   return stats.used_heap_size();
 }
 
+size_t V8ExternalMemory(v8::Isolate* aIsolate) {
+  v8::HeapStatistics stats;
+  aIsolate->GetHeapStatistics(&stats);
+  return stats.external_memory();
+}
+
+size_t V8TotalMemoryUsed(v8::Isolate* aIsolate) {
+  v8::HeapStatistics stats;
+  aIsolate->GetHeapStatistics(&stats);
+  return stats.used_heap_size() + stats.external_memory();
+}
+
+void ClearRealmReflectGet(JSRuntime* aRuntime) {
+  if (!aRuntime) {
+    return;
+  }
+  for (JS::Realm* realm : aRuntime->realms) {
+    if (realm) {
+      realm->reflectGet.Reset();
+    }
+  }
+}
+
 void RunFullGC(JSContext* aCx, JS::GCOptions aOptions, JS::GCReason aReason) {
   EnsureHooks(aCx);
   static const bool sLog = !!getenv("VGE_GC_LOG");
@@ -290,16 +333,34 @@ void RunFullGC(JSContext* aCx, JS::GCOptions aOptions, JS::GCReason aReason) {
   state.currentOptions = aOptions;
   v8::Isolate* isolate = aCx->isolate;
   JSRuntime* rt = aCx->runtime;
-  bool wasSynchronous = rt->synchronousGc;
-  rt->synchronousGc = true;
-  if (aOptions == JS::GCOptions::Shutdown) {
-    isolate->LowMemoryNotification();
-  } else {
-    isolate->MemoryPressureNotification(v8::MemoryPressureLevel::kCritical);
+  if (aOptions == JS::GCOptions::Shrink ||
+      aOptions == JS::GCOptions::Shutdown ||
+      aReason == JS::GCReason::MEM_PRESSURE ||
+      aReason == JS::GCReason::API || state.lowMemory ||
+      V8ExternalMemory(isolate) >= 128ULL * 1024 * 1024 ||
+      V8HeapUsed(isolate) >= 512ULL * 1024 * 1024) {
+    ClearRealmReflectGet(rt);
   }
-  EnsureGrayBits(state);
-  FinishPhantomSweep(rt);
-  rt->synchronousGc = wasSynchronous;
+  if (aOptions == JS::GCOptions::Shutdown) {
+    bool wasSynchronous = rt->synchronousGc;
+    rt->synchronousGc = true;
+    isolate->LowMemoryNotification();
+    EnsureGrayBits(state);
+    FinishPhantomSweep(rt);
+    rt->synchronousGc = wasSynchronous;
+  } else {
+    if (!v8::IsIncrementalMarking(isolate)) {
+      v8::vge::StartIncrementalGarbageCollection(
+          isolate, aOptions == JS::GCOptions::Shrink);
+    }
+    if (v8::IsIncrementalMarking(isolate)) {
+      v8::FinishIncrementalMarking(isolate);
+    } else {
+      isolate->LowMemoryNotification();
+    }
+    EnsureGrayBits(state);
+    FinishPhantomSweep(rt);
+  }
   state.drivingGc = wasDriving;
   if (sLog) {
     fprintf(stderr, "VGEGC done majors=%llu grayValid=%d marking=%d\n",
@@ -317,8 +378,8 @@ void MarkingBarrier(JS::GCCellPtr aThing) {
   if (!aThing) {
     return;
   }
-  CellTail* tail = LiveTail(aThing);
-  if (!tail) {
+  CellRef ref = LiveRef(aThing);
+  if (!ref) {
     return;
   }
   JSContext* cx = CurrentContext();
@@ -338,7 +399,7 @@ void MarkingBarrier(JS::GCCellPtr aThing) {
   if (cx->runtime->inGC) {
     gBarrierMarksInGC[0]++;
   }
-  MarkCellDuringMarking(cx->isolate, tail);
+  ref.MarkDuringMarking(cx->isolate);
 }
 
 }

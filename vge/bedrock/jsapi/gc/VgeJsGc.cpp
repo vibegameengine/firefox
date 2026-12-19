@@ -16,6 +16,10 @@
 #include "js/friend/PerformanceHint.h"
 #include "mozilla/EnumeratedArray.h"
 #include "mozilla/Vector.h"
+#ifdef MOZ_MEMORY
+#  include "mozmemory.h"
+#endif
+#include "v8-vge.h"
 
 namespace js::gcstats {
 
@@ -429,25 +433,86 @@ JS_PUBLIC_API void JS::NonIncrementalGC(JSContext* cx, JS::GCOptions options,
 JS_PUBLIC_API void JS::StartIncrementalGC(JSContext* cx, JS::GCOptions options,
                                           JS::GCReason reason,
                                           const JS::SliceBudget& budget) {
+  if (reason == JS::GCReason::INTER_SLICE_GC) {
+    return;
+  }
+  GcState& state = StateOf(cx->runtime);
   switch (reason) {
-    case JS::GCReason::CC_FINISHED:
-    case JS::GCReason::FULL_GC_TIMER:
-    case JS::GCReason::INTER_SLICE_GC:
     case JS::GCReason::PAGE_HIDE:
+    case JS::GCReason::NSJSCONTEXT_DESTROY:
+    case JS::GCReason::CC_FINISHED:
+      if (!state.lowMemory &&
+          V8ExternalMemory(cx->isolate) < 128ULL * 1024 * 1024 &&
+          V8HeapUsed(cx->isolate) < 512ULL * 1024 * 1024) {
+        return;
+      }
+      break;
     case JS::GCReason::USER_INACTIVE:
-      return;
-    default: {
-      GcState& state = StateOf(cx->runtime);
-      state.currentReason = reason;
-      state.currentOptions = options;
-      cx->isolate->MemoryPressureNotification(
-          v8::MemoryPressureLevel::kModerate);
-    }
+      if (!state.lowMemory &&
+          V8ExternalMemory(cx->isolate) < 384ULL * 1024 * 1024 &&
+          V8HeapUsed(cx->isolate) < 512ULL * 1024 * 1024) {
+        return;
+      }
+      break;
+    case JS::GCReason::FULL_GC_TIMER:
+    case JS::GCReason::LOAD_END:
+    case JS::GCReason::PREPARE_FOR_PAGELOAD:
+    case JS::GCReason::SET_DOC_SHELL:
+    case JS::GCReason::DOCSHELL:
+    case JS::GCReason::HTML_PARSER:
+    case JS::GCReason::ALLOC_TRIGGER:
+    case JS::GCReason::TOO_MUCH_MALLOC:
+    case JS::GCReason::EAGER_ALLOC_TRIGGER:
+      if (V8ExternalMemory(cx->isolate) < 384ULL * 1024 * 1024 &&
+          V8HeapUsed(cx->isolate) < 512ULL * 1024 * 1024) {
+        return;
+      }
+      break;
+    default:
+      break;
+  }
+  if (state.cycleOpen) {
+    return;
+  }
+  if (state.lowMemory || reason == JS::GCReason::MEM_PRESSURE ||
+      V8ExternalMemory(cx->isolate) >= 128ULL * 1024 * 1024 ||
+      V8HeapUsed(cx->isolate) >= 512ULL * 1024 * 1024) {
+    ClearRealmReflectGet(cx->runtime);
+  }
+  static const bool sLog = !!getenv("VGE_GC_LOG");
+  if (sLog) {
+    fprintf(stderr, "VGEGC_START reason=%s heap=%zuMiB ext=%zuMiB low=%d\n",
+            JS::ExplainGCReason(reason),
+            V8HeapUsed(cx->isolate) / (1024 * 1024),
+            V8ExternalMemory(cx->isolate) / (1024 * 1024),
+            state.lowMemory ? 1 : 0);
+  }
+  JS::GCReason previousReason = state.currentReason;
+  JS::GCOptions previousOptions = state.currentOptions;
+  state.currentReason = reason;
+  state.currentOptions = options;
+  bool wasDriving = state.drivingGc;
+  state.drivingGc = true;
+  bool started = v8::vge::StartIncrementalGarbageCollection(
+      cx->isolate, options == JS::GCOptions::Shrink);
+  state.drivingGc = wasDriving;
+  if (!started) {
+    state.currentReason = previousReason;
+    state.currentOptions = previousOptions;
   }
 }
 
 JS_PUBLIC_API void JS::IncrementalGCSlice(JSContext* cx, JS::GCReason reason,
-                                          const JS::SliceBudget& budget) {}
+                                          const JS::SliceBudget& budget) {
+  GcState* state = MaybeStateOf(cx->runtime);
+  if (!state || !state->cycleOpen || state->inV8Gc) {
+    return;
+  }
+  if (v8::IsIncrementalMarking(cx->isolate)) {
+    state->currentReason = reason;
+    v8::FinishIncrementalMarking(cx->isolate);
+  }
+}
 
 JS_PUBLIC_API bool JS::IncrementalGCHasForegroundWork(JSContext* cx) {
   GcState* state = MaybeStateOf(cx->runtime);
@@ -455,16 +520,28 @@ JS_PUBLIC_API bool JS::IncrementalGCHasForegroundWork(JSContext* cx) {
 }
 
 JS_PUBLIC_API void JS::FinishIncrementalGC(JSContext* cx, JS::GCReason reason) {
+  GcState* state = MaybeStateOf(cx->runtime);
+  if (!state || !state->cycleOpen) {
+    return;
+  }
+  MOZ_RELEASE_ASSERT(!state->inV8Gc,
+                     "FinishIncrementalGC called inside a V8 GC callback");
+  MOZ_RELEASE_ASSERT(v8::IsIncrementalMarking(cx->isolate),
+                     "GC cycle open outside a GC callback without V8 marking");
+  state->currentReason = reason;
+  v8::FinishIncrementalMarking(cx->isolate);
 }
 
 JS_PUBLIC_API void JS::AbortIncrementalGC(JSContext* cx) {}
 
 JS_PUBLIC_API bool JS::IsIncrementalGCInProgress(JSContext* cx) {
-  return false;
+  GcState* state = MaybeStateOf(cx->runtime);
+  return state && state->cycleOpen;
 }
 
 JS_PUBLIC_API bool JS::IsIncrementalGCInProgress(JSRuntime* rt) {
-  return false;
+  GcState* state = MaybeStateOf(rt);
+  return state && state->cycleOpen;
 }
 
 JS_PUBLIC_API bool JS::WasIncrementalGC(JSRuntime* rt) {
@@ -507,9 +584,30 @@ JS_PUBLIC_API void JS::SetCreateGCSliceBudgetCallback(
 JS_PUBLIC_API void JS::SetLowMemoryState(JSContext* cx, bool newState) {
   GcState& state = StateOf(cx->runtime);
   state.lowMemory = newState;
+  cx->isolate->SetPriority(newState ? v8::Isolate::Priority::kBestEffort
+                                    : v8::Isolate::Priority::kUserBlocking);
+  cx->isolate->SetMemorySaverMode(newState);
+  if (newState) {
+    ClearRealmReflectGet(cx->runtime);
+  }
   cx->isolate->MemoryPressureNotification(
-      newState ? v8::MemoryPressureLevel::kModerate
+      newState ? v8::MemoryPressureLevel::kCritical
                : v8::MemoryPressureLevel::kNone);
+  if (newState) {
+    JSRuntime* rt = cx->runtime;
+    if (rt->anchors.capacity() > rt->anchors.size() * 2 + 4096) {
+      rt->anchors.shrink_to_fit();
+    }
+    if (rt->managedObjects.capacity() > rt->managedObjects.size() * 2 + 4096) {
+      rt->managedObjects.shrink_to_fit();
+    }
+    if (rt->managedStrings.capacity() > rt->managedStrings.size() * 2 + 4096) {
+      rt->managedStrings.shrink_to_fit();
+    }
+#ifdef MOZ_MEMORY
+    jemalloc_free_dirty_pages();
+#endif
+  }
 }
 
 JS_PUBLIC_API bool JS_AddExtraGCRootsTracer(JSContext* cx,
@@ -903,6 +1001,7 @@ JS::dbg::GarbageCollectionEvent::Ptr JS::GCDescription::toGCEvent(
                                                  state.majorNumber);
 }
 
+#ifdef MOZ_DIAGNOSTIC_ASSERT_ENABLED
 JS::AutoAssertNoGC::AutoAssertNoGC(JSContext* maybecx)
     : cx_(maybecx ? maybecx : CurrentContext()) {
   if (cx_) {
@@ -918,6 +1017,7 @@ void JS::AutoAssertNoGC::reset() {
     cx_ = nullptr;
   }
 }
+#endif
 
 JS_PUBLIC_API js::gc::ProfilerMemoryCounts js::gc::GetProfilerMemoryCounts() {
   js::gc::ProfilerMemoryCounts counts;
@@ -939,8 +1039,11 @@ JS_PUBLIC_API void js::gc::SetPerformanceHint(JSContext* cx,
 }
 
 JS_PUBLIC_API void js::SetRealmIsDyingHint(JSObject* global) {
-  JSContext* cx = CurrentContext();
-  if (cx) {
-    cx->isolate->ContextDisposedNotification(true);
+  if (!global) {
+    return;
+  }
+  if (JS::Realm* realm = JS::GetObjectRealmOrNull(global)) {
+    vge::jsapi::NotifyCdpRealmDestroyed(realm);
+    realm->reflectGet.Reset();
   }
 }

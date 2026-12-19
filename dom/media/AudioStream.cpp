@@ -192,6 +192,9 @@ static std::once_flag gSetupSoundtouchReporting;
 nsresult AudioStream::EnsureTimeStretcherInitialized() {
   AssertIsOnAudioThread();
   if (!mTimeStretcher) {
+    if (!IsLgplLibsAvailable()) {
+      return NS_ERROR_FAILURE;
+    }
 #ifdef MOZ_WASM_SANDBOXING_SOUNDTOUCH
     // Redirect all soundtouch Wasm OOM reporting to main process reporting.
     // This only has to be done once for the Wasm runtime (although repeated

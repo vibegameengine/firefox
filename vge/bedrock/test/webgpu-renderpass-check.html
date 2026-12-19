@@ -1,0 +1,108 @@
+<!doctype html>
+<html>
+<head><title>beginRenderPass check</title></head>
+<body>
+<script type="module">
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+const size = 4;
+const color = () => device.createTexture({
+  size: [size, size],
+  format: "rgba8unorm",
+  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+});
+const depth = () => device.createTexture({
+  size: [size, size],
+  format: "depth32float",
+  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+});
+const readback = device.createBuffer({ size: 256 * size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+
+async function pixel(texture, aspect) {
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture, aspect }, { buffer: readback, bytesPerRow: 256 }, [size, size]);
+  device.queue.submit([encoder.finish()]);
+  await readback.mapAsync(GPUMapMode.READ);
+  const bytes = new Uint8Array(readback.getMappedRange().slice(0, 4));
+  readback.unmap();
+  return aspect === "depth-only" ? new Float32Array(bytes.buffer)[0].toFixed(3) : Array.from(bytes).join(",");
+}
+
+async function check(name, build) {
+  const targets = { color: color(), depth: depth() };
+  let outcome;
+  device.pushErrorScope("validation");
+  try {
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass(build(targets));
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    const error = await device.popErrorScope();
+    outcome = error
+      ? `validation ${error.message.split("\n")[0]}`
+      : `color ${await pixel(targets.color, "all")} depth ${await pixel(targets.depth, "depth-only")}`;
+  } catch (error) {
+    await device.popErrorScope();
+    outcome = `throws ${error.name}: ${error.message}`;
+  }
+  console.log(`rpcheck ${name} ${outcome}`);
+}
+
+const attachment = (t, extra = {}) => ({ view: t.color.createView(), loadOp: "clear", storeOp: "store", ...extra });
+const depthAttachment = (t, extra = {}) => ({
+  view: t.depth.createView(),
+  depthLoadOp: "clear",
+  depthStoreOp: "store",
+  depthClearValue: 0.25,
+  ...extra,
+});
+
+await check("dict-color", t => ({ colorAttachments: [attachment(t, { clearValue: { r: 1, g: 0.5, b: 0, a: 1 } })] }));
+await check("array-color", t => ({ colorAttachments: [attachment(t, { clearValue: [0, 1, 0.5, 1] })] }));
+await check("typed-color", t => ({ colorAttachments: [attachment(t, { clearValue: new Float64Array([0.2, 0.4, 0.6, 0.8]) })] }));
+await check("partial-dict", t => ({ colorAttachments: [attachment(t, { clearValue: { g: 1 } })] }));
+await check("no-clear-value", t => ({ colorAttachments: [attachment(t)] }));
+await check("texture-view-union", t => ({ colorAttachments: [{ view: t.color, loadOp: "clear", storeOp: "store", clearValue: [1, 1, 0, 1] }] }));
+await check("depth", t => ({
+  colorAttachments: [attachment(t, { clearValue: [0, 0, 1, 1] })],
+  depthStencilAttachment: depthAttachment(t),
+}));
+await check("depth-only", t => ({ colorAttachments: [], depthStencilAttachment: depthAttachment(t, { depthClearValue: 0.75 }) }));
+await check("null-attachment", t => ({ colorAttachments: [null, attachment(t, { clearValue: [1, 0, 1, 1] })] }));
+await check("label-and-max", t => ({ label: "pass", maxDrawCount: 1000, colorAttachments: [attachment(t, { clearValue: [0.5, 0.5, 0.5, 1] })] }));
+await check("getter-member", t => {
+  const a = attachment(t);
+  Object.defineProperty(a, "clearValue", { get: () => [0, 0.5, 1, 1], enumerable: true });
+  return { colorAttachments: [a] };
+});
+await check("inherited-member", t => {
+  const a = Object.create({ clearValue: [1, 0, 0, 1] });
+  Object.assign(a, attachment(t));
+  return { colorAttachments: [a] };
+});
+await check("proto-polluted", t => {
+  Object.prototype.clearValue = [0, 1, 1, 1];
+  try {
+    return { colorAttachments: [attachment(t)] };
+  } finally {
+    queueMicrotask(() => delete Object.prototype.clearValue);
+  }
+});
+delete Object.prototype.clearValue;
+await check("holey-array", t => {
+  const list = [attachment(t, { clearValue: [1, 1, 1, 1] })];
+  list.length = 2;
+  return { colorAttachments: list };
+});
+await check("missing-required", t => ({ colorAttachments: [{ view: t.color.createView(), storeOp: "store" }] }));
+await check("bad-enum", t => ({ colorAttachments: [attachment(t, { loadOp: "wipe" })] }));
+await check("bad-view", t => ({ colorAttachments: [{ view: {}, loadOp: "clear", storeOp: "store" }] }));
+await check("color-not-object", t => ({ colorAttachments: [attachment(t, { clearValue: 5 })] }));
+await check("color-short-array", t => ({ colorAttachments: [attachment(t, { clearValue: [1, 0] })] }));
+await check("color-nan", t => ({ colorAttachments: [attachment(t, { clearValue: [NaN, 0, 0, 1] })] }));
+await check("no-attachments-list", t => ({}));
+await check("descriptor-null", t => null);
+console.log("rpcheck done");
+</script>
+</body>
+</html>

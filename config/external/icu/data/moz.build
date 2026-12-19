@@ -8,46 +8,60 @@ Library("icudata")
 
 LOCAL_INCLUDES += ["."]
 
-prefix = ""
-if (CONFIG["OS_ARCH"] == "WINNT" and CONFIG["TARGET_CPU"] == "x86") or CONFIG[
-    "OS_ARCH"
-] == "Darwin":
-    prefix = "_"
+if CONFIG["VGE_JSAPI_V8"]:
+    # Magma/Bedrock shares a single drop-in icudtl.dat between V8 and Gecko ICU4C
+    # (loaded at startup via udata_setCommonData), avoiding the 12.3 MB duplicate
+    # ICU data table inside xul.dll.
+    DEFINES["U_COMMON_IMPLEMENTATION"] = True
+    include("../defs.mozbuild")
+    LOCAL_INCLUDES += [
+        "/intl/icu/source/common",
+        "/intl/icu/source/stubdata",
+    ]
+    SOURCES += [
+        "/intl/icu/source/stubdata/stubdata.cpp",
+    ]
+else:
+    prefix = ""
+    if (CONFIG["OS_ARCH"] == "WINNT" and CONFIG["TARGET_CPU"] == "x86") or CONFIG[
+        "OS_ARCH"
+    ] == "Darwin":
+        prefix = "_"
 
-data_file = {
-    "little": "icudt%sl.dat" % CONFIG["MOZ_ICU_VERSION"],
-    "big": "icudt%sb.dat" % CONFIG["MOZ_ICU_VERSION"],
-}
-data_dir = {
-    "little": SRCDIR,
-    "big": OBJDIR,
-}
-endianness = CONFIG["TARGET_ENDIANNESS"] or "little"
-DEFINES["ICU_DATA_FILE"] = '"%s/%s"' % (data_dir[endianness], data_file[endianness])
-DEFINES["ICU_DATA_SYMBOL"] = "%sicudt%s_dat" % (prefix, CONFIG["MOZ_ICU_VERSION"])
-SOURCES += [
-    "!icu_data_hashed.S",
-]
+    data_file = {
+        "little": "icudt%sl.dat" % CONFIG["MOZ_ICU_VERSION"],
+        "big": "icudt%sb.dat" % CONFIG["MOZ_ICU_VERSION"],
+    }
+    data_dir = {
+        "little": SRCDIR,
+        "big": OBJDIR,
+    }
+    endianness = CONFIG["TARGET_ENDIANNESS"] or "little"
+    DEFINES["ICU_DATA_FILE"] = '"%s/%s"' % (data_dir[endianness], data_file[endianness])
+    DEFINES["ICU_DATA_SYMBOL"] = "%sicudt%s_dat" % (prefix, CONFIG["MOZ_ICU_VERSION"])
+    SOURCES += [
+        "!icu_data_hashed.S",
+    ]
 
-GeneratedFile(
-    "icu_data_hashed.S",
-    script="icu_data_hash.py",
-    inputs=[
-        "!" + data_file["big"] if endianness == "big" else data_file["little"],
-        "icu_data.S",
-    ],
-)
-
-if CONFIG["OS_ARCH"] == "WINNT" and CONFIG["CC_TYPE"] == "clang-cl":
-    USE_INTEGRATED_CLANGCL_AS = True
-    # Work around https://github.com/llvm/llvm-project/issues/92229
-    # We don't need debug flags on the command line for this file anyways.
-    ASM_FLAGS["DEBUG"] = []
-
-if CONFIG["TARGET_ENDIANNESS"] == "big":
     GeneratedFile(
-        data_file["big"],
-        script="convert_icudata.py",
-        inputs=[data_file["little"]],
-        extra_deps=["!/dist/host/bin/icupkg" + CONFIG["HOST_BIN_SUFFIX"]],
+        "icu_data_hashed.S",
+        script="icu_data_hash.py",
+        inputs=[
+            "!" + data_file["big"] if endianness == "big" else data_file["little"],
+            "icu_data.S",
+        ],
     )
+
+    if CONFIG["OS_ARCH"] == "WINNT" and CONFIG["CC_TYPE"] == "clang-cl":
+        USE_INTEGRATED_CLANGCL_AS = True
+        # Work around https://github.com/llvm/llvm-project/issues/92229
+        # We don't need debug flags on the command line for this file anyways.
+        ASM_FLAGS["DEBUG"] = []
+
+    if CONFIG["TARGET_ENDIANNESS"] == "big":
+        GeneratedFile(
+            data_file["big"],
+            script="convert_icudata.py",
+            inputs=[data_file["little"]],
+            extra_deps=["!/dist/host/bin/icupkg" + CONFIG["HOST_BIN_SUFFIX"]],
+        )

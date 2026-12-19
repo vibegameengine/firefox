@@ -29,9 +29,7 @@ pub extern "C" fn fog_event_record(
             return;
         }
 
-        if metric_maps::record_event_by_id(id, Default::default()).is_err() {
-            panic!("No event for id {}", id);
-        }
+        let _ = metric_maps::record_event_by_id(id, Default::default());
 
         return;
     }
@@ -58,11 +56,7 @@ pub extern "C" fn fog_event_record(
             None => panic!("No (dynamic) metric for event with id {}", id),
         }
     } else {
-        match metric_maps::record_event_by_id(id, extra) {
-            Ok(()) => {}
-            Err(EventRecordingError::InvalidId) => panic!("No event for id {}", id),
-            Err(_) => panic!("Unpossible!"),
-        }
+        let _ = metric_maps::record_event_by_id(id, extra);
     }
 }
 

@@ -12,6 +12,7 @@
 #include "CookieNotification.h"
 #include "CookieParser.h"
 #include "CookieService.h"
+#include "CookieSitesIndex.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/dom/nsMixedContentBlocker.h"
 #include "mozilla/glean/NetwerkMetrics.h"
@@ -546,6 +547,9 @@ void CookieStorage::RemoveCookiesFromExactHost(
 }
 
 void CookieStorage::RemoveAll() {
+  for (const auto& entry : mHostTable) {
+    CookieSitesIndex::Remove(entry.mBaseDomain);
+  }
   // clearing the hashtable will call each CookieEntry's dtor,
   // which releases all their respective children.
   mHostTable.Clear();
@@ -1007,6 +1011,11 @@ void CookieStorage::AddCookieToList(const nsACString& aBaseDomain,
 
   CookieEntry* entry = mHostTable.PutEntry(key);
   NS_ASSERTION(entry, "can't insert element into a null entry!");
+  if (entry->GetCookies().IsEmpty()) {
+    CookieSitesIndex::Add(aBaseDomain);
+  }
+  CookieSitesIndex::NoteExpiry(
+      aBaseDomain, aCookie->IsSession() ? INT64_MAX : aCookie->ExpiryInMSec());
 
   entry->GetCookies().AppendElement(aCookie);
   ++mCookieCount;
@@ -1223,6 +1232,7 @@ void CookieStorage::RemoveCookieFromListInternal(const CookieListIter& aIter) {
     // we're removing the last element in the array - so just remove the entry
     // from the hash. note that the entryclass' dtor will take care of
     // releasing this last element for us!
+    CookieSitesIndex::Remove(aIter.entry->mBaseDomain);
     mHostTable.RawRemoveEntry(aIter.entry);
 
   } else {

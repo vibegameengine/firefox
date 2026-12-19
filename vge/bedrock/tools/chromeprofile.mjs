@@ -4,14 +4,14 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
-const require = createRequire("C:/GameEngien/hyperreal-starter-kit/");
+const require = createRequire("<demo-dir>/");
 const { chromium } = require("playwright-core");
 
 const label = process.argv[2] ?? "chromeprofile";
 const seconds = Number(process.argv[3] ?? 6);
-const results = "C:/Projects/gecko-build-logs/bench";
-const tools = "C:/Projects/gecko/vge/bedrock/tools";
-const chrome = process.env.CHROME_EXE ?? "C:/Users/pavel/AppData/Local/ms-playwright/chromium-1228/chrome-win64/chrome.exe";
+const results = "<bench-logs>";
+const tools = "<gecko-src>/vge/bedrock/tools";
+const chrome = process.env.CHROME_EXE ?? "<playwright-browsers>/chromium-1228/chrome-win64/chrome.exe";
 const slots = path.join(os.homedir(), ".claude/skills/browser-slots/browser-slots.mjs");
 const name = `chromeprofile-${label}`;
 

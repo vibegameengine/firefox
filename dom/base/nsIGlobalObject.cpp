@@ -5,6 +5,7 @@
 #include "nsIGlobalObject.h"
 
 #include "mozilla/BasePrincipal.h"
+#include "js/friend/MicroTask.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/GlobalFreezeObserver.h"
 #include "mozilla/GlobalTeardownObserver.h"
@@ -67,6 +68,17 @@ bool nsIGlobalObject::IsScriptForbidden(JSObject* aCallback,
     }
   }
 
+  return false;
+}
+
+bool nsIGlobalObject::IsScriptForbiddenInRealm(JS::Realm* aRealm) const {
+  if (mIsDying) {
+    return true;
+  }
+  if (NS_IsMainThread() &&
+      !xpc::Scriptability::AllowedIfExistsInRealm(aRealm)) {
+    return true;
+  }
   return false;
 }
 
@@ -387,10 +399,29 @@ class QueuedMicrotask : public MicroTaskRunnable {
   RefPtr<VoidFunction> mCallback;
 };
 
+static void RunQueuedNativeMicrotask(void* aData) {
+  RefPtr<MicroTaskRunnable> mt =
+      already_AddRefed<MicroTaskRunnable>(static_cast<MicroTaskRunnable*>(aData));
+  AutoSlowOperation aso;
+  mt->Run(aso);
+}
+
+static void CleanupQueuedNativeMicrotask(void* aData) {
+  RefPtr<MicroTaskRunnable> mt =
+      already_AddRefed<MicroTaskRunnable>(static_cast<MicroTaskRunnable*>(aData));
+}
+
 void nsIGlobalObject::QueueMicrotask(VoidFunction& aCallback) {
   CycleCollectedJSContext* context = CycleCollectedJSContext::Get();
   if (context) {
     RefPtr<MicroTaskRunnable> mt = new QueuedMicrotask(this, aCallback);
+    JSContext* cx = context->Context();
+    if (cx && !IsInSyncOperation() && !context->IsInSyncOperation() &&
+        JS::EnqueueNativeMicroTask(cx, RunQueuedNativeMicrotask,
+                                   CleanupQueuedNativeMicrotask, mt.get())) {
+      (void)mt.forget().take();
+      return;
+    }
     context->DispatchToMicroTask(mt.forget());
   }
 }

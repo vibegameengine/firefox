@@ -306,7 +306,9 @@ class EventLoopTaskRunner final : public v8::TaskRunner {
 
 class EventLoopPlatform final : public v8::Platform {
  public:
-  EventLoopPlatform() : mInner(v8::platform::NewDefaultPlatform()) {}
+  EventLoopPlatform()
+      : mInner(v8::platform::NewDefaultPlatform(
+            getenv("VGE_SHELL") ? 1 : 6)) {}
 
   void Attach(v8::Isolate* aIsolate) {
     nsCOMPtr<nsIThread> current = do_GetCurrentThread();
@@ -349,6 +351,20 @@ class EventLoopPlatform final : public v8::Platform {
       return mInner->GetForegroundTaskRunner(aIsolate);
     }
     return it->second.runners[size_t(aPriority)];
+  }
+
+  bool PostToAttached(v8::Isolate* aIsolate, std::unique_ptr<v8::Task> aTask) {
+    std::shared_ptr<v8::TaskRunner> runner;
+    {
+      std::lock_guard<std::mutex> lock(mMutex);
+      auto it = mIsolates.find(aIsolate);
+      if (it == mIsolates.end()) {
+        return false;
+      }
+      runner = it->second.runners[size_t(v8::TaskPriority::kBestEffort)];
+    }
+    runner->PostTask(std::move(aTask));
+    return true;
   }
 
   void PumpHelper(v8::Isolate* aIsolate) {
@@ -458,6 +474,15 @@ void AttachIsolateToCurrentThread(v8::Platform* aPlatform,
 
 void DetachIsolate(v8::Platform* aPlatform, v8::Isolate* aIsolate) {
   static_cast<EventLoopPlatform*>(aPlatform)->Detach(aIsolate);
+}
+
+bool PostToAttachedIsolate(v8::Platform* aPlatform, v8::Isolate* aIsolate,
+                           std::unique_ptr<v8::Task> aTask) {
+  if (!aPlatform || !aIsolate) {
+    return false;
+  }
+  return static_cast<EventLoopPlatform*>(aPlatform)->PostToAttached(
+      aIsolate, std::move(aTask));
 }
 
 void PumpHelperIsolate(v8::Platform* aPlatform, v8::Isolate* aIsolate) {

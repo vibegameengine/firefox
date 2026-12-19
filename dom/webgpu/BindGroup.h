@@ -24,7 +24,7 @@ class BindGroup final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(BindGroup)
   GPU_DECL_JS_WRAP(BindGroup)
 
-  BindGroup(Device* const aParent, RawId aId,
+  BindGroup(Device* const aParent, WGPUBindGroupImpl* aHandle,
             CanvasContextArray&& aCanvasContexts,
             nsTArray<RefPtr<ExternalTexture>>&& aExternalTextures);
 

@@ -21,7 +21,7 @@ class ComputePipeline final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(ComputePipeline)
   GPU_DECL_JS_WRAP(ComputePipeline)
 
-  ComputePipeline(Device* const aParent, RawId aId);
+  ComputePipeline(Device* const aParent, WGPUComputePipelineImpl* aHandle);
   already_AddRefed<BindGroupLayout> GetBindGroupLayout(uint32_t index) const;
 
  private:

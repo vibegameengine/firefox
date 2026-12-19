@@ -30,7 +30,8 @@ class RenderBundleEncoder final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(RenderBundleEncoder)
   GPU_DECL_JS_WRAP(RenderBundleEncoder)
 
-  RenderBundleEncoder(Device* const aParent, RawId aId);
+  RenderBundleEncoder(Device* const aParent,
+                      WGPURenderBundleEncoderImpl* aHandle);
 
  private:
   virtual ~RenderBundleEncoder();

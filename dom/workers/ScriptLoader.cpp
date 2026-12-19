@@ -37,6 +37,7 @@
 #include "mozilla/dom/nsCSPUtils.h"
 #include "mozilla/dom/workerinternals/CacheLoadHandler.h"
 #include "mozilla/dom/workerinternals/NetworkLoadHandler.h"
+#include "mozilla/dom/workerinternals/OffMainThreadLoadHandler.h"
 #include "mozilla/dom/workerinternals/ScriptResponseHeaderProcessor.h"
 #include "mozilla/dom/workerinternals/WorkerModuleLoader.h"
 #include "mozilla/ipc/BackgroundUtils.h"
@@ -442,7 +443,7 @@ nsresult GetClassicSecFlags(bool aIsMainScript, nsIURI* uri,
 
 namespace loader {
 
-class ScriptExecutorRunnable final : public MainThreadWorkerSyncRunnable {
+class ScriptExecutorRunnable final : public WorkerSyncRunnable {
   RefPtr<WorkerScriptLoader> mScriptLoader;
   const Span<RefPtr<ThreadSafeRequestHandle>> mLoadedRequests;
 
@@ -454,6 +455,13 @@ class ScriptExecutorRunnable final : public MainThreadWorkerSyncRunnable {
 
  private:
   ~ScriptExecutorRunnable() = default;
+
+  virtual bool PreDispatch(WorkerPrivate* aWorkerPrivate) override {
+    return true;
+  }
+
+  virtual void PostDispatch(WorkerPrivate* aWorkerPrivate,
+                            bool aDispatchResult) override {}
 
   virtual bool IsDebuggerRunnable() const override;
 
@@ -771,19 +779,31 @@ bool WorkerScriptLoader::DispatchLoadScripts(
     scriptLoadList = GetLoadingList();
   }
 
+  nsISerialEventTarget* loaderTarget = nullptr;
+  if (scriptLoadList.Length() == 1 && CanLoadOffMainThread(scriptLoadList[0])) {
+    if (!mNetworkQueue) {
+      mNetworkQueue = NewOffMainThreadLoadQueue();
+    }
+    loaderTarget = mNetworkQueue;
+  } else {
+    for (ThreadSafeRequestHandle* handle : scriptLoadList) {
+      LogWorkerScriptPath("main-thread", handle->GetRequest()->URI());
+    }
+  }
+
   RefPtr<ScriptLoaderRunnable> runnable =
-      new ScriptLoaderRunnable(this, std::move(scriptLoadList));
+      new ScriptLoaderRunnable(this, std::move(scriptLoadList), loaderTarget);
 
   RefPtr<StrongWorkerRef> workerRef = StrongWorkerRef::Create(
       mWorkerRef->Private(), "WorkerScriptLoader::DispatchLoadScripts",
       [runnable]() {
-        NS_DispatchToMainThread(NewRunnableMethod(
+        runnable->DispatchToLoaderThread(NewRunnableMethod(
             "ScriptLoaderRunnable::CancelMainThreadWithBindingAborted",
             runnable,
             &ScriptLoaderRunnable::CancelMainThreadWithBindingAborted));
       });
 
-  if (NS_FAILED(NS_DispatchToMainThread(runnable))) {
+  if (NS_FAILED(runnable->DispatchToLoaderThread(do_AddRef(runnable)))) {
     NS_ERROR("Failed to dispatch!");
     mRv.Throw(NS_ERROR_FAILURE);
     return false;
@@ -1107,6 +1127,13 @@ nsresult WorkerScriptLoader::LoadScript(
     rv = channel->AsyncOpen(loader);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       return rv;
+    }
+    if (MOZ_LOG_TEST(gWorkerNetworkLog, LogLevel::Debug)) {
+      nsLoadFlags openedFlags = 0;
+      (void)channel->GetLoadFlags(&openedFlags);
+      MOZ_LOG(gWorkerNetworkLog, LogLevel::Debug,
+              ("main-load-flags %x %s", openedFlags,
+               request->URI()->GetSpecOrDefault().get()));
     }
   } else {
     nsCOMPtr<nsIOutputStream> writer;
@@ -1446,16 +1473,52 @@ NS_IMPL_ISUPPORTS(WorkerScriptLoader, nsINamed)
 
 ScriptLoaderRunnable::ScriptLoaderRunnable(
     WorkerScriptLoader* aScriptLoader,
-    nsTArray<RefPtr<ThreadSafeRequestHandle>> aLoadingRequests)
+    nsTArray<RefPtr<ThreadSafeRequestHandle>> aLoadingRequests,
+    nsISerialEventTarget* aLoaderTarget)
     : mScriptLoader(aScriptLoader),
       mWorkerRef(aScriptLoader->mWorkerRef),
       mLoadingRequests(std::move(aLoadingRequests)),
-      mCancelMainThread(Nothing()) {
+      mCancelMainThread(Nothing()),
+      mLoaderTarget(aLoaderTarget) {
   MOZ_ASSERT(aScriptLoader);
 }
 
+nsresult ScriptLoaderRunnable::DispatchToLoaderThread(
+    already_AddRefed<nsIRunnable> aRunnable) {
+  if (mLoaderTarget) {
+    return mLoaderTarget->Dispatch(std::move(aRunnable));
+  }
+  return NS_DispatchToMainThread(std::move(aRunnable));
+}
+
+void ScriptLoaderRunnable::FallBackToMainThread() {
+  MOZ_ASSERT(mLoaderTarget && mLoaderTarget->IsOnCurrentThread());
+  nsTArray<RefPtr<ThreadSafeRequestHandle>> handles;
+  for (ThreadSafeRequestHandle* handle : mLoadingRequests) {
+    LogWorkerScriptPath("main-thread-fallback", handle->GetRequest()->URI());
+    handles.AppendElement(handle);
+  }
+  mFallback = new ScriptLoaderRunnable(mScriptLoader, std::move(handles));
+  NS_DispatchToMainThread(do_AddRef(mFallback));
+}
+
 nsresult ScriptLoaderRunnable::Run() {
-  AssertIsOnMainThread();
+  MOZ_ASSERT(mLoaderTarget ? mLoaderTarget->IsOnCurrentThread()
+                           : NS_IsMainThread());
+
+  if (mLoaderTarget) {
+    for (ThreadSafeRequestHandle* handle : mLoadingRequests) {
+      handle->SetRunnable(this);
+    }
+    for (ThreadSafeRequestHandle* handle : mLoadingRequests) {
+      nsresult rv = mScriptLoader->LoadScriptOffMainThread(handle);
+      if (NS_WARN_IF(NS_FAILED(rv))) {
+        FallBackToMainThread();
+        return NS_OK;
+      }
+    }
+    return NS_OK;
+  }
 
   // Convert the origin stack to JSON (which must be done on the main
   // thread) explicitly, so that we can use the stack to notify the net
@@ -1517,7 +1580,8 @@ nsresult ScriptLoaderRunnable::Run() {
 
 nsresult ScriptLoaderRunnable::OnStreamComplete(
     ThreadSafeRequestHandle* aRequestHandle, nsresult aStatus) {
-  AssertIsOnMainThread();
+  MOZ_ASSERT(mLoaderTarget ? mLoaderTarget->IsOnCurrentThread()
+                           : NS_IsMainThread());
 
   LoadingFinished(aRequestHandle, aStatus);
   return NS_OK;
@@ -1525,7 +1589,8 @@ nsresult ScriptLoaderRunnable::OnStreamComplete(
 
 void ScriptLoaderRunnable::LoadingFinished(
     ThreadSafeRequestHandle* aRequestHandle, nsresult aRv) {
-  AssertIsOnMainThread();
+  MOZ_ASSERT(mLoaderTarget ? mLoaderTarget->IsOnCurrentThread()
+                           : NS_IsMainThread());
 
   WorkerLoadContext* loadContext = aRequestHandle->GetContext();
 
@@ -1543,7 +1608,8 @@ void ScriptLoaderRunnable::LoadingFinished(
 
 void ScriptLoaderRunnable::MaybeExecuteFinishedScripts(
     ThreadSafeRequestHandle* aRequestHandle) {
-  AssertIsOnMainThread();
+  MOZ_ASSERT(mLoaderTarget ? mLoaderTarget->IsOnCurrentThread()
+                           : NS_IsMainThread());
 
   // We execute the last step if we don't have a pending operation with the
   // cache and the loading is completed.
@@ -1557,12 +1623,20 @@ void ScriptLoaderRunnable::MaybeExecuteFinishedScripts(
 }
 
 void ScriptLoaderRunnable::CancelMainThreadWithBindingAborted() {
-  AssertIsOnMainThread();
+  MOZ_ASSERT(mLoaderTarget ? mLoaderTarget->IsOnCurrentThread()
+                           : NS_IsMainThread());
+  if (mFallback) {
+    NS_DispatchToMainThread(NewRunnableMethod(
+        "ScriptLoaderRunnable::CancelMainThreadWithBindingAborted", mFallback,
+        &ScriptLoaderRunnable::CancelMainThreadWithBindingAborted));
+    return;
+  }
   CancelMainThread(NS_BINDING_ABORTED);
 }
 
 void ScriptLoaderRunnable::CancelMainThread(nsresult aCancelResult) {
-  AssertIsOnMainThread();
+  MOZ_ASSERT(mLoaderTarget ? mLoaderTarget->IsOnCurrentThread()
+                           : NS_IsMainThread());
   if (IsCancelled()) {
     return;
   }
@@ -1614,7 +1688,8 @@ void ScriptLoaderRunnable::CancelMainThread(nsresult aCancelResult) {
 }
 
 void ScriptLoaderRunnable::DispatchProcessPendingRequests() {
-  AssertIsOnMainThread();
+  MOZ_ASSERT(mLoaderTarget ? mLoaderTarget->IsOnCurrentThread()
+                           : NS_IsMainThread());
 
   const auto begin = mLoadingRequests.begin();
   const auto end = mLoadingRequests.end();
@@ -1677,7 +1752,7 @@ ScriptExecutorRunnable::ScriptExecutorRunnable(
     WorkerScriptLoader* aScriptLoader, WorkerPrivate* aWorkerPrivate,
     nsISerialEventTarget* aSyncLoopTarget,
     Span<RefPtr<ThreadSafeRequestHandle>> aLoadedRequests)
-    : MainThreadWorkerSyncRunnable(aSyncLoopTarget, "ScriptExecutorRunnable"),
+    : WorkerSyncRunnable(aSyncLoopTarget, "ScriptExecutorRunnable"),
       mScriptLoader(aScriptLoader),
       mLoadedRequests(aLoadedRequests) {}
 

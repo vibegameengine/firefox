@@ -24,7 +24,8 @@ locale_glue = { path = "../../builtin/intl/locale_glue", optional = true }
 
 [features]
 simd-accel = ['encoding_c/simd-accel']
-icu4x = ['icu_capi', 'unicode-bidi-ffi', 'properties_glue', 'collator_glue', 'locale_glue']
+icu4x = ['icu_capi', 'unicode-bidi-ffi', 'collator_glue', 'locale_glue']
+irregexp-icu4x = ['icu4x', 'properties_glue']
 
 # Uncomment this to enable perf support in release mode.
 #[profile.release]

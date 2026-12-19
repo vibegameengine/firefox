@@ -6,6 +6,7 @@
 
 #include "CompilationInfo.h"
 #include "Device.h"
+#include "dawn/webgpu.h"
 #include "ipc/WebGPUChild.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/WebGPUBinding.h"
@@ -15,9 +16,9 @@ namespace mozilla::webgpu {
 GPU_IMPL_CYCLE_COLLECTION(ShaderModule, mParent, mCompilationInfo)
 GPU_IMPL_JS_WRAP(ShaderModule)
 
-ShaderModule::ShaderModule(Device* const aParent, RawId aId,
+ShaderModule::ShaderModule(Device* const aParent, WGPUShaderModule aHandle,
                            const RefPtr<dom::Promise>& aCompilationInfo)
-    : ObjectBase(aParent->GetChild(), aId, ffi::wgpu_client_drop_shader_module),
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuShaderModuleRelease),
       ChildOf(aParent),
       mCompilationInfo(aCompilationInfo) {}
 

@@ -382,10 +382,22 @@ NS_InitXPCOM(nsIServiceManager** aResult, nsIFile* aBinDirectory,
   // this oddness.
   mozilla::SetICUMemoryFunctions();
 
-  // Do the same for libogg.
-  ogg_set_mem_functions(
-      OggReporter::CountingMalloc, OggReporter::CountingCalloc,
-      OggReporter::CountingRealloc, OggReporter::CountingFree);
+  // Do the same for libogg (skip if optional drop-in gkcodecs.dll is omitted).
+#ifdef XP_WIN
+  bool hasGkCodecs = false;
+  if (nsCOMPtr<nsIFile> gkFile;
+      NS_SUCCEEDED(nsDirectoryService::gService->Get(
+          NS_GRE_BIN_DIR, NS_GET_IID(nsIFile), getter_AddRefs(gkFile))) &&
+      gkFile && NS_SUCCEEDED(gkFile->AppendNative("gkcodecs.dll"_ns))) {
+    (void)gkFile->Exists(&hasGkCodecs);
+  }
+  if (hasGkCodecs)
+#endif
+  {
+    ogg_set_mem_functions(
+        OggReporter::CountingMalloc, OggReporter::CountingCalloc,
+        OggReporter::CountingRealloc, OggReporter::CountingFree);
+  }
 
   rv = nsComponentManagerImpl::gComponentManager->Init();
   if (NS_FAILED(rv)) {

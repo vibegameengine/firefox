@@ -34,6 +34,8 @@
 #include "gfxUtils.h"
 #include "gfxWindowsPlatform.h"
 #include "gfxWindowsSurface.h"
+#include "mozilla/LookAndFeel.h"
+#include "mozilla/PreferenceSheet.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/SVGImageContext.h"
 #include "mozilla/dom/ContentParent.h"
@@ -42,6 +44,7 @@
 #include "mozilla/gfx/Tools.h"
 #include "mozilla/layers/CompositorBridgeChild.h"
 #include "mozilla/layers/CompositorBridgeParent.h"
+#include "mozilla/layers/WebRenderBridgeChild.h"
 #include "mozilla/layers/WebRenderLayerManager.h"
 #include "mozilla/webrender/RenderThread.h"
 #include "nsAppRunner.h"
@@ -385,9 +388,28 @@ void nsWindow::CreateCompositor() {
 
   MaybeEnableWindowOcclusion(/* aEnable */ true);
 
+  UpdateDefaultClearColor();
+
   if (mRequestFxrOutputPending) {
     GetRemoteRenderer()->SendRequestFxrOutput();
   }
+}
+
+void nsWindow::UpdateDefaultClearColor() {
+  if (mWindowType == WindowType::Popup || !mWindowRenderer) {
+    return;
+  }
+  WebRenderLayerManager* layerManager = mWindowRenderer->AsWebRender();
+  if (!layerManager) {
+    return;
+  }
+  const nscolor color =
+      mTransparencyMode == TransparencyMode::Opaque
+          ? LookAndFeel::Color(LookAndFeel::ColorID::Window,
+                               PreferenceSheet::ColorSchemeForChrome(),
+                               LookAndFeel::UseStandins::No)
+          : NS_TRANSPARENT;
+  layerManager->WrBridge()->SendSetDefaultClearColor(color);
 }
 
 void nsWindow::DestroyCompositor() {

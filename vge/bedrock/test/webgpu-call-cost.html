@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head><title>webgpu call cost</title></head>
+<body>
+<script type="module">
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1];
+}
+
+function measure(name, count, makeEncoder, body) {
+  const runs = [];
+  for (let run = 0; run < 7; run++) {
+    const encoder = makeEncoder();
+    const start = performance.now();
+    for (let i = 0; i < count; i++) body(encoder, i);
+    runs.push(((performance.now() - start) * 1e6) / count);
+  }
+  console.log(`webgpucost ${name} ${median(runs).toFixed(1)} ns/call`);
+}
+
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+device.addEventListener("uncapturederror", () => {});
+const buffer = device.createBuffer({ size: 4096, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+const texture = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+const view = texture.createView();
+const renderPass = () =>
+  device.createCommandEncoder().beginRenderPass({
+    colorAttachments: [{ view, loadOp: "clear", storeOp: "store" }],
+  });
+const computePass = () => device.createCommandEncoder().beginComputePass();
+const N = 20000;
+device.pushErrorScope("validation");
+measure("draw", N, renderPass, (pass) => pass.draw(3));
+measure("draw-4-args", N, renderPass, (pass) => pass.draw(3, 1, 0, 0));
+measure("drawIndexed", N, renderPass, (pass) => pass.drawIndexed(6, 1, 0, 0, 0));
+measure("setVertexBuffer", N, renderPass, (pass) => pass.setVertexBuffer(0, buffer, 0, 64));
+measure("setIndexBuffer", N, renderPass, (pass) => pass.setIndexBuffer(buffer, "uint16", 0, 64));
+measure("dispatchWorkgroups", N, computePass, (pass) => pass.dispatchWorkgroups(4, 4, 1));
+const data = new Float32Array(16);
+measure("writeBuffer-reused", N, () => null, () => device.queue.writeBuffer(buffer, 0, data));
+measure("writeBuffer-fresh", N, () => null, () => device.queue.writeBuffer(buffer, 0, new Float32Array(16)));
+measure("beginRenderPass-end", N / 4, () => device.createCommandEncoder(), (encoder) =>
+  encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store" }] }).end());
+await device.popErrorScope();
+console.log("webgpucost done");
+</script>
+</body>
+</html>

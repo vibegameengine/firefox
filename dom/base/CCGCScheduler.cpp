@@ -495,6 +495,16 @@ void CCGCScheduler::PokeGC(JS::GCReason aReason, JSObject* aObj,
     return;
   }
 
+  if (aReason == JS::GCReason::PAGE_HIDE ||
+      aReason == JS::GCReason::NSJSCONTEXT_DESTROY ||
+      aReason == JS::GCReason::CC_FINISHED) {
+    if (JSContext* cx = dom::danger::GetJSContext()) {
+      if (JS_GetGCParameter(cx, JSGC_BYTES) < 384u * 1024u * 1024u) {
+        return;
+      }
+    }
+  }
+
   // If a post-CC GC was pending, then we'll make sure one is happening.
   mNeedsGCAfterCC = false;
 

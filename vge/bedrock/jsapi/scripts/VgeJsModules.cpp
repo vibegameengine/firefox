@@ -22,6 +22,21 @@ struct RequestEntry {
 };
 
 struct ModuleData {
+  ModuleData() = default;
+  ModuleData(const ModuleData&) = delete;
+  ModuleData& operator=(const ModuleData&) = delete;
+  ~ModuleData() { SetScript(nullptr); }
+
+  void SetScript(ScriptData* aScript) {
+    if (aScript) {
+      HoldScriptData(aScript);
+    }
+    if (script) {
+      DropScriptData(script);
+    }
+    script = aScript;
+  }
+
   v8::Global<v8::Module> module;
   ScriptData* script = nullptr;
   bool synthetic = false;
@@ -67,6 +82,7 @@ void FinalizeModule(JS::GCContext* aGcx, JSObject* aObj) {
     if (data->script) {
       data->script->module = nullptr;
     }
+    ReleaseScriptPrivate(CurrentContext(), data->privateValue.unbarrieredGet());
     delete data;
   });
 }
@@ -83,6 +99,9 @@ void TraceModule(JSTracer* aTrc, JSObject* aObj) {
   JS::TraceEdge(aTrc, &data->privateValue, "module private");
   JS::TraceEdge(aTrc, &data->syntheticDefault, "synthetic default");
   JS::TraceEdge(aTrc, &data->wasmSource, "wasm source");
+  if (data->script && data->script->cell) {
+    JS::TraceRoot(aTrc, &data->script->cell, "module script");
+  }
 }
 
 const JSClassOps kModuleOps = {
@@ -619,17 +638,25 @@ v8::MaybeLocal<v8::Promise> ImportDynamically(
   v8::Local<v8::Promise> promise = resolver->GetPromise();
   promise->SetPrivate(aContext, ResolverKey(isolate), resolver).Check();
   JS::Rooted<JS::Value> referrer(cx);
-  if (!aHostDefined.IsEmpty() && aHostDefined->IsFixedArray()) {
-    v8::Local<v8::PrimitiveArray> options =
-        aHostDefined.As<v8::PrimitiveArray>();
-    if (options->Length() == 2) {
-      uint32_t id =
-          options->Get(isolate, 1)->Uint32Value(aContext).FromMaybe(0);
-      if (ScriptData* data = ScriptDataByReferrerId(id)) {
-        referrer = data->module ? JS::ObjectValue(*data->module)
-                                : data->privateValue;
+  ScriptData* data = ScriptDataForImport(realm, aHostDefined);
+  if (!data) {
+    v8::Local<v8::StackTrace> trace =
+        v8::StackTrace::CurrentStackTrace(isolate, 8);
+    if (!trace.IsEmpty()) {
+      for (int i = 0; i < trace->GetFrameCount(); i++) {
+        int scriptId = trace->GetFrame(isolate, i)->GetScriptId();
+        if (scriptId > 0) {
+          data = ScriptDataByV8Id(scriptId, realm);
+          if (data) {
+            break;
+          }
+        }
       }
     }
+  }
+  if (data) {
+    referrer = data->module ? JS::ObjectValue(*data->module)
+                            : data->privateValue;
   }
   JS::ModuleType type = TypeFromAttributes(cx, aAttributes, 2);
   JS::Rooted<JSObject*> request(
@@ -721,7 +748,7 @@ JSObject* NewModuleObjectFor(JSContext* aCx, v8::Local<v8::Module> aModule,
                              ScriptData* aScript) {
   ModuleData* data = new ModuleData();
   data->module.Reset(aCx->isolate, aModule);
-  data->script = aScript;
+  data->SetScript(aScript);
   data->synthetic = aModule->IsSyntheticModule();
   if (aScript) {
     aScript->isModule = true;
@@ -960,9 +987,13 @@ JSObject* JS::CreateWasmSourcePhaseModule(JSContext* cx,
 
 void JS::SetModulePrivate(JSObject* module, const Value& value) {
   ModuleData* data = DataOf(module);
+  JSContext* cx = CurrentContext();
+  JS::Value old = data->privateValue.unbarrieredGet();
+  RetainScriptPrivate(cx, value);
   data->privateValue = value;
+  ReleaseScriptPrivate(cx, old);
   if (data->script) {
-    data->script->privateValue = value;
+    SetScriptDataPrivate(cx, data->script, value);
   }
 }
 

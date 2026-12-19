@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+<head><title>document proxy</title></head>
+<body>
+<form name="signup"><input name="email"></form>
+<img name="logo" src="data:,">
+<script>
+const results = [];
+const check = (name, fn) => {
+  let outcome;
+  try {
+    outcome = JSON.stringify(fn());
+  } catch (error) {
+    outcome = `throws ${error.name}: ${error.message}`;
+  }
+  results.push(`${name} ${outcome}`);
+};
+check("method", () => typeof document.createTextNode);
+check("getter", () => document.body.tagName);
+check("title", () => document.title);
+check("named-form", () => document.signup.tagName);
+check("named-img", () => document.logo.tagName);
+check("location", () => typeof document.location.href);
+check("unforgeable-location-same", () => document.location === window.location);
+check("missing", () => document.nothingHere);
+check("in-named", () => "signup" in document);
+check("in-method", () => "createElement" in document);
+check("own-named", () => Object.prototype.hasOwnProperty.call(document, "signup"));
+check("own-method", () => Object.prototype.hasOwnProperty.call(document, "createElement"));
+check("expando", () => {
+  document.myExpando = 7;
+  return document.myExpando;
+});
+check("shadow-builtin", () => {
+  const img = document.createElement("img");
+  img.name = "createTextNode";
+  document.body.append(img);
+  const shadowed = document.createTextNode === img;
+  img.remove();
+  return [shadowed, typeof document.createTextNode];
+});
+check("prototype-patch", () => {
+  Document.prototype.vgeExtra = function () { return "extra"; };
+  return document.vgeExtra();
+});
+check("symbol", () => typeof document[Symbol.iterator]);
+check("own-location", () => Object.prototype.hasOwnProperty.call(document, "location"));
+check("location-descriptor", () => {
+  const d = Object.getOwnPropertyDescriptor(document, "location");
+  return [typeof d.get, d.configurable];
+});
+check("instance-monkeypatch", () => {
+  const original = document.createComment;
+  document.createComment = () => "patched";
+  const patched = document.createComment("x");
+  const own = Object.prototype.hasOwnProperty.call(document, "createComment");
+  delete document.createComment;
+  return [patched, own, document.createComment === original];
+});
+check("expando-then-proto", () => {
+  document.laterOnProto = "own";
+  Document.prototype.laterOnProto = "proto";
+  const seen = document.laterOnProto;
+  delete Document.prototype.laterOnProto;
+  return seen;
+});
+check("expando-delete", () => {
+  document.gone = 1;
+  delete document.gone;
+  return ["gone" in document, document.gone];
+});
+check("define-expando", () => {
+  Object.defineProperty(document, "defined", { value: 3, configurable: true });
+  return [document.defined, Object.getOwnPropertyDescriptor(document, "defined").writable];
+});
+check("own-names", () => {
+  const names = Object.getOwnPropertyNames(document);
+  return ["signup", "logo", "location", "myExpando"].map(n => names.includes(n));
+});
+check("keys", () => Object.keys(document).includes("myExpando"));
+check("named-after-add", () => {
+  const form = document.createElement("form");
+  form.name = "lateForm";
+  document.body.append(form);
+  const found = document.lateForm === form;
+  form.remove();
+  return [found, document.lateForm];
+});
+check("set-named-name", () => {
+  document.logo = "overwritten";
+  return typeof document.logo;
+});
+check("cookie-roundtrip", () => typeof document.cookie);
+for (const line of results) console.log(`dpcheck ${line}`);
+console.log("dpcheck done");
+</script>
+</body>
+</html>

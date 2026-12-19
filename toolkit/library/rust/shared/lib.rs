@@ -64,12 +64,13 @@ extern crate xpcom;
 
 extern crate audio_thread_priority;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "uniffi_components", not(target_os = "android")))]
 extern crate webext_storage;
 
 #[cfg(feature = "webrtc")]
 extern crate mdns_service;
 extern crate neqo_glue;
+#[cfg(feature = "wgpu_bindings")]
 extern crate wgpu_bindings;
 
 extern crate aa_stroke;
@@ -112,7 +113,7 @@ extern crate osclientcerts;
 #[cfg(not(target_os = "android"))]
 extern crate remotecerts;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(feature = "uniffi_components", not(target_os = "android")))]
 extern crate gkrust_uniffi_components;
 
 #[cfg(all(feature = "uniffi_fixtures", not(target_os = "android")))]

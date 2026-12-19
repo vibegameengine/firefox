@@ -2,8 +2,14 @@
 
 #include <vector>
 
+#include "cppgc/persistent.h"
 #include "js/Object.h"
+#include "js/Principals.h"
 #include "js/WrapperCallbacks.h"
+#include "js/Wrapper.h"
+#include "js/friend/WindowProxy.h"
+#include "mozilla/dom/DOMJSClass.h"
+#include "mozilla/dom/PrototypeList.h"
 
 namespace vp = vge::jsapi::proxy;
 using vge::jsapi::CurrentContext;
@@ -31,9 +37,43 @@ v8::Local<v8::Context> ContextOf(JSContext* aCx, v8::Local<v8::Object> aObj) {
   return aCx->v8Context();
 }
 
+bool IsGlobalProxyCell(JSObject* aObj) {
+  auto record = vp::State().proxies.find(ObjectCell::from(aObj));
+  return record != vp::State().proxies.end() && record->second.globalProxy;
+}
+
+void AttachWindowGlobalProxy(JSContext* aCx, JS::Handle<JSObject*> aGlobal,
+                             v8::Local<v8::Context> aContext,
+                             JS::Handle<JSObject*> aWindowProxy) {
+  if (!IsGlobalProxyCell(aWindowProxy)) {
+    return;
+  }
+  v8::Isolate* isolate = aCx->isolate;
+  v8::Local<v8::Object> proxy = ToV8(aCx, aWindowProxy.get());
+  v8::Local<v8::Object> inner = ToV8(aCx, aGlobal.get());
+  v8::Local<v8::Value> unwrapped = v8::InnerGlobalOfProxy(isolate, inner);
+  if (!unwrapped.IsEmpty()) {
+    inner = unwrapped.As<v8::Object>();
+  }
+  if (v8::InnerGlobalOfProxy(isolate, proxy) == inner) {
+    return;
+  }
+  MOZ_RELEASE_ASSERT(aContext->Global() == proxy);
+  ObjectCell* cell = ObjectCell::from(aWindowProxy.get());
+  cppgc::Persistent<vge::jsapi::Anchor> keep(cell->tail().anchor);
+  v8::Local<v8::Context> previous;
+  if (proxy->GetCreationContext().ToLocal(&previous) && previous != aContext) {
+    previous->DetachGlobal();
+  }
+  aContext->ReattachGlobal(nullptr);
+  aContext->SetSecurityToken(
+      vge::jsapi::RealmSecurityToken(aCx, vp::ObjectRealm(aGlobal)));
+  v8::Object::Wrap(isolate, proxy, keep.Get(), vge::jsapi::kAnchorTag);
+}
+
 JSObject* MaybeWindowProxy(JSObject* aGlobal) {
   JSContext* cx = CurrentContext();
-  if (!cx) {
+  if (!cx || !(JS::GetClass(aGlobal)->flags & JSCLASS_IS_GLOBAL)) {
     return nullptr;
   }
   v8::Isolate* isolate = cx->isolate;
@@ -170,6 +210,12 @@ void RemapDeadWrapper(JSContext* aCx, JS::HandleObject aWrapper,
   JS::RootedObject tobj(aCx, aNewTarget);
   if (!Rewrap(aCx, &tobj, aWrapper)) {
     MOZ_CRASH("js::RemapWrapper");
+  }
+  if (tobj != aWrapper && IsGlobalProxyCell(tobj)) {
+    JS::RootedObject forward(
+        aCx, js::Wrapper::New(aCx, tobj, &js::Wrapper::singleton));
+    MOZ_RELEASE_ASSERT(forward);
+    tobj = forward;
   }
   if (tobj != aWrapper) {
     vp::SwapProxies(aCx, aWrapper, tobj);
@@ -403,6 +449,28 @@ JS_PUBLIC_API JSObject* JS_TransplantObject(JSContext* cx,
                      !js::IsCrossCompartmentWrapper(target));
   JS::RootedObject newIdentity(cx);
   JS::Compartment* destination = vp::ObjectCompartment(target);
+  if (IsGlobalProxyCell(origobj)) {
+    JS::RootedObject existing(
+        cx, vp::FindCrossCompartmentWrapper(destination, origobj));
+    {
+      vp::AutoEnterRealmOf realm(cx, vp::ObjectRealm(origobj));
+      vp::SwapProxies(cx, origobj, target);
+    }
+    if (existing) {
+      vp::NukeProxy(cx, existing);
+      JS::RootedObject forward(cx);
+      {
+        vp::AutoEnterRealmOf realm(cx, vp::ObjectRealm(existing));
+        forward = js::Wrapper::New(cx, origobj, &js::Wrapper::singleton);
+      }
+      MOZ_RELEASE_ASSERT(forward);
+      vp::SwapProxies(cx, existing, forward);
+    }
+    if (!js::RemapAllWrappersForObject(cx, origobj, origobj)) {
+      MOZ_CRASH("JS_TransplantObject");
+    }
+    return origobj;
+  }
   if (vp::ObjectCompartment(origobj) == destination) {
     vp::AutoEnterRealmOf realm(cx, vp::ObjectRealm(origobj));
     vp::SwapProxies(cx, origobj, target);
@@ -450,6 +518,88 @@ JS_PUBLIC_API void js::SetWindowProxy(JSContext* cx,
       ctx, v8::String::NewFromUtf8Literal(isolate, "globalThis"),
       ToV8(cx, windowProxy.get()), v8::DontEnum);
   MOZ_RELEASE_ASSERT(defined.FromMaybe(false));
+  AttachWindowGlobalProxy(cx, global, ctx, windowProxy);
+}
+
+JS_PUBLIC_API void js::SetNextGlobalWindowProxy(
+    JSContext* cx, JS::Handle<JSObject*> windowProxy) {
+  vp::RuntimeState& st = vp::State();
+  if (!windowProxy.get() || !IsGlobalProxyCell(windowProxy)) {
+    st.nextGlobalProxy.Reset();
+    return;
+  }
+  v8::HandleScope scope(cx->isolate);
+  st.nextGlobalProxy.Reset(cx->isolate, ToV8(cx, windowProxy.get()));
+}
+
+v8::Local<v8::Object> vge::jsapi::TakeNextGlobalProxy(JSContext* aCx) {
+  vp::RuntimeState& st = vp::State();
+  if (st.nextGlobalProxy.IsEmpty()) {
+    return v8::Local<v8::Object>();
+  }
+  v8::Local<v8::Object> proxy = st.nextGlobalProxy.Get(aCx->isolate);
+  st.nextGlobalProxy.Reset();
+  return proxy;
+}
+
+bool vge::jsapi::IsWebCompartment(JS::Compartment* aCompartment) {
+  if (!aCompartment || aCompartment->systemCompartment ||
+      aCompartment->realms.empty()) {
+    return false;
+  }
+  JSPrincipals* principals = aCompartment->realms.front()->principals;
+  return principals && !principals->isSystemPrincipal() &&
+         !principals->isAddonPrincipal();
+}
+
+bool vge::jsapi::IsGlobalProxyWindow(JSObject* aObj) {
+  return aObj && js::IsProxy(aObj) && IsGlobalProxyCell(aObj);
+}
+
+bool vge::jsapi::IsWindowOrLocation(JSObject* aObj) {
+  if (IsGlobalProxyWindow(aObj) || js::IsWindowProxy(aObj) ||
+      js::IsWindow(aObj)) {
+    return true;
+  }
+  const JSClass* clasp = JS::GetClass(aObj);
+  if (!clasp->isDOMClass()) {
+    return false;
+  }
+  using namespace mozilla::dom;
+  constexpr prototypes::ID id = prototypes::id::Location;
+  return DOMJSClass::FromJSClass(clasp)
+             ->mInterfaceChain[PrototypeTraits<id>::Depth] == id;
+}
+
+JSObject* vge::jsapi::WebCrossOriginTarget(JSObject* aWrapper) {
+  if (!js::IsWrapper(aWrapper) || js::IsWindowProxy(aWrapper) ||
+      IsGlobalProxyWindow(aWrapper)) {
+    return nullptr;
+  }
+  const js::Wrapper* handler = js::Wrapper::wrapperHandler(aWrapper);
+  if (!handler->hasSecurityPolicy() && handler != &js::Wrapper::singleton) {
+    return nullptr;
+  }
+  JSObject* target = js::Wrapper::wrappedObject(aWrapper);
+  const bool isWindow = target && (IsGlobalProxyWindow(target) ||
+                                   js::IsWindowProxy(target) ||
+                                   js::IsWindow(target));
+  if (!isWindow || !IsWebCompartment(vp::ObjectCompartment(aWrapper)) ||
+      !IsWebCompartment(vp::ObjectCompartment(target))) {
+    return nullptr;
+  }
+  return target;
+}
+
+JSObject* vge::jsapi::AttachedWindowProxy(JSObject* aGlobal) {
+  JSObject* windowProxy = MaybeWindowProxy(aGlobal);
+  if (!windowProxy) {
+    return nullptr;
+  }
+  auto record = vp::State().proxies.find(ObjectCell::from(windowProxy));
+  return record != vp::State().proxies.end() && record->second.globalProxy
+             ? windowProxy
+             : nullptr;
 }
 
 JS_PUBLIC_API bool js::IsWindowProxy(JSObject* obj) {
@@ -476,6 +626,10 @@ JS_PUBLIC_API JSObject* js::ToWindowIfWindowProxy(JSObject* obj) {
     return vp::ObjectRealm(obj)->global;
   }
   return obj;
+}
+
+namespace vge::jsapi::proxy {
+const void* DOMProxyFamily() { return gDOMProxyHandlerFamily; }
 }
 
 JS_PUBLIC_API void JS::SetDOMProxyInformation(

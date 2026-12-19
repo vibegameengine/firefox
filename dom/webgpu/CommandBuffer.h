@@ -26,7 +26,7 @@ class CommandBuffer final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(CommandBuffer)
   GPU_DECL_JS_WRAP(CommandBuffer)
 
-  CommandBuffer(Device* const aParent, RawId aId,
+  CommandBuffer(Device* const aParent, WGPUCommandBufferImpl* aHandle,
                 nsTArray<WeakPtr<CanvasContext>>&& aPresentationContexts,
                 nsTArray<RefPtr<ExternalTexture>>&& aExternalTextures);
 
@@ -34,14 +34,12 @@ class CommandBuffer final : public nsWrapperCache,
     return mExternalTextures;
   }
 
-  RawId Commit();
+  WGPUCommandBufferImpl* Commit();
 
  private:
   virtual ~CommandBuffer();
 
   const nsTArray<WeakPtr<CanvasContext>> mPresentationContexts;
-
-  // List of external textures used in this command buffer.
   nsTArray<RefPtr<ExternalTexture>> mExternalTextures;
 };
 

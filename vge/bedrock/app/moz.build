@@ -15,5 +15,23 @@ OS_LIBS += [
     "ntdll",
 ]
 
+if CONFIG["MOZ_SANDBOX"] and CONFIG["OS_ARCH"] == "WINNT":
+    LOCAL_INCLUDES += [
+        "/security/sandbox/chromium",
+        "/security/sandbox/chromium-shim",
+    ]
+    USE_LIBS += [
+        "sandbox_s",
+    ]
+    OS_LIBS += [
+        "advapi32",
+        "delayimp",
+        "shell32",
+        "shlwapi",
+        "user32",
+        "version",
+        "winmm",
+    ]
+
 if CONFIG["OS_ARCH"] == "WINNT":
     LINK_FLAGS["CETCOMPAT"] = []

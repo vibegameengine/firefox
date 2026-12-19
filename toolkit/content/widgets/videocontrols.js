@@ -366,7 +366,7 @@ this.VideoControlsImplWidget = class {
           "Status overlay: seeking=" +
             this.video.seeking +
             " error=" +
-            this.video.error +
+            (this.video.error ? this.video.error.code : null) +
             " readyState=" +
             this.video.readyState +
             " paused=" +
@@ -1201,9 +1201,7 @@ this.VideoControlsImplWidget = class {
         this.scrubber.isDragging = false;
 
         if (this.isPausedByDragging) {
-          this.video.play().catch(() => {
-            /* Do nothing on rejection */
-          });
+          const _p = this.video.play(); if (_p && typeof _p.catch == "function") { _p.catch(() => {}); }
           this.isPausedByDragging = false;
         }
       },
@@ -1641,27 +1639,32 @@ this.VideoControlsImplWidget = class {
           animation.cancel();
           finishedPromise = Promise.resolve();
         }
-        finishedPromise.then(
-          animation => {
-            if (element == this.controlBar) {
-              this.onControlBarAnimationFinished();
-            }
-            element.classList.remove(fadeIn ? "fadein" : "fadeout");
-            if (!fadeIn) {
-              element.hidden = true;
-            }
-            if (animation) {
-              // Explicitly clear the animation effect so that filling animations
-              // stop overwriting stylesheet styles. Remove when bug 1495350 is
-              // fixed and animations are no longer filling animations.
-              // This also stops them from accumulating (See bug 1253476).
-              animation.cancel();
-            }
-          },
-          () => {
-            /* Do nothing on rejection */
+        const onFadeDone = anim => {
+          if (!element.classList.contains(fadeIn ? "fadein" : "fadeout")) {
+            return;
           }
-        );
+          if (element == this.controlBar) {
+            this.onControlBarAnimationFinished();
+          }
+          element.classList.remove(fadeIn ? "fadein" : "fadeout");
+          if (!fadeIn) {
+            element.hidden = true;
+          }
+          if (anim) {
+            anim.cancel();
+          }
+        };
+        if (finishedPromise && typeof finishedPromise.then == "function") {
+          finishedPromise.then(onFadeDone, () => {
+            /* Do nothing on rejection */
+          });
+        } else if (animation && typeof animation.addEventListener == "function") {
+          animation.addEventListener("finish", () => onFadeDone(animation), {
+            once: true,
+          });
+        } else {
+          onFadeDone(animation);
+        }
       },
 
       _triggeredByControls: false,
@@ -1669,9 +1672,7 @@ this.VideoControlsImplWidget = class {
       startPlay() {
         this._triggeredByControls = true;
         this.hideClickToPlay();
-        this.video.play().catch(() => {
-          /* Do nothing on rejection */
-        });
+        const _p = this.video.play(); if (_p && typeof _p.catch == "function") { _p.catch(() => {}); }
       },
 
       togglePause() {
@@ -2690,9 +2691,7 @@ this.VideoControlsImplWidget = class {
           case "mouseup":
             if (aEvent.originalTarget == this.Utils.controlsSpacer) {
               if (this.firstShow) {
-                this.Utils.video.play().catch(() => {
-                  /* Do nothing on rejection */
-                });
+                const _p = this.Utils.video.play(); if (_p && typeof _p.catch == "function") { _p.catch(() => {}); }
                 this.firstShow = false;
               }
               this.toggleControls();
@@ -2987,9 +2986,7 @@ this.NoControlsMobileImplWidget = class {
         }
 
         this.noControlsOverlay.hidden = true;
-        this.video.play().catch(() => {
-          /* Do nothing on rejection */
-        });
+        const _p = this.video.play(); if (_p && typeof _p.catch == "function") { _p.catch(() => {}); }
       },
 
       init(shadowRoot) {

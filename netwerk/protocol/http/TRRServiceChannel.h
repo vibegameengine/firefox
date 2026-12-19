@@ -7,6 +7,8 @@
 
 #include "HttpBaseChannel.h"
 #include "mozilla/DataMutex.h"
+#include "nsICacheEntry.h"
+#include "nsICacheEntryOpenCallback.h"
 #include "nsIDNSListener.h"
 #include "nsIProtocolProxyCallback.h"
 #include "nsIProxiedChannel.h"
@@ -34,9 +36,11 @@ class TRRServiceChannel : public HttpBaseChannel,
                           public nsITransportEventSink,
                           public nsIProxiedChannel,
                           public nsIProtocolProxyCallback,
+                          public nsICacheEntryOpenCallback,
                           public nsSupportsWeakReference {
  public:
   NS_DECL_ISUPPORTS_INHERITED
+  NS_DECL_NSICACHEENTRYOPENCALLBACK
   NS_DECL_NSIDNSLISTENER
   NS_DECL_NSIREQUESTOBSERVER
   NS_DECL_NSISTREAMLISTENER
@@ -126,6 +130,8 @@ class TRRServiceChannel : public HttpBaseChannel,
   NS_IMETHOD SetLoadGroup(nsILoadGroup* aLoadGroup) override;
   NS_IMETHOD TimingAllowCheck(nsIPrincipal* aOrigin, bool* aResult) override;
 
+  void UseHttpCache(const OriginAttributes& aCacheOriginAttributes);
+
  protected:
   TRRServiceChannel();
   virtual ~TRRServiceChannel();
@@ -134,7 +140,19 @@ class TRRServiceChannel : public HttpBaseChannel,
   nsresult BeginConnect();
   nsresult ContinueOnBeforeConnect();
   nsresult Connect();
+  nsresult ConnectToNetwork();
   nsresult SetupTransaction();
+  void SetPrivacyAndPriorityHeaders();
+  nsresult OpenCacheEntry();
+  void ContinueAfterCacheEntry();
+  uint32_t CheckCacheEntry(nsICacheEntry* aEntry);
+  bool CachedResponseWouldVary(nsICacheEntry* aEntry);
+  nsresult ReadFromCache(bool* aDelivered = nullptr);
+  nsresult ProcessNotModified();
+  nsresult UpdateCacheExpiration(nsICacheEntry* aEntry,
+                                 nsHttpResponseHead* aHead);
+  nsresult WriteCacheMetadata(nsICacheEntry* aEntry, nsHttpResponseHead* aHead);
+  void MaybeStoreResponse();
   void OnClassOfServiceUpdated();
   virtual void DoNotifyListenerCleanup() override;
   virtual void DoAsyncAbort(nsresult aStatus) override;
@@ -169,6 +187,29 @@ class TRRServiceChannel : public HttpBaseChannel,
   RefPtr<HttpTransactionShell> mTransaction;
   DataMutex<nsCOMPtr<nsICancelable>> mProxyRequest;
   nsCOMPtr<nsIEventTarget> mCurrentEventTarget;
+  bool mProxyResolved = false;
+
+  bool mUseHttpCache = false;
+  bool mCacheEntryRequested = false;
+  bool mCachedContentIsValid = false;
+  bool mDidRevalidate = false;
+  bool mCacheEntryArrived = false;
+  bool mContinueAfterCacheResume = false;
+  uint32_t mCacheSuspendCount = 0;
+  bool mCacheEntryIsNew = false;
+  bool mServeCacheAfterTransaction = false;
+  bool mStoringResponse = false;
+  uint32_t mCacheRequestTime = 0;
+  OriginAttributes mCacheOriginAttributes;
+  nsCOMPtr<nsICacheEntry> mCacheEntry;
+  UniquePtr<nsHttpResponseHead> mCachedResponseHead;
+  nsCOMPtr<nsIRequest> mCachePump;
+  nsCOMPtr<nsIInputStream> mCacheInputStream;
+
+  void SetResolvedProxyInfo(nsIProxyInfo* aProxyInfo) {
+    mProxyInfo = aProxyInfo;
+    mProxyResolved = true;
+  }
 
   friend class HttpAsyncAborter<TRRServiceChannel>;
   friend class nsHttpHandler;

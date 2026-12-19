@@ -334,7 +334,83 @@
 #endif
 
 #ifdef XP_WIN
+#  include <psapi.h>
 #  include "mozilla/WinDllServices.h"
+
+namespace mozilla::ipc {
+bool TakeVgeCrashReport(uint64_t aChildId, std::string& aOut);
+}
+
+static void LogVgeTabCrash(base::ProcessId aPid, uint64_t aChildId,
+                           const char* aStage, const char* aReason,
+                           HANDLE aHandle) {
+  wchar_t local[MAX_PATH] = {};
+  if (::GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) == 0) {
+    return;
+  }
+  std::wstring dir = std::wstring(local) + L"\\Megabrowser";
+  ::CreateDirectoryW(dir.c_str(), nullptr);
+  std::wstring path = dir + L"\\tab-crash.log";
+  HANDLE f = ::CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  HANDLE ownProc = nullptr;
+  HANDLE proc = aHandle;
+  if (!proc && aPid > 0) {
+    ownProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, aPid);
+    proc = ownProc;
+  }
+  DWORD exitCode = 0xFFFFFFFFu;
+  double privMB = -1.0;
+  if (proc) {
+    ::GetExitCodeProcess(proc, &exitCode);
+    PROCESS_MEMORY_COUNTERS_EX pmc = {};
+    pmc.cb = sizeof(pmc);
+    if (::GetProcessMemoryInfo(
+            proc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+            sizeof(pmc))) {
+      privMB = double(pmc.PrivateUsage) / (1024.0 * 1024.0);
+    }
+  }
+  if (ownProc) {
+    ::CloseHandle(ownProc);
+  }
+  MEMORYSTATUSEX mem = {};
+  mem.dwLength = sizeof(mem);
+  double freeVirtMB = -1.0;
+  if (::GlobalMemoryStatusEx(&mem)) {
+    freeVirtMB = double(mem.ullAvailPageFile) / (1024.0 * 1024.0);
+  }
+  SYSTEMTIME st = {};
+  ::GetLocalTime(&st);
+  char line[512];
+  int n = snprintf(
+      line, sizeof(line),
+      "%04u-%02u-%02u %02u:%02u:%02u.%03u stage=%s pid=%lu childID=%llu "
+      "exit=0x%08lX privMB=%.1f freeVirtMB=%.1f reason=%s\r\n",
+      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+      st.wMilliseconds, aStage ? aStage : "?",
+      static_cast<unsigned long>(aPid),
+      static_cast<unsigned long long>(aChildId),
+      static_cast<unsigned long>(exitCode), privMB, freeVirtMB,
+      aReason ? aReason : "none");
+  if (n > 0) {
+    DWORD written = 0;
+    ::WriteFile(f, line, static_cast<DWORD>(n), &written, nullptr);
+  }
+  std::string crashDetail;
+  if (mozilla::ipc::TakeVgeCrashReport(aChildId, crashDetail) &&
+      !crashDetail.empty()) {
+    std::string detailLine = "  detail: " + crashDetail + "\r\n";
+    DWORD written = 0;
+    ::WriteFile(f, detailLine.data(), static_cast<DWORD>(detailLine.size()),
+                &written, nullptr);
+  }
+  ::CloseHandle(f);
+}
 #endif
 
 #ifdef MOZ_CODE_COVERAGE
@@ -1947,6 +2023,12 @@ void ContentParent::ActorDestroy(ActorDestroyReason why) {
     props->SetPropertyAsUint64(u"childID"_ns, mChildID);
 
     if (AbnormalShutdown == why) {
+#ifdef XP_WIN
+      HANDLE childHandle = mSubprocess ? mSubprocess->GetChildProcessHandle()
+                                       : nullptr;
+      LogVgeTabCrash(OtherPid(), mChildID, "AbnormalShutdown",
+                     mCalledKillHard ? "KillHard" : "crash", childHandle);
+#endif
       glean::subprocess::abnormal_abort.Get("content"_ns).Add(1);
 
       props->SetPropertyAsBool(u"abnormal"_ns, true);
@@ -4457,6 +4539,10 @@ void ContentParent::KillHard(const char* aReason) {
 
   ProcessHandle otherProcessHandle;
   if (!base::OpenProcessHandle(OtherPid(), &otherProcessHandle)) {
+#ifdef XP_WIN
+    LogVgeTabCrash(OtherPid(), mChildID, "KillHard-nohandle", reason.get(),
+                   nullptr);
+#endif
     NS_ERROR("Failed to open child process when attempting kill.");
     if (CanSend()) {
       GetIPCChannel()->InduceConnectionError();
@@ -4464,6 +4550,10 @@ void ContentParent::KillHard(const char* aReason) {
     return;
   }
 
+#ifdef XP_WIN
+  LogVgeTabCrash(OtherPid(), mChildID, "KillHard", reason.get(),
+                 otherProcessHandle);
+#endif
   if (!KillProcess(otherProcessHandle, base::PROCESS_END_KILLED_BY_USER)) {
     if (mCrashReporter) {
       mCrashReporter->DeleteCrashReport();

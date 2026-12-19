@@ -434,3 +434,7 @@ CLAUDE.local.md
 # lint-ignore-next-line: git-only
 /*.json.gz
 .code-graph/
+
+vge/bedrock/results/
+vge/bedrock/host/out/
+*.profraw

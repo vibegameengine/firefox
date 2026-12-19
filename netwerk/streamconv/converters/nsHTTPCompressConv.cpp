@@ -352,7 +352,6 @@ nsHTTPCompressConv::MaybeRetarget(nsIRequest* request) {
 
 NS_IMETHODIMP
 nsHTTPCompressConv::OnStartRequest(nsIRequest* request) {
-  MOZ_ASSERT(NS_IsMainThread());
   LOG(("nsHttpCompresssConv %p onstart\n", this));
 
   nsCOMPtr<nsIChannel> channel = do_QueryInterface(request);
@@ -361,7 +360,7 @@ nsHTTPCompressConv::OnStartRequest(nsIRequest* request) {
     if (loadInfo && loadInfo->GetOriginAttributes().IsPrivateBrowsing()) {
       mIsPrivateBrowsing = true;
     }
-    if (!mIsPrivateBrowsing) {
+    if (!mIsPrivateBrowsing && NS_IsMainThread()) {
       nsCOMPtr<nsIURI> uri;
       if (NS_SUCCEEDED(channel->GetURI(getter_AddRefs(uri))) && uri) {
         nsCOMPtr<nsIEffectiveTLDService> eTLDService =

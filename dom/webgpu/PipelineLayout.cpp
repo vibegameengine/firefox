@@ -5,6 +5,7 @@
 #include "PipelineLayout.h"
 
 #include "Device.h"
+#include "dawn/webgpu.h"
 #include "ipc/WebGPUChild.h"
 #include "mozilla/dom/WebGPUBinding.h"
 
@@ -13,9 +14,9 @@ namespace mozilla::webgpu {
 GPU_IMPL_CYCLE_COLLECTION(PipelineLayout, mParent)
 GPU_IMPL_JS_WRAP(PipelineLayout)
 
-PipelineLayout::PipelineLayout(Device* const aParent, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId,
-                 ffi::wgpu_client_drop_pipeline_layout),
+PipelineLayout::PipelineLayout(Device* const aParent,
+                               WGPUPipelineLayout aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuPipelineLayoutRelease),
       ChildOf(aParent) {}
 
 PipelineLayout::~PipelineLayout() = default;

@@ -6,6 +6,7 @@
 #define nsLoadGroup_h_
 
 #include "mozilla/TimeStamp.h"
+#include "mozilla/net/LoadGroupFlags.h"
 #include "nsCOMPtr.h"
 #include "nsILoadGroup.h"
 #include "nsIObserver.h"
@@ -19,6 +20,9 @@ class nsITimedChannel;
 
 namespace mozilla {
 namespace net {
+
+#define NS_LOADGROUP_IID \
+  {0x6bc63621, 0x2d88, 0x41c6, {0x8b, 0x9d, 0x44, 0x47, 0x6e, 0x38, 0x61, 0x91}}
 
 class nsLoadGroup : public nsILoadGroup,
                     public nsIObserver,
@@ -66,8 +70,14 @@ class nsLoadGroup : public nsILoadGroup,
       LOAD_BACKGROUND | LOAD_BYPASS_CACHE | LOAD_FROM_CACHE | VALIDATE_ALWAYS |
       VALIDATE_ONCE_PER_SESSION | VALIDATE_NEVER;
 
+  NS_INLINE_DECL_STATIC_IID(NS_LOADGROUP_IID)
+
+  already_AddRefed<LoadGroupFlags> GetOffMainThreadFlags();
+
  protected:
   virtual ~nsLoadGroup();
+
+  void PublishMergedLoadFlags();
 
   nsresult MergeLoadFlags(nsIRequest* aRequest, nsLoadFlags& flags);
   nsresult MergeDefaultLoadFlags(nsIRequest* aRequest, nsLoadFlags& flags);
@@ -92,6 +102,7 @@ class nsLoadGroup : public nsILoadGroup,
   nsCOMPtr<nsIRequestContextService> mRequestContextService;
 
   nsCOMPtr<nsIRequest> mDefaultLoadRequest;
+  RefPtr<LoadGroupFlags> mOffMainThreadFlags;
   nsTHashSet<RefPtr<nsIRequest>> mRequests;
 
   nsWeakPtr mObserver;

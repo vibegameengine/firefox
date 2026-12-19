@@ -15152,14 +15152,14 @@
 
 # false=real referer, true=spoof referer (use target URI as referer).
 - name: network.http.referer.spoofSource
-  type: bool
+  type: RelaxedAtomicBool
   value: false
   mirror: always
 
 # Check whether we need to hide referrer when leaving a .onion domain.
 # false=allow onion referer, true=hide onion referer (use empty referer).
 - name: network.http.referer.hideOnionSource
-  type: bool
+  type: RelaxedAtomicBool
   value: true
   mirror: always
 
@@ -15202,7 +15202,7 @@
 # Prefs allowing granular control of referers.
 # 0=don't send any, 1=send only on clicks, 2=send on image requests as well
 - name: network.http.sendRefererHeader
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 2
   mirror: always
   do_not_use_directly: true
@@ -15216,27 +15216,27 @@
 # The maximum allowed length for a referrer header - 4096 default.
 # 0 means no limit.
 - name: network.http.referer.referrerLengthLimit
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 4096
   mirror: always
 
 #  0=always send, 1=send iff base domains match, 2=send iff hosts match.
 - name: network.http.referer.XOriginPolicy
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 0
   mirror: always
   do_not_use_directly: true
 
 # 0=full URI, 1=scheme+host+port+path, 2=scheme+host+port.
 - name: network.http.referer.trimmingPolicy
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 0
   mirror: always
   do_not_use_directly: true
 
 # 0=full URI, 1=scheme+host+port+path, 2=scheme+host+port.
 - name: network.http.referer.XOriginTrimmingPolicy
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 0
   mirror: always
   do_not_use_directly: true
@@ -15245,7 +15245,7 @@
 # 0=no-referrer, 1=same-origin, 2=strict-origin-when-cross-origin,
 # 3=no-referrer-when-downgrade.
 - name: network.http.referer.defaultPolicy
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 2
   mirror: always
 
@@ -15256,7 +15256,7 @@
 # 3=no-referrer-when-downgrade.
 # Trim referrers from trackers to origins by default.
 - name: network.http.referer.defaultPolicy.trackers
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 2
   mirror: always
 
@@ -15265,7 +15265,7 @@
 # 0=no-referrer, 1=same-origin, 2=strict-origin-when-cross-origin,
 # 3=no-referrer-when-downgrade.
 - name: network.http.referer.defaultPolicy.pbmode
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 2
   mirror: always
 
@@ -15307,7 +15307,7 @@
 # No need to change this pref for trimming referrers from trackers since in
 # private windows we already trim all referrers to origin only.
 - name: network.http.referer.defaultPolicy.trackers.pbmode
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 2
   mirror: always
 
@@ -18487,7 +18487,7 @@
 
 # Send "do not track" HTTP header, disabled by default.
 - name: privacy.donottrackheader.enabled
-  type: bool
+  type: RelaxedAtomicBool
   value: false
   mirror: always
 

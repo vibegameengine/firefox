@@ -129,7 +129,7 @@ GENERATED_EVENTS_WEBIDL_FILES = [
     "StyleSheetRemovedEvent.webidl",
 ]
 
-if CONFIG["MOZ_BUILD_APP"] != "mobile/android":
+if CONFIG["MOZ_BUILD_APP"] not in ("mobile/android", "vge/bedrock"):
     WEBIDL_FILES += [
         "UniFFI.webidl",
     ]

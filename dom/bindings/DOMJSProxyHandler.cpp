@@ -144,6 +144,8 @@ JSObject* DOMProxyHandler::EnsureExpandoObject(JSContext* cx,
   CallQueryInterface(native, &cache);
   cache->PreserveWrapper(native);
 
+  vge::jsapi::NoteProxyExpando(obj, expando);
+
   if (expandoAndGeneration) {
     expandoAndGeneration->expando.setObject(*expando);
     return expando;

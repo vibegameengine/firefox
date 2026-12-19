@@ -21,7 +21,7 @@ class RenderBundle final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(RenderBundle)
   GPU_DECL_JS_WRAP(RenderBundle)
 
-  RenderBundle(Device* const aParent, RawId aId,
+  RenderBundle(Device* const aParent, WGPURenderBundleImpl* aHandle,
                CanvasContextArray&& aCanvasContexts,
                nsTArray<RefPtr<ExternalTexture>>&& aExternalTextures);
 

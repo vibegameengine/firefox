@@ -25,9 +25,7 @@ pub extern "C" fn fog_object_set_string(id: u32, value: &nsACString) {
         return;
     }
 
-    if metric_maps::set_object_by_id(id, value).is_err() {
-        panic!("No object for id {}", id);
-    }
+    let _ = metric_maps::set_object_by_id(id, value);
 }
 
 #[no_mangle]

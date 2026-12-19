@@ -85,6 +85,7 @@ class Scriptability {
   // Returns true if scripting is allowed, false otherwise (if no Scriptability
   // exists, then script execution is assumed to be allowed)
   static bool AllowedIfExists(JSObject* aScope);
+  static bool AllowedIfExistsInRealm(JS::Realm* aRealm);
 
  private:
   // Whenever a consumer wishes to prevent script from running on a global,

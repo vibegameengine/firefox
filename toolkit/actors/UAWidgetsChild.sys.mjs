@@ -136,8 +136,21 @@ export class UAWidgetsChild extends JSWindowActorChild {
       sandbox
     );
 
-    let widget = new sandbox[widgetName](shadowRoot, prefs);
-    if (!isSystemPrincipal) {
+    let widget;
+    if (isSystemPrincipal) {
+      widget = new sandbox[widgetName](shadowRoot, prefs);
+    } else {
+      widget = Cu.evalInSandbox(
+        `(function(sr, p) {
+          const w = new this.${widgetName}(sr, p);
+          if (typeof w.onsetup == "function") w.onsetup = w.onsetup.bind(w);
+          if (typeof w.onchange == "function") w.onchange = w.onchange.bind(w);
+          if (typeof w.teardown == "function") w.teardown = w.teardown.bind(w);
+          if (typeof w.onPrefChange == "function") w.onPrefChange = w.onPrefChange.bind(w);
+          return w;
+        })`,
+        sandbox
+      )(shadowRoot, prefs);
       widget = widget.wrappedJSObject;
     }
     if (this.unwrap(widget.shadowRoot) != this.unwrap(shadowRoot)) {

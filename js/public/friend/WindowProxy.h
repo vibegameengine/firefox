@@ -55,6 +55,9 @@ extern JS_PUBLIC_API void SetWindowProxy(JSContext* cx,
                                          JS::Handle<JSObject*> global,
                                          JS::Handle<JSObject*> windowProxy);
 
+extern JS_PUBLIC_API void SetNextGlobalWindowProxy(
+    JSContext* cx, JS::Handle<JSObject*> windowProxy);
+
 namespace detail {
 
 extern JS_PUBLIC_API bool IsWindowSlow(JSObject* obj);

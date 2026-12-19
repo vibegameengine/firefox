@@ -25,32 +25,69 @@
 #include "js/experimental/CompileScript.h"
 #include "js/experimental/JSStencil.h"
 #include "js/experimental/SourceHook.h"
+#include "mozilla/Latin1.h"
 #include "mozilla/Utf8.h"
 
 namespace vge::jsapi {
 
+struct SourcePayload;
+struct StreamedHolder;
+
 class SharedSource {
  public:
-  SharedSource& operator=(std::u16string aText) {
-    mText = std::make_shared<const std::u16string>(std::move(aText));
-    return *this;
+  SharedSource() = default;
+  static SharedSource FromUtf8(const char* aUtf8, size_t aLength);
+  static SharedSource FromUtf16(const char16_t* aChars, size_t aLength);
+  static SharedSource FromLatin1(std::string&& aLatin1);
+  static SharedSource FromSourceText(
+      JS::SourceText<mozilla::Utf8Unit>& aSrcBuf) {
+    return FromUtf8(aSrcBuf.get(), aSrcBuf.length());
   }
-  const char16_t* data() const { return text().data(); }
-  size_t size() const { return text().size(); }
-  bool empty() const { return text().empty(); }
-  size_t capacity() const { return text().capacity(); }
-  operator const std::u16string&() const { return text(); }
-  const std::shared_ptr<const std::u16string>& shared() const { return mText; }
+  static SharedSource FromSourceText(JS::SourceText<char16_t>& aSrcBuf) {
+    return FromUtf16(aSrcBuf.get(), aSrcBuf.length());
+  }
+  SharedSource& operator=(std::u16string aText);
+
+  size_t size() const;
+  bool empty() const;
+  bool isOneByte() const;
+  size_t residentBytes() const;
+  std::shared_ptr<const std::string> pinOneByte() const;
+  std::shared_ptr<const std::u16string> pinTwoByte() const;
+  bool readSliceOneByte(size_t aOffset, size_t aCount, char* aOut) const;
+  bool readSliceTwoByte(size_t aOffset, size_t aCount, char16_t* aOut) const;
+  std::u16string copyUtf16() const;
+  std::string toUtf8() const;
+  const std::shared_ptr<SourcePayload>& payload() const { return mPayload; }
 
  private:
-  const std::u16string& text() const {
-    static const std::u16string kEmpty;
-    return mText ? *mText : kEmpty;
-  }
-  std::shared_ptr<const std::u16string> mText;
+  explicit SharedSource(std::shared_ptr<SourcePayload> aPayload)
+      : mPayload(std::move(aPayload)) {}
+
+  std::shared_ptr<SourcePayload> mPayload;
 };
 
+struct SourceTelemetry {
+  uint64_t helperIsolatesCreated = 0;
+  uint64_t streamedCompiles = 0;
+  uint64_t coldCompressions = 0;
+  uint64_t pageDecompressions = 0;
+  int64_t rawBytes = 0;
+  int64_t compressedBytes = 0;
+};
+
+SourceTelemetry GetSourceTelemetry();
+void NoteHelperIsolateCreated();
+void NoteStreamedCompile();
+
+extern std::atomic<int64_t> gLiveScriptData;
+
 struct ScriptData {
+  ScriptData() { gLiveScriptData++; }
+  ~ScriptData() { gLiveScriptData--; }
+  ScriptData(const ScriptData&) = delete;
+  ScriptData& operator=(const ScriptData&) = delete;
+
   JS::Realm* realm = nullptr;
   std::string filename;
   std::string introducerFilename;
@@ -72,8 +109,12 @@ struct ScriptData {
   v8::Global<v8::Value> privateKeep;
   JSObject* module = nullptr;
   int v8ScriptId = 0;
+  std::vector<int> v8ScriptIds;
   uint32_t referrerId = 0;
   JSScript* cell = nullptr;
+  uint32_t liveV8Scripts = 0;
+  uint32_t holders = 0;
+  bool releasing = false;
 };
 
 struct ScriptCell {
@@ -123,15 +164,45 @@ ScriptsRuntime& RuntimeState(JSRuntime* aRuntime);
 ScriptsContext& ContextState(JSContext* aCx);
 void EnsureIsolateSetup(JSContext* aCx);
 
-void Bury(std::function<void()> aDeleter);
+bool Bury(std::function<void()> aDeleter);
+bool Bury(uint64_t aOwner, std::function<void()> aDeleter);
 void DrainGraveyard();
+void ForgetGraveyard(uint64_t aOwner);
+
+void RetainScriptPrivate(JSContext* aCx, const JS::Value& aValue);
+void ReleaseScriptPrivate(JSContext* aCx, const JS::Value& aValue);
 
 JSScript* NewScriptCell(JSContext* aCx, ScriptData* aData);
 ScriptData* ScriptDataOf(const JSScript* aScript);
-ScriptData* ScriptDataByV8Id(int aScriptId);
+void FreeDeadScriptCell(StringCell* aCell);
+void HoldScriptData(ScriptData* aData);
+void DropScriptData(ScriptData* aData);
+void MaybeReleaseScriptData(ScriptData* aData);
+void ForgetThreadScriptData();
+
+struct ScriptDataCensus {
+  size_t total = 0;
+  size_t withCell = 0;
+  size_t withLiveV8 = 0;
+  size_t held = 0;
+  size_t releasing = 0;
+  size_t links = 0;
+  size_t withoutRealm = 0;
+  size_t retired = 0;
+  size_t maxPerId = 0;
+  size_t realmsOfMaxId = 0;
+  size_t maxPerIdAndRealm = 0;
+};
+ScriptDataCensus CountThreadScriptData();
+void SetScriptDataPrivate(JSContext* aCx, ScriptData* aData,
+                          const JS::Value& aValue);
+ScriptData* ScriptDataByV8Id(int aScriptId, JS::Realm* aRealm = nullptr);
 void RegisterV8ScriptId(ScriptData* aData, int aScriptId);
+void SetScriptDataRealm(ScriptData* aData, JS::Realm* aRealm);
 uint32_t NewReferrerId(ScriptData* aData);
-ScriptData* ScriptDataByReferrerId(uint32_t aId);
+ScriptData* ScriptDataForImport(JS::Realm* aRealm, v8::Local<v8::Data> aOptions);
+void LinkCompiledScript(v8::Isolate* aIsolate, ScriptData* aData,
+                        v8::Local<v8::Data> aOptions);
 JSScript* ScriptForFunction(JSContext* aCx, v8::Local<v8::Function> aFunction);
 
 v8::Local<v8::String> V8String(v8::Isolate* aIsolate, const char* aUtf8);
@@ -146,6 +217,7 @@ std::u16string Utf16FromUtf8(const char* aUtf8, size_t aLength);
 std::string Utf8FromUtf16(const char16_t* aChars, size_t aLength);
 JSString* NewJSStringUtf8(JSContext* aCx, const char* aUtf8);
 JSString* NewJSStringUtf16(JSContext* aCx, const std::u16string& aText);
+JSString* NewJSStringFromSource(JSContext* aCx, const SharedSource& aSource);
 
 void FillScriptData(JSContext* aCx, ScriptData* aData,
                     const JS::ReadOnlyCompileOptions& aOptions);
@@ -153,6 +225,10 @@ v8::ScriptOrigin OriginFor(v8::Isolate* aIsolate, const ScriptData* aData,
                            bool aIsModule);
 bool ValidateFilename(JSContext* aCx, const char* aFilename,
                       bool aSkipValidation);
+JSScript* CompileScriptSource(JSContext* aCx,
+                              const JS::ReadOnlyCompileOptions& aOptions,
+                              SharedSource&& aSource,
+                              v8::ScriptCompiler::CachedData* aCache);
 JSScript* CompileScriptText(JSContext* aCx,
                             const JS::ReadOnlyCompileOptions& aOptions,
                             std::u16string&& aSource,
@@ -205,8 +281,9 @@ JSObject* NewModuleObjectFor(JSContext* aCx, v8::Local<v8::Module> aModule,
                              ScriptData* aScript);
 void InstallModuleCallbacks(v8::Isolate* aIsolate);
 void InstallWasmStreaming(JSContext* aCx);
-void RunOnHelperIsolate(
+bool RunOnHelperIsolate(
     const std::function<void(v8::Isolate*, v8::Local<v8::Context>)>& aWork);
+void DisposeHelperIsolates();
 JSObject* NewWasmSourcePhaseModule(JSContext* aCx, JS::HandleObject aWasm);
 
 }
@@ -229,9 +306,14 @@ struct js::frontend::InitialStencilAndDelazifications {
   bool noScriptRval = false;
   bool hideFromDebugger = false;
   std::vector<uint8_t> codeCache;
-  v8::Isolate* ownerIsolate = nullptr;
+  uint64_t ownerRuntime = 0;
+  std::shared_ptr<vge::jsapi::StreamedHolder> streamed;
   vge::jsapi::ScriptData* mainData = nullptr;
+  v8::Global<v8::UnboundScript> cachedUnbound;
+  v8::Global<v8::UnboundModuleScript> cachedModuleScript;
   v8::Global<v8::Module> firstModule;
+
+  ~InitialStencilAndDelazifications();
 };
 
 struct js::frontend::PreallocatedCompilationGCOutput {

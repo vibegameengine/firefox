@@ -6,8 +6,12 @@
 
 #include <memory>
 
+#include "Device.h"
 #include "LayerUserData.h"
+#include "Texture.h"
 #include "Utility.h"
+#include "dawn/webgpu.h"
+#include "vge/webgpu/VgeDawnEnums.h"
 #include "gfxUtils.h"
 #include "ipc/WebGPUChild.h"
 #include "mozilla/ProfilerMarkers.h"
@@ -128,14 +132,11 @@ void CanvasContext::Configure(const dom::GPUCanvasConfiguration& aConfig,
   mRemoteTextureOwnerId = Some(layers::RemoteTextureOwnerId::GetNext());
   mUseSharedTextureInSwapChain =
       aConfig.mDevice->mSupportSharedTextureInSwapChain;
-  if (mUseSharedTextureInSwapChain) {
-    bool client_can_use = wgpu_client_use_shared_texture_in_swapChain(
-        ConvertTextureFormat(aConfig.mFormat));
-    if (!client_can_use) {
-      gfxCriticalNote << "WebGPU: disabling SharedTexture swapchain: \n"
-                         "canvas configuration format not supported";
-      mUseSharedTextureInSwapChain = false;
-    }
+  if (mUseSharedTextureInSwapChain &&
+      aConfig.mFormat != dom::GPUTextureFormat::Bgra8unorm) {
+    gfxCriticalNote << "WebGPU: disabling SharedTexture swapchain: \n"
+                       "canvas configuration format not supported";
+    mUseSharedTextureInSwapChain = false;
   }
   if (!gfx::gfxVars::AllowWebGPUPresentWithoutReadback()) {
     gfxCriticalNote
@@ -162,21 +163,68 @@ void CanvasContext::Configure(const dom::GPUCanvasConfiguration& aConfig,
   }
 #endif
 
-  mCurrentTexture = aConfig.mDevice->InitSwapChain(
-      mConfiguration.get(), mRemoteTextureOwnerId.ref(),
-      mUseSharedTextureInSwapChain, mGfxFormat, mCanvasSize);
+  const auto bufferStride =
+      CheckedInt<uint32_t>(mCanvasSize.width) * gfx::BytesPerPixel(mGfxFormat);
+  if (!bufferStride.isValid()) {
+    Unconfigure();
+    return;
+  }
+
+  mChild = aConfig.mDevice->GetChild();
+  WGPUDevice device = aConfig.mDevice->GetHandle<WGPUDevice>();
+
+  SwapChainDescriptor desc;
+  desc.mDevice = mChild->DeviceHandle(device);
+  desc.mSize = mCanvasSize;
+  desc.mSurfaceFormat = mGfxFormat;
+  desc.mTextureFormat = vge::webgpu::ToDawn(aConfig.mFormat);
+  desc.mUsage = aConfig.mUsage | dom::GPUTextureUsage_Binding::COPY_SRC;
+  for (const auto format : aConfig.mViewFormats) {
+    desc.mViewFormats.AppendElement(vge::webgpu::ToDawn(format));
+  }
+  desc.mUseSharedTexture = mUseSharedTextureInSwapChain;
+
+  mChild->DawnFlush();
+  if (!mChild->SendSwapChainCreate(*mRemoteTextureOwnerId, desc)) {
+    Unconfigure();
+    return;
+  }
+
+  mCurrentTexture = NewFrameTexture();
   if (!mCurrentTexture) {
     Unconfigure();
     return;
   }
 
-  mCurrentTexture->mTargetContext = this;
-  mChild = aConfig.mDevice->GetChild();
   if (mCanvasElement) {
     mWaitingCanvasRendererInitialized = true;
   }
 
   ForceNewFrame();
+}
+
+RefPtr<Texture> CanvasContext::NewFrameTexture() {
+  const dom::GPUTextureDescriptor domDesc =
+      Device::SwapChainTextureDescriptor(*mConfiguration, mCanvasSize);
+  ConvertTextureDescriptor desc(domDesc);
+  WGPUDevice device = mConfiguration->mDevice->GetHandle<WGPUDevice>();
+
+  WireHandle handle;
+  WGPUTexture texture = mChild->ReserveTexture(device, *desc.Get(), &handle);
+  if (!texture) {
+    return nullptr;
+  }
+  mChild->DawnFlush();
+  if (!mChild->SendSwapChainTexture(*mRemoteTextureOwnerId, handle)) {
+    wgpuTextureRelease(texture);
+    return nullptr;
+  }
+
+  RefPtr<Texture> result =
+      new Texture(mConfiguration->mDevice, texture, domDesc);
+  result->mTargetContext = this;
+  mCurrentTextureHandle = handle;
+  return result;
 }
 
 void CanvasContext::Unconfigure() {
@@ -190,8 +238,8 @@ void CanvasContext::Unconfigure() {
     }
     auto txn_type = layers::ToRemoteTextureTxnType(mFwdTransactionTracker);
     auto txn_id = layers::ToRemoteTextureTxnId(mFwdTransactionTracker);
-    ffi::wgpu_client_swap_chain_drop(
-        mChild->GetClient(), mRemoteTextureOwnerId->mId, txn_type, txn_id);
+    mChild->DawnFlush();
+    mChild->SendSwapChainDrop(*mRemoteTextureOwnerId, txn_type, txn_id);
   }
   mRemoteTextureOwnerId = Nothing();
   mFwdTransactionTracker = nullptr;
@@ -236,10 +284,12 @@ RefPtr<Texture> CanvasContext::GetCurrentTexture(ErrorResult& aRv) {
 
   if (mNewTextureRequested) {
     mNewTextureRequested = false;
-
-    mCurrentTexture = mConfiguration->mDevice->CreateTextureForSwapChain(
-        mConfiguration.get(), mCanvasSize, mRemoteTextureOwnerId.ref());
-    mCurrentTexture->mTargetContext = this;
+    RefPtr<Texture> texture = NewFrameTexture();
+    if (!texture) {
+      aRv.ThrowInvalidStateError("Canvas texture could not be created");
+      return nullptr;
+    }
+    mCurrentTexture = std::move(texture);
   }
   return mCurrentTexture;
 }
@@ -250,10 +300,6 @@ void CanvasContext::MaybeQueueSwapChainPresent() {
   }
 
   MOZ_ASSERT(mCurrentTexture);
-
-  if (mCurrentTexture) {
-    mChild->NotifyWaitForSubmit(mCurrentTexture->GetId());
-  }
 
   if (mPendingSwapChainPresent) {
     return;
@@ -283,15 +329,13 @@ Maybe<layers::SurfaceDescriptor> CanvasContext::SwapChainPresent() {
   }
 
   mLastRemoteTextureId = Some(layers::RemoteTextureId::GetNext());
-  mChild->SwapChainPresent(mCurrentTexture->GetId(), *mLastRemoteTextureId,
-                           *mRemoteTextureOwnerId);
-  if (mUseSharedTextureInSwapChain) {
-    mCurrentTexture->Destroy();
-    mNewTextureRequested = true;
-  }
+  mChild->DawnFlush();
+  mChild->SendSwapChainPresent(*mRemoteTextureOwnerId, mCurrentTextureHandle,
+                               *mLastRemoteTextureId);
+  mCurrentTexture->Destroy();
+  mNewTextureRequested = true;
 
   PROFILER_MARKER_UNTYPED("WebGPU: SwapChainPresent", GRAPHICS_WebGPU);
-  mChild->FlushQueuedMessages();
 
   return Some(layers::SurfaceDescriptorRemoteTexture(*mLastRemoteTextureId,
                                                      *mRemoteTextureOwnerId));
@@ -426,23 +470,10 @@ already_AddRefed<gfx::SourceSurface> CanvasContext::GetSurfaceSnapshot(
 
   MOZ_ASSERT(mRemoteTextureOwnerId.isSome());
 
-  // The parent side needs to create a command encoder which will be submitted
-  // and dropped right away so we create and release an encoder ID here.
-  RawId commandEncoderId =
-      ffi::wgpu_client_make_command_encoder_id(mChild->GetClient());
-  RawId commandBufferId =
-      ffi::wgpu_client_make_command_buffer_id(mChild->GetClient());
-  // `GetSnapshot` is a synchronous API, but WebGPU requires that reading the
-  // canvas reflect all submitted operations, so we need to flush any messages
-  // that we have buffered above the IPC layer.
-  mChild->FlushQueuedMessages();
+  mChild->DawnFlush();
   RefPtr<gfx::DataSourceSurface> snapshot = cm->GetSnapshot(
-      cm->Id(), mChild->Id(), mRemoteTextureOwnerId, Some(commandEncoderId),
-      Some(commandBufferId), snapshotFormat, /* aPremultiply */ false,
-      /* aYFlip */ false);
-  ffi::wgpu_client_free_command_encoder_id(mChild->GetClient(),
-                                           commandEncoderId);
-  ffi::wgpu_client_free_command_buffer_id(mChild->GetClient(), commandBufferId);
+      cm->Id(), mChild->Id(), mRemoteTextureOwnerId, Nothing(), Nothing(),
+      snapshotFormat, /* aPremultiply */ false, /* aYFlip */ false);
   if (!snapshot) {
     return nullptr;
   }

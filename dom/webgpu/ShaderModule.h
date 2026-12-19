@@ -21,7 +21,7 @@ class ShaderModule final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(ShaderModule)
   GPU_DECL_JS_WRAP(ShaderModule)
 
-  ShaderModule(Device* const aParent, RawId aId,
+  ShaderModule(Device* const aParent, WGPUShaderModuleImpl* aHandle,
                const RefPtr<dom::Promise>& aCompilationInfo);
   already_AddRefed<dom::Promise> GetCompilationInfo(ErrorResult& aRv);
 

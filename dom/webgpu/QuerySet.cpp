@@ -4,6 +4,8 @@
 
 #include "QuerySet.h"
 
+#include "Device.h"
+#include "dawn/webgpu.h"
 #include "mozilla/dom/WebGPUBinding.h"
 
 namespace mozilla::webgpu {
@@ -12,17 +14,16 @@ GPU_IMPL_CYCLE_COLLECTION(QuerySet, mParent)
 GPU_IMPL_JS_WRAP(QuerySet)
 
 QuerySet::QuerySet(Device* const aParent,
-                   const dom::GPUQuerySetDescriptor& aDesc, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId, ffi::wgpu_client_drop_query_set),
+                   const dom::GPUQuerySetDescriptor& aDesc,
+                   WGPUQuerySet aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuQuerySetRelease),
       ChildOf(aParent),
       mType(aDesc.mType),
       mCount(aDesc.mCount) {}
 
 QuerySet::~QuerySet() = default;
 
-void QuerySet::Destroy() {
-  // TODO: <https://bugzilla.mozilla.org/show_bug.cgi?id=1929168>
-}
+void QuerySet::Destroy() { wgpuQuerySetDestroy(GetHandle<WGPUQuerySet>()); }
 
 dom::GPUQueryType QuerySet::Type() const { return mType; }
 

@@ -7,6 +7,7 @@
 #include "WindowRenderer.h"
 #include "mozilla/BasicEvents.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/Services.h"
 #include "mozilla/StartupTimeline.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/dom/BrowserParent.h"
@@ -15,7 +16,9 @@
 #include "nsContentUtils.h"  // for nsAutoScriptBlocker
 #include "nsDeviceContext.h"
 #include "nsDocShell.h"
+#include "nsGlobalWindowOuter.h"
 #include "nsIFrame.h"
+#include "nsIObserverService.h"
 #include "nsIWidget.h"
 #include "nsIWidgetListener.h"
 #include "nsLayoutUtils.h"
@@ -237,6 +240,24 @@ void PresShellWidgetListener::DidCompositeWindow(
 
   mozilla::StartupTimeline::RecordOnce(mozilla::StartupTimeline::FIRST_PAINT2,
                                        aCompositeEnd);
+
+  if (mHasComposited || !context->HadNonBlankPaint()) {
+    return;
+  }
+  if (!mNonBlankTransaction.IsValid()) {
+    mNonBlankTransaction = context->RefreshDriver()->LastTransactionId();
+  }
+  if (aTransactionId < mNonBlankTransaction) {
+    return;
+  }
+  mHasComposited = true;
+  nsPIDOMWindowOuter* win = presShell->GetDocument()->GetWindow();
+  if (!win || !nsGlobalWindowOuter::Cast(win)->IsChromeWindow()) {
+    return;
+  }
+  if (nsCOMPtr<nsIObserverService> obsvc = services::GetObserverService()) {
+    obsvc->NotifyObservers(win, "widget-first-composite", nullptr);
+  }
 }
 
 nsEventStatus PresShellWidgetListener::HandleEvent(WidgetGUIEvent* aEvent) {

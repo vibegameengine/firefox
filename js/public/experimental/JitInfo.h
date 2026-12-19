@@ -16,6 +16,7 @@
 #include "js/Value.h"       // JS::Value, JSValueType
 
 namespace v8 {
+class CFunction;
 class Value;
 template <typename T>
 class FunctionCallbackInfo;
@@ -314,11 +315,12 @@ class JSJitInfo {
   uint32_t slotIndex : SlotIndexBits;
 
   void (*vgeDirect)(const v8::FunctionCallbackInfo<v8::Value>&);
+  const v8::CFunction* (*vgeFast)();
 
   static constexpr size_t maxSlotIndex = (1 << SlotIndexBits) - 1;
 };
 
-static_assert(sizeof(JSJitInfo) == (2 * sizeof(void*) + 2 * sizeof(uint32_t)),
+static_assert(sizeof(JSJitInfo) == (3 * sizeof(void*) + 2 * sizeof(uint32_t)),
               "There are several thousand instances of JSJitInfo stored in "
               "a binary. Please don't increase its space requirements without "
               "verifying that there is no other way forward (better packing, "

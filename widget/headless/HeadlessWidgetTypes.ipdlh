@@ -12,6 +12,7 @@ namespace widget {
 struct HeadlessCompositorWidgetInitData
 {
   LayoutDeviceIntSize InitialClientSize;
+  bool TextureTarget;
 };
 
 } // namespace widget

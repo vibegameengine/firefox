@@ -25,7 +25,10 @@ void BindCellHandle(JSContext* aCx, CellTail* aTail, v8::Local<v8::Value> aValue
   aTail->handle.SetWrapperClassId(kCellHandleClassId);
   if (!aStrong) {
     MakeCellWeak(aTail);
-    aCx->runtime->youngTails.insert(aTail);
+    if (aTail->youngIndex == 0) {
+      aTail->youngIndex = uint32_t(aCx->runtime->youngTails.size()) + 1;
+      aCx->runtime->youngTails.push_back(aTail);
+    }
   }
 }
 
@@ -53,13 +56,17 @@ StringCell* FillString(JSContext* aCx, v8::Local<v8::String> aString,
   uint32_t length = aString->Length();
   uintptr_t flags = JS::shadow::String::LINEAR_BIT;
   if (aString->IsOneByte()) {
-    auto* chars = static_cast<uint8_t*>(malloc(length + 1));
+    const size_t allocBytes = size_t(length) + 1;
+    auto* chars = static_cast<uint8_t*>(malloc(allocBytes));
+    MOZ_RELEASE_ASSERT(chars);
     aString->WriteOneByteV2(aCx->isolate, 0, uint32_t(length), chars);
     chars[length] = 0;
     cell->chars = chars;
     flags |= JS::shadow::String::LATIN1_CHARS_BIT;
   } else {
-    auto* chars = static_cast<uint16_t*>(malloc((length + 1) * 2));
+    const size_t allocBytes = (size_t(length) + 1) * sizeof(uint16_t);
+    auto* chars = static_cast<uint16_t*>(malloc(allocBytes));
+    MOZ_RELEASE_ASSERT(chars);
     aString->WriteV2(aCx->isolate, 0, uint32_t(length), chars);
     chars[length] = 0;
     cell->chars = chars;
@@ -71,21 +78,6 @@ StringCell* FillString(JSContext* aCx, v8::Local<v8::String> aString,
   cell->tail.kind = CellKind::String;
   cell->tail.isAtom = aAtom;
   return cell;
-}
-
-std::u16string Content(StringCell* aCell) {
-  std::u16string out;
-  uint32_t length = aCell->length();
-  out.resize(length);
-  if (aCell->latin1()) {
-    auto* chars = static_cast<const uint8_t*>(aCell->chars);
-    for (uint32_t i = 0; i < length; i++) {
-      out[i] = chars[i];
-    }
-  } else {
-    memcpy(out.data(), aCell->chars, length * 2);
-  }
-  return out;
 }
 
 v8::Local<v8::Context> ContextForObject(JSContext* aCx,
@@ -108,52 +100,192 @@ v8::Local<v8::Context> ContextForObject(JSContext* aCx,
 
 }
 
-ObjectCell* NewObjectCell(JSContext* aCx, Shape* aShape,
-                          v8::Local<v8::Object> aObject, bool aAnchored) {
-  ObjectCell* cell = static_cast<ObjectCell*>(AllocCell(sizeof(ObjectCell)));
+namespace {
+
+ObjectCell* NewCompactReflectorCell(JSContext* aCx, Shape* aShape,
+                                    v8::Local<v8::Object> aObject) {
+  MOZ_RELEASE_ASSERT(aObject->IsApiWrapper());
+  Anchor* anchor = cppgc::MakeGarbageCollected<Anchor>(
+      aCx->isolate->GetCppHeap()->GetAllocationHandle(),
+      cppgc::AdditionalBytes(sizeof(JS::Value) * aShape->reservedSlots),
+      nullptr);
+  MOZ_RELEASE_ASSERT(reinterpret_cast<uint8_t*>(anchor->Slots()) ==
+                     reinterpret_cast<uint8_t*>(anchor) + sizeof(Anchor));
+  JS::Value* slots = anchor->Slots();
+  for (size_t i = 0; i < aShape->reservedSlots; i++) {
+    slots[i] = JS::UndefinedValue();
+  }
+  ObjectCell* cell = AllocCompactCell(aShape->cellBytes);
   cell->shape = aShape;
-  cell->tail.kind = CellKind::Object;
+  cell->words[0] = reinterpret_cast<uintptr_t>(slots);
   if (aShape->base.realm) {
     aShape->base.realm->liveCells++;
   }
-  aCx->runtime->objectCells.insert(cell);
+  anchor->SetCell(cell);
+  anchor->SetReflectorShape(aShape);
+  RegisterAnchor(aCx->runtime, anchor);
+  v8::Object::Wrap(aCx->isolate, aObject, anchor, kAnchorTag);
+  anchor->SetWrapper(aCx->isolate, aObject);
+  return cell;
+}
+
+ObjectCell* NewCompactProxyCell(JSContext* aCx, Shape* aShape,
+                                v8::Local<v8::Object> aObject) {
+  MOZ_RELEASE_ASSERT(aObject->IsApiWrapper());
+  Anchor* anchor = cppgc::MakeGarbageCollected<Anchor>(
+      aCx->isolate->GetCppHeap()->GetAllocationHandle(), nullptr);
+  ObjectCell* cell = AllocCompactCell(aShape->cellBytes);
+  cell->shape = aShape;
+  cell->proxyData()->handler = nullptr;
+  cell->proxyData()->expando = nullptr;
+  cell->proxyData()->values()->init(aShape->reservedSlots);
+  cell->words[aShape->anchorWord] = reinterpret_cast<uintptr_t>(anchor);
+  if (aShape->base.realm) {
+    aShape->base.realm->liveCells++;
+  }
+  anchor->SetCell(cell);
+  RegisterAnchor(aCx->runtime, anchor);
+  v8::Object::Wrap(aCx->isolate, aObject, anchor, kAnchorTag);
+  anchor->SetWrapper(aCx->isolate, aObject);
+  return cell;
+}
+
+}
+
+ObjectCell* NewObjectCell(JSContext* aCx, Shape* aShape,
+                          v8::Local<v8::Object> aObject, bool aAnchored) {
+  if (aShape->anchorSlots) {
+    MOZ_RELEASE_ASSERT(aAnchored);
+    return NewCompactReflectorCell(aCx, aShape, aObject);
+  }
+  if (aShape->compactProxy) {
+    MOZ_RELEASE_ASSERT(aAnchored);
+    return NewCompactProxyCell(aCx, aShape, aObject);
+  }
+  ObjectCell* cell = static_cast<ObjectCell*>(AllocObjectCell(aShape->cellBytes));
+  cell->shape = aShape;
+  cell->tail().kind = CellKind::Object;
+  if (aShape->base.realm) {
+    aShape->base.realm->liveCells++;
+  }
+  cell->tail().liveIndex = uint32_t(aCx->runtime->objectCells.size());
+  aCx->runtime->objectCells.push_back(cell);
+  Anchor* anchor = nullptr;
+  if (aAnchored) {
+    anchor = cppgc::MakeGarbageCollected<Anchor>(
+        aCx->isolate->GetCppHeap()->GetAllocationHandle(), cell);
+  }
   if (aShape->isProxy) {
     cell->proxyData()->handler = nullptr;
     cell->proxyData()->expando = nullptr;
     cell->proxyData()->values()->init(aShape->reservedSlots);
   } else {
     JS::Value* slots = cell->fixedSlots();
-    for (size_t i = 0; i < kFixedSlots; i++) {
+    for (size_t i = 0; i < aShape->fixedSlots; i++) {
       slots[i] = JS::UndefinedValue();
     }
-    if (aShape->reservedSlots > kFixedSlots) {
-      size_t extra = aShape->reservedSlots - kFixedSlots;
-      JS::Value* dynamic = new JS::Value[extra];
-      for (size_t i = 0; i < extra; i++) {
-        dynamic[i] = JS::UndefinedValue();
+    if (aShape->reservedSlots > aShape->fixedSlots) {
+      slots = new JS::Value[aShape->reservedSlots];
+      for (size_t i = 0; i < aShape->reservedSlots; i++) {
+        slots[i] = JS::UndefinedValue();
       }
-      cell->words[0] = reinterpret_cast<uintptr_t>(dynamic);
     }
+    cell->words[0] = reinterpret_cast<uintptr_t>(slots);
   }
-  v8::Local<v8::Context> ctx = ContextForObject(aCx, aObject);
-  aObject->SetPrivate(ctx, CellKey(aCx), v8::External::New(aCx->isolate, cell, v8::kExternalPointerTypeTagDefault))
-      .Check();
-  if (aAnchored) {
-    Anchor* anchor = cppgc::MakeGarbageCollected<Anchor>(
-        aCx->isolate->GetCppHeap()->GetAllocationHandle(), cell);
-    cell->tail.anchor = anchor;
+  const bool global = aShape->base.clasp &&
+                      (aShape->base.clasp->flags & JSCLASS_IS_GLOBAL);
+  if (!aAnchored || global || aShape->isProxy) {
+    v8::Local<v8::Context> ctx = ContextForObject(aCx, aObject);
+    aObject->SetPrivate(ctx, CellKey(aCx), v8::External::New(aCx->isolate, cell, kObjectCellExtTag))
+        .Check();
+  }
+  if (anchor) {
+    cell->tail().anchor = anchor;
     RegisterAnchor(aCx->runtime, anchor);
     v8::Object::Wrap(aCx->isolate, aObject, anchor, kAnchorTag);
     anchor->SetWrapper(aCx->isolate, aObject);
     return cell;
   }
-  BindCellHandle(aCx, &cell->tail, aObject, false);
+  BindCellHandle(aCx, &cell->tail(), aObject, false);
   return cell;
+}
+
+namespace {
+
+v8::Local<v8::Object> ProxyBackingApiObject(v8::Local<v8::Proxy> aProxy) {
+  v8::Local<v8::Value> target = aProxy->GetTarget();
+  if (!target.IsEmpty() && target->IsObject()) {
+    v8::Local<v8::Object> targetObj = target.As<v8::Object>();
+    if (targetObj->IsApiWrapper()) {
+      return targetObj;
+    }
+  }
+  v8::Local<v8::Value> handler = aProxy->GetHandler();
+  if (!handler.IsEmpty() && handler->IsObject() &&
+      handler.As<v8::Object>()->InternalFieldCount() > 0) {
+    v8::Local<v8::Data> slot = handler.As<v8::Object>()->GetInternalField(0);
+    if (!slot.IsEmpty() && slot->IsValue()) {
+      v8::Local<v8::Value> val = slot.As<v8::Value>();
+      if (val->IsObject() && val.As<v8::Object>()->IsApiWrapper()) {
+        return val.As<v8::Object>();
+      }
+    }
+  }
+  return {};
+}
+
+bool IsProxyTargetOf(v8::Local<v8::Value> aWrapper,
+                     v8::Local<v8::Object> aTarget) {
+  if (aWrapper.IsEmpty() || !aWrapper->IsProxy()) {
+    return false;
+  }
+  v8::Local<v8::Proxy> px = aWrapper.As<v8::Proxy>();
+  if (px->GetTarget() == aTarget) {
+    return true;
+  }
+  v8::Local<v8::Object> backing = ProxyBackingApiObject(px);
+  return !backing.IsEmpty() && backing == aTarget;
+}
+
 }
 
 JSObject* ExistingObjectFromV8(JSContext* aCx, v8::Local<v8::Object> aObject) {
   if (aObject.IsEmpty()) {
     return nullptr;
+  }
+  if (aObject->IsProxy()) {
+    v8::Local<v8::Object> targetObj =
+        ProxyBackingApiObject(aObject.As<v8::Proxy>());
+    if (!targetObj.IsEmpty()) {
+      Anchor* anchor =
+          v8::Object::Unwrap<kAnchorTag, Anchor>(aCx->isolate, targetObj);
+      if (anchor) {
+        if (ObjectCell* cell = anchor->Cell()) {
+          if (ObjectRef(cell).Is(aObject)) {
+            NoteCellDemandOf(cell, "cell-demand-v8-to-cell");
+            return cell->asObject();
+          }
+        }
+      }
+    }
+  }
+  if (aObject->IsApiWrapper()) {
+    Anchor* anchor =
+        v8::Object::Unwrap<kAnchorTag, Anchor>(aCx->isolate, aObject);
+    if (anchor) {
+      if (ObjectCell* cell = anchor->Cell()) {
+        if (ObjectRef(cell).Is(aObject) ||
+            IsProxyTargetOf(ObjectRef(cell).V8(aCx->isolate), aObject)) {
+          NoteCellDemandOf(cell, "cell-demand-v8-to-cell");
+          return cell->asObject();
+        }
+      } else if (anchor->ReflectorShape() && anchor->Wrapper() == aObject) {
+        ObjectCell* cell = EnsureAnchorCell(anchor, "cell-demand-v8-to-cell");
+        if (cell) {
+          return cell->asObject();
+        }
+      }
+    }
   }
   v8::Local<v8::Context> ctx = ContextForObject(aCx, aObject);
   v8::Local<v8::Value> existing;
@@ -172,6 +304,12 @@ JSObject* ObjectFromV8(JSContext* aCx, v8::Local<v8::Object> aObject) {
   if (JSObject* existing = ExistingObjectFromV8(aCx, aObject)) {
     return existing;
   }
+  if (aObject->IsFunction()) {
+    v8::Local<v8::Function> fn = aObject.As<v8::Function>();
+    if (const NativeTemplate* record = NativeTemplateOfFunction(aCx, fn)) {
+      return NativeTemplateCell(aCx, record, fn)->asObject();
+    }
+  }
   JS::Realm* realm = aCx->realm();
   v8::Local<v8::Context> creation;
   if (aObject->GetCreationContext().ToLocal(&creation)) {
@@ -184,8 +322,8 @@ JSObject* ObjectFromV8(JSContext* aCx, v8::Local<v8::Object> aObject) {
   }
   Shape* shape = ShapeFor(ClassForScriptObject(aObject), realm);
   ObjectCell* cell = NewObjectCell(aCx, shape, aObject, false);
-  cell->tail.managed = true;
-  cell->tail.marked = 7;
+  cell->tail().managed = true;
+  cell->tail().marked = 7;
   aCx->runtime->managedObjects.push_back(cell);
   return cell->asObject();
 }
@@ -196,18 +334,22 @@ ObjectCell* CellOfExternal(v8::Local<v8::Object> aObject,
     return nullptr;
   }
   ObjectCell* cell = static_cast<ObjectCell*>(
-      aExternal.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
-  if (!CellHasV8(&cell->tail)) {
+      aExternal.As<v8::External>()->Value(kObjectCellExtTag));
+  if (!cell || !cell->shape || !CellHasV8(&cell->tail())) {
     return nullptr;
   }
-  if (CellIs(&cell->tail, aObject)) {
+  MOZ_RELEASE_ASSERT(!IsCompactCell(cell));
+  if (CellIs(&cell->tail(), aObject) ||
+      (cell->shape->isProxy &&
+       IsProxyTargetOf(CellV8(v8::Isolate::GetCurrent(), &cell->tail()),
+                       aObject))) {
     return cell;
   }
   const JSClass* clasp = cell->shape ? cell->shape->base.clasp : nullptr;
   if (clasp && (clasp->flags & JSCLASS_IS_GLOBAL)) {
     v8::Isolate* isolate = v8::Isolate::GetCurrent();
     v8::Local<v8::Value> inner =
-        v8::InnerGlobalOfProxy(isolate, CellV8(isolate, &cell->tail));
+        v8::InnerGlobalOfProxy(isolate, CellV8(isolate, &cell->tail()));
     if (!inner.IsEmpty() && inner == aObject) {
       return cell;
     }
@@ -216,22 +358,55 @@ ObjectCell* CellOfExternal(v8::Local<v8::Object> aObject,
 }
 
 JSObject* PinCell(JSObject* aObj) {
-  if (aObj) {
-    ObjectCell::from(aObj)->tail.managed = false;
+  if (aObj && !IsCompactCell(ObjectCell::from(aObj))) {
+    ObjectCell::from(aObj)->tail().managed = false;
   }
   return aObj;
 }
 
 void DetachManagedObjectCell(JSContext* aCx, ObjectCell* aCell) {
-  aCell->tail.handle.Reset();
+  aCell->tail().handle.Reset();
 }
 
 v8::Local<v8::Object> ToV8(JSContext* aCx, JSObject* aObj) {
+  if (aObj && ObjectCell::from(aObj)->shape->isProxy &&
+      !IsCompactCell(ObjectCell::from(aObj))) {
+    if (JSObject* target = WebCrossOriginTarget(aObj)) {
+      return OwnV8(aCx, target);
+    }
+  }
+  return OwnV8(aCx, aObj);
+}
+
+v8::Local<v8::Value> OwnV8Value(JSContext* aCx, const JS::Value& aValue) {
+  if (aValue.isObject()) {
+    return OwnV8(aCx, &aValue.toObject());
+  }
+  return ToV8(aCx, aValue);
+}
+
+v8::Local<v8::Object> OwnV8(JSContext* aCx, JSObject* aObj) {
   if (!aObj) {
     return v8::Local<v8::Object>();
   }
   ObjectCell* cell = ObjectCell::from(aObj);
-  return CellV8(aCx->isolate, &cell->tail).As<v8::Object>();
+  if (IsCompactCell(cell)) {
+    return CompactAnchor(cell)->Wrapper().Get(aCx->isolate);
+  }
+  v8::Local<v8::Object> object =
+      CellV8(aCx->isolate, &cell->tail()).As<v8::Object>();
+  if (!(cell->shape->base.clasp->flags & JSCLASS_IS_GLOBAL) ||
+      !IsWindowGlobalClass(cell->shape->base.clasp) || object.IsEmpty() ||
+      !v8::InnerGlobalOfProxy(aCx->isolate, object).IsEmpty()) {
+    return object;
+  }
+  v8::Local<v8::Context> ctx;
+  if (!object->GetCreationContext().ToLocal(&ctx)) {
+    return object;
+  }
+  v8::Local<v8::Object> proxy = ctx->Global();
+  return v8::InnerGlobalOfProxy(aCx->isolate, proxy) == object ? proxy
+                                                               : object;
 }
 
 StringCell* CellOfV8String(v8::Isolate* aIsolate,
@@ -317,6 +492,59 @@ v8::Local<v8::String> NewCopyFromCell(
       .ToLocalChecked();
 }
 
+constexpr uint32_t kMinExternalStringLength = 64;
+
+}
+
+JSString* NewManagedLatin1String(JSContext* aCx, const uint8_t* aChars,
+                                 size_t aLength) {
+  if (aLength > size_t(v8::String::kMaxLength)) {
+    JS_ReportOutOfMemory(aCx);
+    return nullptr;
+  }
+  StringCell* cell = static_cast<StringCell*>(AllocCell(sizeof(StringCell)));
+  ++gLiveStringCells;
+  ++gCreatedStringCells;
+  auto* copy = static_cast<uint8_t*>(malloc(aLength + 1));
+  MOZ_RELEASE_ASSERT(copy);
+  if (aLength) {
+    memcpy(copy, aChars, aLength);
+  }
+  copy[aLength] = 0;
+  cell->chars = copy;
+  uintptr_t flags =
+      JS::shadow::String::LINEAR_BIT | JS::shadow::String::LATIN1_CHARS_BIT;
+  cell->flags = flags | (uintptr_t(uint32_t(aLength)) << 32);
+  cell->tail.kind = CellKind::String;
+  cell->tail.managed = true;
+  cell->tail.marked = 7;
+  aCx->runtime->managedStrings.push_back(cell);
+  return cell->asString();
+}
+
+JSString* NewManagedTwoByteString(JSContext* aCx, const char16_t* aChars,
+                                  size_t aLength) {
+  if (aLength > size_t(v8::String::kMaxLength)) {
+    JS_ReportOutOfMemory(aCx);
+    return nullptr;
+  }
+  StringCell* cell = static_cast<StringCell*>(AllocCell(sizeof(StringCell)));
+  ++gLiveStringCells;
+  ++gCreatedStringCells;
+  auto* copy = static_cast<uint16_t*>(malloc((aLength + 1) * sizeof(uint16_t)));
+  MOZ_RELEASE_ASSERT(copy);
+  if (aLength) {
+    memcpy(copy, aChars, aLength * sizeof(uint16_t));
+  }
+  copy[aLength] = 0;
+  cell->chars = copy;
+  uintptr_t flags = JS::shadow::String::LINEAR_BIT;
+  cell->flags = flags | (uintptr_t(uint32_t(aLength)) << 32);
+  cell->tail.kind = CellKind::String;
+  cell->tail.managed = true;
+  cell->tail.marked = 7;
+  aCx->runtime->managedStrings.push_back(cell);
+  return cell->asString();
 }
 
 JSString* StringFromV8(JSContext* aCx, v8::Local<v8::String> aString) {
@@ -328,7 +556,9 @@ JSString* StringFromV8(JSContext* aCx, v8::Local<v8::String> aString) {
   cell->tail.managed = true;
   cell->tail.marked = 7;
   aCx->runtime->managedStrings.push_back(cell);
-  ExternalizeIntoCell(aCx, aString, cell);
+  if (cell->length() >= kMinExternalStringLength) {
+    ExternalizeIntoCell(aCx, aString, cell);
+  }
   return cell->asString();
 }
 
@@ -451,7 +681,7 @@ v8::Local<v8::String> ToV8(JSContext* aCx, JSString* aStr) {
       return internalized;
     }
     v8::Local<v8::String> s;
-    if (cell->tail.managed && cell->length() > 0) {
+    if (cell->tail.managed && cell->length() >= kMinExternalStringLength) {
       s = NewExternalFromCell(aCx, cell);
     }
     if (s.IsEmpty()) {
@@ -519,11 +749,37 @@ JS::Value ValueFromV8(JSContext* aCx, v8::Local<v8::Value> aValue) {
   if (aValue->IsBigInt()) {
     return JS::BigIntValue(BigIntFromV8(aCx, aValue.As<v8::BigInt>()));
   }
-  return JS::ObjectValue(*ObjectFromV8(aCx, aValue.As<v8::Object>()));
+  JS::RootedObject object(aCx, ObjectFromV8(aCx, aValue.As<v8::Object>()));
+  if (!WrapCrossOriginForCaller(aCx, &object)) {
+    return JS::UndefinedValue();
+  }
+  return JS::ObjectValue(*object);
+}
+
+bool WrapCrossOriginForCaller(JSContext* aCx, JS::MutableHandleObject aObj) {
+  if (!aObj) {
+    return true;
+  }
+  const Shape* shape = ObjectCell::from(aObj.get())->shape;
+  JS::Compartment* here = js::GetContextCompartment(aCx);
+  JS::Realm* realm = shape->base.realm;
+  JS::Compartment* there = realm ? JS::GetCompartmentForRealm(realm) : nullptr;
+  if (!here || !there || here == there) {
+    return true;
+  }
+  return JS_WrapObject(aCx, aObj);
 }
 
 bool ValueFromV8(JSContext* aCx, v8::Local<v8::Value> aValue,
                  JS::MutableHandleValue aResult) {
+  if (!aValue.IsEmpty() && aValue->IsObject()) {
+    JS::RootedObject object(aCx, ObjectFromV8(aCx, aValue.As<v8::Object>()));
+    if (!WrapCrossOriginForCaller(aCx, &object)) {
+      return false;
+    }
+    aResult.setObject(*object);
+    return true;
+  }
   aResult.set(ValueFromV8(aCx, aValue));
   return true;
 }

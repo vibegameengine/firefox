@@ -168,6 +168,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             temp_access_chain: Vec::new(),
             need_bake_expressions: Default::default(),
             function_task_payload_var: Default::default(),
+            clip_distance_second_names: Default::default(),
         }
     }
 
@@ -189,6 +190,7 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
         self.continue_ctx.clear();
         self.need_bake_expressions.clear();
         self.function_task_payload_var.clear();
+        self.clip_distance_second_names.clear();
     }
 
     /// Generates statements to be inserted immediately before and at the very
@@ -692,6 +694,29 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
             }
 
             if is_subgroup_builtin_binding(&m.binding) {
+                continue;
+            }
+            if let Some(count) = clip_distances_count(module, m) {
+                let first = count.min(4);
+                writeln!(
+                    self.out,
+                    "{}{} {} : SV_ClipDistance0;",
+                    back::INDENT,
+                    float_vector_name(first),
+                    m.name
+                )?;
+                if count > 4 {
+                    let second_name = self.namer.call(&format!("{}_1", m.name));
+                    writeln!(
+                        self.out,
+                        "{}{} {} : SV_ClipDistance1;",
+                        back::INDENT,
+                        float_vector_name(count - 4),
+                        second_name
+                    )?;
+                    self.clip_distance_second_names
+                        .insert(struct_name.clone(), second_name);
+                }
                 continue;
             }
             write!(self.out, "{}", back::INDENT)?;
@@ -2304,6 +2329,15 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                                     write!(self.out, ", ")?;
                                 }
                                 let member_name = &self.names[&NameKey::StructMember(ty, m.index)];
+                                if let Some(count) = clip_distances_count(module, m) {
+                                    let source = format!("{variable_name}.{member_name}");
+                                    write_clip_distances_part(&mut self.out, &source, 0, count.min(4))?;
+                                    if count > 4 {
+                                        write!(self.out, ", ")?;
+                                        write_clip_distances_part(&mut self.out, &source, 4, count - 4)?;
+                                    }
+                                    continue;
+                                }
                                 write!(self.out, "{variable_name}.{member_name}")?;
                             }
                             writeln!(self.out, " }};")?;

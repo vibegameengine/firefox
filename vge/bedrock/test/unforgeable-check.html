@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+<head><title>unforgeable</title></head>
+<body>
+<script>
+const results = [];
+const check = (name, fn) => {
+  let outcome;
+  try {
+    outcome = JSON.stringify(fn());
+  } catch (error) {
+    outcome = `throws ${error.name}`;
+  }
+  results.push(`${name} ${outcome}`);
+};
+const describe = (object, key) => {
+  const d = Object.getOwnPropertyDescriptor(object, key);
+  if (!d) return "none";
+  return [typeof d.get, typeof d.set, "value" in d, d.enumerable, d.configurable];
+};
+check("event-own", () => describe(new Event("x"), "isTrusted"));
+check("event-value", () => new Event("x").isTrusted);
+check("event-same-getter", () => {
+  const a = Object.getOwnPropertyDescriptor(new Event("a"), "isTrusted").get;
+  const b = Object.getOwnPropertyDescriptor(new Event("b"), "isTrusted").get;
+  return a === b;
+});
+check("event-delete", () => {
+  const e = new Event("x");
+  return [delete e.isTrusted, "isTrusted" in e];
+});
+check("event-redefine", () => {
+  const e = new Event("x");
+  Object.defineProperty(e, "isTrusted", { value: true });
+  return e.isTrusted;
+});
+check("event-assign", () => {
+  const e = new Event("x");
+  e.isTrusted = true;
+  return e.isTrusted;
+});
+check("custom-event", () => describe(new CustomEvent("x"), "isTrusted"));
+check("event-keys", () => Object.keys(new Event("x")));
+check("event-names", () => Object.getOwnPropertyNames(new Event("x")));
+check("document-location", () => describe(document, "location"));
+check("window-location", () => describe(window, "location"));
+check("window-top", () => describe(window, "top"));
+check("location-own", () => Object.getOwnPropertyNames(location).sort().slice(0, 6));
+check("location-tostring", () => describe(location, "toString"));
+check("dispatch-trusted", () => {
+  let seen;
+  const target = new EventTarget();
+  target.addEventListener("x", (e) => { seen = e.isTrusted; });
+  target.dispatchEvent(new Event("x"));
+  return seen;
+});
+for (const line of results) console.log(`ufcheck ${line}`);
+console.log("ufcheck done");
+</script>
+</body>
+</html>

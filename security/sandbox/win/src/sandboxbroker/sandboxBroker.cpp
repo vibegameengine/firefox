@@ -965,6 +965,8 @@ void AddShaderCachesToPolicy(sandboxing::SizeTrackingConfig* aConfig,
     // Create the shader-cache dir ourselves, so we only need to give read
     // access to it.
     static constexpr auto kShaderCacheDir = u"\\shader-cache"_ns;
+    static constexpr auto kShaderCacheMagmaDir = u"\\shader-cache\\magma"_ns;
+    static constexpr auto kShaderCacheSitesDir = u"\\shader-cache\\sites"_ns;
     static constexpr auto kShaderCacheDirAnyEntry = u"\\shader-cache\\*"_ns;
     nsAutoString rulePath(*sProfileDir);
     rulePath.Append(kShaderCacheDir);
@@ -972,9 +974,17 @@ void AddShaderCachesToPolicy(sandboxing::SizeTrackingConfig* aConfig,
         ::GetLastError() != ERROR_ALREADY_EXISTS) {
       LOG_W("Failed to create shader-cache");
     }
+    nsAutoString magmaPath(*sProfileDir);
+    magmaPath.Append(kShaderCacheMagmaDir);
+    ::CreateDirectoryW(magmaPath.get(), nullptr);
+    nsAutoString sitesPath(*sProfileDir);
+    sitesPath.Append(kShaderCacheSitesDir);
+    ::CreateDirectoryW(sitesPath.get(), nullptr);
 
     AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowReadonly,
                      sProfileDir, kShaderCacheDir);
+    AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowReadonly,
+                     sProfileDir, kShaderCacheSitesDir);
 
     AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowAny, sProfileDir,
                      kShaderCacheDirAnyEntry);
@@ -989,9 +999,17 @@ void AddShaderCachesToPolicy(sandboxing::SizeTrackingConfig* aConfig,
     return;
   }
 
+  if (aSandboxLevel >= 2) {
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppData, u"\\D3DSCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData, u"\\D3DSCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData);
+  }
+
   if (aSandboxLevel >= 2 && vendorID == widget::GfxDriverInfo::GetDeviceVendor(
                                             widget::DeviceVendor::Intel)) {
-    // Add rules to allow Intel's shader cache.
     AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
                             FOLDERID_LocalAppDataLow,
                             u"\\Intel\\ShaderCache\\*"_ns);
@@ -1003,7 +1021,66 @@ void AddShaderCachesToPolicy(sandboxing::SizeTrackingConfig* aConfig,
     AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
                             FOLDERID_LocalAppDataLow);
 
-    // The parent of LocalAppDataLow is cached by AddCachedWindowsDirRule.
+    if (sLocalAppDataLowParentDir) {
+      AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                       sLocalAppDataLowParentDir);
+    }
+  } else if (aSandboxLevel >= 2 &&
+             vendorID == widget::GfxDriverInfo::GetDeviceVendor(
+                             widget::DeviceVendor::NVIDIA)) {
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppData, u"\\NVIDIA\\DXCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData, u"\\NVIDIA\\DXCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppData, u"\\NVIDIA\\GLCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData, u"\\NVIDIA\\GLCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData, u"\\NVIDIA"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppDataLow,
+                            u"\\NVIDIA\\DXCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow, u"\\NVIDIA\\DXCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppDataLow,
+                            u"\\NVIDIA\\PerDriverVersion\\DXCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow,
+                            u"\\NVIDIA\\PerDriverVersion\\DXCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow,
+                            u"\\NVIDIA\\PerDriverVersion"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow, u"\\NVIDIA"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow);
+    if (sLocalAppDataLowParentDir) {
+      AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                       sLocalAppDataLowParentDir);
+    }
+  } else if (aSandboxLevel >= 2 &&
+             vendorID == widget::GfxDriverInfo::GetDeviceVendor(
+                             widget::DeviceVendor::ATI)) {
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppData, u"\\AMD\\DxCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData, u"\\AMD\\DxCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppData, u"\\AMD\\DxcCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData, u"\\AMD\\DxcCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppData, u"\\AMD"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowAny,
+                            FOLDERID_LocalAppDataLow, u"\\AMD\\DxCache\\*"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow, u"\\AMD\\DxCache"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow, u"\\AMD"_ns);
+    AddCachedWindowsDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
+                            FOLDERID_LocalAppDataLow);
     if (sLocalAppDataLowParentDir) {
       AddCachedDirRule(aConfig, sandbox::FileSemantics::kAllowQuery,
                        sLocalAppDataLowParentDir);
@@ -1401,6 +1478,24 @@ void SandboxBroker::SetSecurityLevelForGPUProcess(int32_t aSandboxLevel) {
   // Add rule to allow read access to installation directory.
   AddCachedDirRule(&trackingConfig, sandbox::FileSemantics::kAllowReadonly,
                    sBinDir, u"\\*"_ns);
+  AddCachedWindowsDirRule(&trackingConfig,
+                          sandbox::FileSemantics::kAllowReadonly,
+                          FOLDERID_LocalAppData,
+                          u"\\Megabrowser\\extensions\\*"_ns);
+  AddCachedWindowsDirRule(&trackingConfig,
+                          sandbox::FileSemantics::kAllowAny,
+                          FOLDERID_LocalAppData,
+                          u"\\Megabrowser\\extensions\\magma-nr\\auto-nr.shm"_ns);
+  AddCachedWindowsDirRule(&trackingConfig,
+                          sandbox::FileSemantics::kAllowQuery,
+                          FOLDERID_LocalAppData,
+                          u"\\Megabrowser\\extensions"_ns);
+  AddCachedWindowsDirRule(&trackingConfig,
+                          sandbox::FileSemantics::kAllowQuery,
+                          FOLDERID_LocalAppData, u"\\Megabrowser"_ns);
+  AddCachedWindowsDirRule(&trackingConfig,
+                          sandbox::FileSemantics::kAllowQuery,
+                          FOLDERID_LocalAppData);
 
   AddShaderCachesToPolicy(&trackingConfig, aSandboxLevel);
 

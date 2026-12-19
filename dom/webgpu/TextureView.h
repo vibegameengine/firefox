@@ -22,7 +22,7 @@ class TextureView final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(TextureView)
   GPU_DECL_JS_WRAP(TextureView)
 
-  TextureView(Texture* const aParent, RawId aId);
+  TextureView(Texture* const aParent, WGPUTextureViewImpl* aHandle);
   WeakPtr<CanvasContext> GetTargetContext() const;
 
  private:

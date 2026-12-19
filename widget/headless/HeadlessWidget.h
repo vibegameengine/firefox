@@ -56,6 +56,9 @@ class HeadlessWidget final : public nsIWidget {
   void GetCompositorWidgetInitData(
       mozilla::widget::CompositorWidgetInitData* aInitData) override;
 
+  void SetTextureTarget() { mTextureTarget = true; }
+  bool RendersToTexture() const override { return mTextureTarget; }
+
   void Destroy() override;
   void Show(bool aState) override;
   bool IsVisible() const override;
@@ -142,6 +145,7 @@ class HeadlessWidget final : public nsIWidget {
   mozilla::ScreenCoord mLastPinchSpan;
   InputContext mInputContext;
   mozilla::UniquePtr<mozilla::MultiTouchInput> mSynthesizedTouchInput;
+  bool mTextureTarget = false;
   // In headless there is no window manager to track window bounds
   // across size mode changes, so we must track it to emulate.
   LayoutDeviceIntRect mRestoreBounds;

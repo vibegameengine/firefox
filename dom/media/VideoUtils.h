@@ -569,6 +569,10 @@ void DetermineResolutionForTelemetry(const MediaInfo& aInfo,
 bool ContainHardwareCodecsSupported(
     const media::MediaCodecsSupported& aSupport);
 
+// True if optional drop-in media DLLs are present and loadable.
+bool IsGkCodecsAvailable();
+bool IsLgplLibsAvailable();
+
 }  // end namespace mozilla
 
 #endif

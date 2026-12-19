@@ -169,6 +169,7 @@ EXPORTS.mozilla.net += [
     "ExecuteIfOnMainThreadEventTarget.h",
     "InterceptionInfo.h",
     "IPv4Parser.h",
+    "LoadGroupFlags.h",
     "NetworkConnectivityService.h",
     "NoVarySearchUtils.h",
     "PrivateBrowsingChannel.h",

@@ -1,0 +1,7 @@
+<!doctype html>
+<title>script lifetime frame</title>
+<script type="module">
+import { next } from "./script-lifetime-module.js";
+const { value } = await import("./script-lifetime-module.js");
+parent.postMessage({ frame: next() + value + 1 }, "*");
+</script>

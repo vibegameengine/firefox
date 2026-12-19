@@ -59,6 +59,7 @@
 #include "js/Debug.h"
 #include "js/GCAPI.h"
 #include "js/HeapAPI.h"
+#include "js/TracingAPI.h"
 #include "js/Object.h"  // JS::GetClass, JS::GetCompartment, JS::GetPrivate
 #include "js/PropertyAndElement.h"  // JS_DefineProperty
 #include "js/RealmOptions.h"
@@ -486,6 +487,58 @@ bool TraversalTracer::onEdge(T** aThingPtr, const char* aName) {
 // NB: This is only used to initialize the participant in
 // CycleCollectedJSRuntime. It should never be used directly.
 static const JSZoneParticipant sJSZoneCycleCollectorGlobal;
+
+class V8GrayNodeCCParticipant final : public nsCycleCollectionParticipant {
+ public:
+  constexpr V8GrayNodeCCParticipant() : nsCycleCollectionParticipant(false) {}
+
+  NS_IMETHOD_(void) Root(void*) override {
+    MOZ_ASSERT(false, "Don't call Root on V8 gray nodes");
+  }
+
+  NS_IMETHOD_(void) Unlink(void*) override {
+    MOZ_ASSERT(false, "Don't call Unlink on V8 gray nodes");
+  }
+
+  NS_IMETHOD_(void) Unroot(void*) override {
+    MOZ_ASSERT(false, "Don't call Unroot on V8 gray nodes");
+  }
+
+  NS_IMETHOD_(void) DeleteCycleCollectable(void*) override {
+    MOZ_ASSERT(false, "Can't directly delete a V8 gray node");
+  }
+
+  NS_IMETHOD TraverseNative(void* aPtr,
+                            nsCycleCollectionTraversalCallback& aCb) override {
+    CycleCollectedJSRuntime* runtime = CycleCollectedJSRuntime::Get();
+    JSRuntime* rt = runtime ? runtime->Runtime() : nullptr;
+    const bool stillGray = rt && js::VgeIsLazyGrayNodeStillGray(rt, aPtr);
+    aCb.DescribeGCedNode(!stillGray, "V8GrayNode");
+    if (!stillGray && !aCb.WantAllTraces()) {
+      return NS_OK;
+    }
+    if (rt) {
+      TraversalTracer trc(rt, aCb);
+      js::VgeTraceLazyGrayPureNode(
+          rt, aPtr, &trc,
+          [](void* aData, void* aPureNodePtr) {
+            auto* cb = static_cast<nsCycleCollectionTraversalCallback*>(aData);
+            cb->NoteNativeChild(
+                aPureNodePtr, CycleCollectedJSRuntime::V8GrayNodeParticipant());
+          },
+          &aCb, aCb.WantAllTraces());
+    }
+    return NS_OK;
+  }
+
+  NS_DECL_CYCLE_COLLECTION_CLASS_NAME_METHOD(V8GrayNodeCCParticipant)
+};
+
+static V8GrayNodeCCParticipant sV8GrayNodeParticipant;
+
+nsCycleCollectionParticipant* CycleCollectedJSRuntime::V8GrayNodeParticipant() {
+  return &sV8GrayNodeParticipant;
+}
 
 static void JSObjectsTenuredCb(JS::GCContext* aGCContext, void* aData) {
   static_cast<CycleCollectedJSRuntime*>(aData)->JSObjectsTenured(aGCContext);
@@ -1011,6 +1064,16 @@ void CycleCollectedJSRuntime::DescribeGCThing(
 void CycleCollectedJSRuntime::NoteGCThingJSChildren(
     JS::GCCellPtr aThing, nsCycleCollectionTraversalCallback& aCb) const {
   TraversalTracer trc(mJSRuntime, aCb);
+  if (js::VgeTraceLazyGrayCellChildren(
+          mJSRuntime, aThing, &trc,
+          [](void* aData, void* aPureNodePtr) {
+            auto* cb = static_cast<nsCycleCollectionTraversalCallback*>(aData);
+            cb->NoteNativeChild(
+                aPureNodePtr, CycleCollectedJSRuntime::V8GrayNodeParticipant());
+          },
+          &aCb, aCb.WantAllTraces())) {
+    return;
+  }
   JS::TraceChildren(&trc, aThing);
 }
 
@@ -1400,6 +1463,10 @@ void CycleCollectedJSRuntime::TraceNativeBlackRoots(JSTracer* aTracer) {
   TraceAdditionalNativeBlackRoots(aTracer);
 }
 
+namespace vge::jsapi {
+void DirectHandleTraceGC(const DirectHandle& aHandle, JSTracer* aTracer);
+}
+
 struct JsGcTracer : public TraceCallbacks {
   virtual void Trace(JS::Heap<JS::Value>* aPtr, const char* aName,
                      void* aClosure) const override {
@@ -1432,6 +1499,10 @@ struct JsGcTracer : public TraceCallbacks {
   virtual void Trace(JS::Heap<JSFunction*>* aPtr, const char* aName,
                      void* aClosure) const override {
     JS::TraceEdge(static_cast<JSTracer*>(aClosure), aPtr, aName);
+  }
+  virtual void Trace(vge::jsapi::DirectHandle* aPtr, const char* aName,
+                     void* aClosure) const override {
+    vge::jsapi::DirectHandleTraceGC(*aPtr, static_cast<JSTracer*>(aClosure));
   }
 };
 
@@ -1509,6 +1580,12 @@ struct CheckZoneTracer : public TraceCallbacks {
   }
   virtual void Trace(nsWrapperCache* aPtr, const char* aName,
                      void* aClosure) const override {
+    if (aPtr->WrapperIsAnchor()) {
+      if (JS::Zone* zone = vge::jsapi::AnchorPreserveZone(aPtr->WrapperAnchor())) {
+        checkZone(zone, aName);
+      }
+      return;
+    }
     JSObject* obj = aPtr->GetWrapperPreserveColor();
     if (obj) {
       checkZone(js::GetObjectZoneFromAnyThread(obj), aName);
@@ -1710,6 +1787,11 @@ struct ClearJSHolder : public TraceCallbacks {
   virtual void Trace(JS::Heap<JSFunction*>* aPtr, const char*,
                      void*) const override {
     *aPtr = nullptr;
+  }
+
+  virtual void Trace(vge::jsapi::DirectHandle* aPtr, const char*,
+                     void*) const override {
+    vge::jsapi::DirectHandleClear(*aPtr);
   }
 };
 

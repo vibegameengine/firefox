@@ -10,7 +10,6 @@
 #include "ObjectModel.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
 #include "nsWrapperCache.h"
 
 namespace mozilla {
@@ -35,18 +34,19 @@ class Texture final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(Texture)
   GPU_DECL_JS_WRAP(Texture)
 
-  Texture(Device* const aParent, RawId aId,
+  Texture(Device* const aParent, WGPUTextureImpl* aHandle,
           const dom::GPUTextureDescriptor& aDesc);
 
   const dom::GPUTextureFormat mFormat;
-  const Maybe<uint8_t> mBytesPerBlock;
 
   WeakPtr<CanvasContext> mTargetContext;
 
  private:
   virtual ~Texture();
 
-  const ffi::WGPUExtent3d mSize;
+  const uint32_t mWidth;
+  const uint32_t mHeight;
+  const uint32_t mDepthOrArrayLayers;
   const uint32_t mMipLevelCount;
   const uint32_t mSampleCount;
   const dom::GPUTextureDimension mDimension;
@@ -57,9 +57,9 @@ class Texture final : public nsWrapperCache,
       const dom::GPUTextureViewDescriptor& aDesc);
   void Destroy();
 
-  uint32_t Width() const { return mSize.width; }
-  uint32_t Height() const { return mSize.height; }
-  uint32_t DepthOrArrayLayers() const { return mSize.depth_or_array_layers; }
+  uint32_t Width() const { return mWidth; }
+  uint32_t Height() const { return mHeight; }
+  uint32_t DepthOrArrayLayers() const { return mDepthOrArrayLayers; }
   uint32_t MipLevelCount() const { return mMipLevelCount; }
   uint32_t SampleCount() const { return mSampleCount; }
   dom::GPUTextureDimension Dimension() const { return mDimension; }

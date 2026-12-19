@@ -11,7 +11,7 @@
 - Windows: обход `VirtualQueryEx` + `QueryWorkingSetEx` по каждой странице: private working set (PWS) по модулям и
   регионам, стеки из TEB, имена потоков, стартовые адреса; у безымянных потоков цепочка адресов со дна стека.
 - V8: `VGE_V8_FLAGS=--trace-gc-verbose` (`jsapi/VgeJsRuntime.cpp:594`), `All spaces` по изолятам.
-- Chromium: Playwright `chromium-1234` (151.0.7922.34) с `--no-sandbox`. CEF: `E:\Projects\AIGamess\cef-fsapp`, та же
+- Chromium: Playwright `chromium-1234` (151.0.7922.34) с `--no-sandbox`. CEF: `<cef-sample-dir>`, та же
   страница через `--url=`. Для них PWS — сумма по всему дереву процессов. Число JS из CDP (`Runtime.getHeapUsage`,
   `performance.memory`), видеопамять — счётчик `GPU Process Memory\Dedicated Usage`.
 

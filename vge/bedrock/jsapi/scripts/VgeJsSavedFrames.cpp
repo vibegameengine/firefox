@@ -226,10 +226,13 @@ FrameFields FieldsOfV8Frame(JSContext* aCx, v8::Local<v8::StackFrame> aFrame) {
     fields.hasDisplayName = true;
     fields.displayName = Utf16Of(isolate, name);
   }
-  ScriptData* data = ScriptDataByV8Id(aFrame->GetScriptId());
-  JS::Realm* realm = data && data->realm ? data->realm : aCx->realm();
+  ScriptData* data = ScriptDataByV8Id(aFrame->GetScriptId(), aCx->realm());
+  ScriptData* any = data ? data : ScriptDataByV8Id(aFrame->GetScriptId());
+  JS::Realm* realm = (data && data->realm) ? data->realm
+                   : (any && any->realm)   ? any->realm
+                                           : aCx->realm();
   fields.principals = realm ? realm->principals : nullptr;
-  fields.muted = data && data->mutedErrors;
+  fields.muted = any && any->mutedErrors;
   return fields;
 }
 
@@ -529,7 +532,7 @@ JS::SavedFrameResult JS::GetSavedFrameAsyncParent(
       parent ? FirstSubsumed(cx, principals, parent, &skippedAsync) : nullptr;
   if (subsumedParent &&
       (FrameHasAsyncCause(subsumedParent) || skippedAsync)) {
-    asyncParentp.set(parent);
+    asyncParentp.set(subsumedParent);
   } else {
     asyncParentp.set(nullptr);
   }
@@ -552,7 +555,7 @@ JS::SavedFrameResult JS::GetSavedFrameParent(JSContext* cx,
       parent ? FirstSubsumed(cx, principals, parent, &skippedAsync) : nullptr;
   if (subsumedParent &&
       !(FrameHasAsyncCause(subsumedParent) || skippedAsync)) {
-    parentp.set(parent);
+    parentp.set(subsumedParent);
   } else {
     parentp.set(nullptr);
   }
@@ -640,7 +643,12 @@ JSObject* JS::ConvertSavedFrameToPlainObject(
   v8::Local<v8::Context> context = scope.context();
   v8::Local<v8::Object> base = v8::Object::New(isolate);
   v8::Local<v8::Object> last = base;
-  JSObject* frame = js::UncheckedUnwrap(savedFrameArg);
+  JSPrincipals* callerPrincipals =
+      cx && cx->realm() ? cx->realm()->principals : nullptr;
+  bool skippedAsync = false;
+  JSObject* frame = FirstSubsumed(cx, callerPrincipals,
+                                  js::UncheckedUnwrap(savedFrameArg),
+                                  &skippedAsync);
   while (frame && IsSavedFrameObject(frame)) {
     v8::Local<v8::Object> source = ToV8(cx, frame);
     for (const char* property : {"source", "sourceId", "line", "column",
@@ -651,14 +659,20 @@ JSObject* JS::ConvertSavedFrameToPlainObject(
       }
       last->Set(context, V8String(isolate, property), value).Check();
     }
-    JSObject* parent = FrameParent(frame);
+    JSObject* rawParent = FrameParent(frame);
+    bool parentSkippedAsync = false;
+    JSObject* parent =
+        rawParent ? FirstSubsumed(cx, callerPrincipals, rawParent,
+                                  &parentSkippedAsync)
+                  : nullptr;
     if (!parent) {
       break;
     }
     v8::Local<v8::Object> next = v8::Object::New(isolate);
     last->Set(context,
-              V8String(isolate, FrameHasAsyncCause(parent) ? "asyncParent"
-                                                           : "parent"),
+              V8String(isolate, (FrameHasAsyncCause(parent) || parentSkippedAsync)
+                                    ? "asyncParent"
+                                    : "parent"),
               next)
         .Check();
     last = next;

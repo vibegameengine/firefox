@@ -2092,8 +2092,19 @@ nsIGlobalObject* nsINode::GetDocumentGlobal() const {
   return OwnerDoc()->GetRelevantGlobal();
 }
 
+namespace vge::jsapi {
+JSObject* AnchorGlobal(void* aAnchor);
+}
+
 nsIGlobalObject* nsINode::GetRelevantGlobal() const {
-  if (auto* wrapper = GetWrapperPreserveColor()) {
+  if (WrapperIsAnchor()) {
+    if (JSObject* globalObj = vge::jsapi::AnchorGlobal(WrapperAnchor())) {
+      if (auto* global = xpc::NativeGlobal(globalObj);
+          global && global->IsInnerWindow()) {
+        return global;
+      }
+    }
+  } else if (auto* wrapper = GetWrapperPreserveColor()) {
     if (auto* global = xpc::NativeGlobal(wrapper);
         global && global->IsInnerWindow()) {
       return global;
@@ -4528,7 +4539,14 @@ already_AddRefed<nsINode> nsINode::CloneAndAdopt(
       elem->RecompileScriptEventListeners();
     }
 
-    if (JSObject* wrapper = aNode->GetWrapper()) {
+    if (aNode->WrapperIsAnchor()) {
+      if (JSObject* globalObj =
+              vge::jsapi::AnchorGlobal(aNode->WrapperAnchor())) {
+        if (xpc::NativeGlobal(globalObj) != aNewScope) {
+          dom::PreserveWrapper(aNode);
+        }
+      }
+    } else if (JSObject* wrapper = aNode->GetWrapper()) {
       // Keep the wrapper alive unless it already lives in the global we're
       // adopting into.
       if (xpc::NativeGlobal(wrapper) != aNewScope) {

@@ -1,0 +1,46 @@
+<!doctype html>
+<title>accessor template check</title>
+<body>
+<iframe id="f" srcdoc="<p>frame</p>"></iframe>
+<script>
+function report(name, value) {
+  console.log("accessorcheck " + name + " " + value);
+}
+function attempt(name, fn) {
+  try {
+    report(name, String(fn()));
+  } catch (e) {
+    report(name, "threw " + e.name);
+  }
+}
+window.onload = () => {
+  const style = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText")
+    || Object.getOwnPropertyDescriptor(CSS2Properties.prototype, "color");
+  const color = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(document.body.style), "color");
+  report("color-get-name", color.get.name);
+  report("color-set-name", color.set.name);
+  report("color-get-length", color.get.length);
+  report("color-set-length", color.set.length);
+  report("color-enumerable", color.enumerable);
+  report("color-configurable", color.configurable);
+  const again = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(document.body.style), "color");
+  report("color-same-getter", again.get === color.get);
+  const node = Object.getOwnPropertyDescriptor(Node.prototype, "nodeName");
+  report("nodename-name", node.get.name);
+  report("nodename-call", node.get.call(document.body));
+  attempt("nodename-wrong-this", () => node.get.call({}));
+  attempt("nodename-new", () => new node.get());
+  report("nodename-same", Object.getOwnPropertyDescriptor(Node.prototype, "nodeName").get === node.get);
+  const frameWin = document.getElementById("f").contentWindow;
+  const frameNode = Object.getOwnPropertyDescriptor(frameWin.Node.prototype, "nodeName");
+  report("frame-getter-distinct", frameNode.get !== node.get);
+  report("frame-getter-call-own", frameNode.get.call(frameWin.document.body));
+  report("frame-getter-call-parent", frameNode.get.call(document.body));
+  report("frame-getter-proto-of-fn", Object.getPrototypeOf(frameNode.get) === frameWin.Function.prototype);
+  report("getter-tostring", String(node.get).replace(/\s+/g, " "));
+  document.body.style.color = "red";
+  report("style-roundtrip", color.get.call(document.body.style));
+  console.log("accessorcheck done");
+};
+</script>
+</body>

@@ -6,47 +6,26 @@
 
 #include "mozilla/gfx/CanvasRenderThread.h"
 #include "mozilla/layers/TextureHost.h"
-#include "mozilla/webgpu/WebGPUParent.h"
 
 #ifdef XP_WIN
 #  include "mozilla/webgpu/SharedTextureD3D11.h"
 #endif
 
-#if defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
-#  include "mozilla/webgpu/SharedTextureDMABuf.h"
-#endif
-
-#ifdef XP_MACOSX
-#  include "mozilla/webgpu/SharedTextureMacIOSurface.h"
-#endif
-
 namespace mozilla::webgpu {
 
-// static
-UniquePtr<SharedTexture> SharedTexture::Create(
-    WebGPUParent* aParent, const ffi::WGPUDeviceId aDeviceId,
-    const uint32_t aWidth, const uint32_t aHeight,
-    const struct ffi::WGPUTextureFormat aFormat,
-    const ffi::WGPUTextureUsages aUsage) {
-  MOZ_ASSERT(aParent);
-
+UniquePtr<SharedTexture> SharedTexture::Create(uint32_t aWidth,
+                                               uint32_t aHeight,
+                                               uint32_t aFormat,
+                                               uint32_t aUsage) {
   UniquePtr<SharedTexture> texture;
 #ifdef XP_WIN
-  texture = SharedTextureD3D11::Create(aParent, aDeviceId, aWidth, aHeight,
-                                       aFormat, aUsage);
-#elif defined(XP_LINUX) && !defined(MOZ_WIDGET_ANDROID)
-  texture = SharedTextureDMABuf::Create(aParent, aDeviceId, aWidth, aHeight,
-                                        aFormat, aUsage);
-#elif defined(XP_MACOSX)
-  texture = SharedTextureMacIOSurface::Create(aParent, aDeviceId, aWidth,
-                                              aHeight, aFormat, aUsage);
+  texture = SharedTextureD3D11::Create(aWidth, aHeight, aFormat, aUsage);
 #endif
   return texture;
 }
 
-SharedTexture::SharedTexture(const uint32_t aWidth, const uint32_t aHeight,
-                             const struct ffi::WGPUTextureFormat aFormat,
-                             const ffi::WGPUTextureUsages aUsage)
+SharedTexture::SharedTexture(uint32_t aWidth, uint32_t aHeight,
+                             uint32_t aFormat, uint32_t aUsage)
     : mWidth(aWidth), mHeight(aHeight), mFormat(aFormat), mUsage(aUsage) {}
 
 SharedTexture::~SharedTexture() {
@@ -61,32 +40,9 @@ RefPtr<layers::TextureHost> SharedTexture::GetTextureHost() {
 void SharedTexture::SetTextureHost(layers::TextureHost* aTextureHost) {
   MOZ_ASSERT(aTextureHost);
   MOZ_ASSERT(!mTextureHost);
-
   mTextureHost = aTextureHost;
 }
 
 void SharedTexture::ClearTextureHost() { mTextureHost = nullptr; }
-
-void SharedTexture::SetSubmissionIndex(uint64_t aSubmissionIndex) {
-  MOZ_ASSERT(aSubmissionIndex != 0);
-
-  mSubmissionIndex = aSubmissionIndex;
-}
-
-UniquePtr<SharedTextureReadBackPresent> SharedTextureReadBackPresent::Create(
-    const uint32_t aWidth, const uint32_t aHeight,
-    const struct ffi::WGPUTextureFormat aFormat,
-    const ffi::WGPUTextureUsages aUsage) {
-  return MakeUnique<SharedTextureReadBackPresent>(aWidth, aHeight, aFormat,
-                                                  aUsage);
-}
-
-SharedTextureReadBackPresent::SharedTextureReadBackPresent(
-    const uint32_t aWidth, const uint32_t aHeight,
-    const struct ffi::WGPUTextureFormat aFormat,
-    const ffi::WGPUTextureUsages aUsage)
-    : SharedTexture(aWidth, aHeight, aFormat, aUsage) {}
-
-SharedTextureReadBackPresent::~SharedTextureReadBackPresent() = default;
 
 }  // namespace mozilla::webgpu

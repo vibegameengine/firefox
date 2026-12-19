@@ -7,6 +7,7 @@
 #include "MediaData.h"
 #include "RLBoxSoundTouch.h"
 #include "Tracing.h"
+#include "VideoUtils.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_media.h"
@@ -633,6 +634,11 @@ uint32_t AudioDecoderInputTrack::TimeStretcherSamplesForTesting() {
 void AudioDecoderInputTrack::EnsureTimeStretcher() {
   AssertOnGraphThread();
   if (!mTimeStretcher) {
+    if (!IsLgplLibsAvailable()) {
+      mPlaybackRate = 1.0f;
+      mOnPlaybackRateFallback.Notify();
+      return;
+    }
     mTimeStretcher = std::make_unique<RLBoxSoundTouch>();
     if (!mTimeStretcher->Init()) {
       MOZ_LOG_FMT(gMediaDecoderLog, LogLevel::Error,

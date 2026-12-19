@@ -6,6 +6,7 @@
 
 #include "Device.h"
 #include "ExternalTexture.h"
+#include "dawn/webgpu.h"
 #include "mozilla/dom/WebGPUBinding.h"
 
 namespace mozilla::webgpu {
@@ -13,10 +14,10 @@ namespace mozilla::webgpu {
 GPU_IMPL_CYCLE_COLLECTION(BindGroup, mParent, mExternalTextures)
 GPU_IMPL_JS_WRAP(BindGroup)
 
-BindGroup::BindGroup(Device* const aParent, RawId aId,
+BindGroup::BindGroup(Device* const aParent, WGPUBindGroup aHandle,
                      CanvasContextArray&& aCanvasContexts,
                      nsTArray<RefPtr<ExternalTexture>>&& aExternalTextures)
-    : ObjectBase(aParent->GetChild(), aId, ffi::wgpu_client_drop_bind_group),
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuBindGroupRelease),
       ChildOf(aParent),
       mUsedCanvasContexts(std::move(aCanvasContexts)),
       mExternalTextures(std::move(aExternalTextures)) {}

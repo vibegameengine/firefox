@@ -80,7 +80,7 @@ static inline JSObject* GetJSObjectChild(nsWrapperCache* aCache) {
 }
 
 static bool NeedsScriptTraverse(nsINode* aNode) {
-  if (aNode->PreservingWrapper() && aNode->GetWrapperPreserveColor()) {
+  if (aNode->PreservingWrapper() && aNode->HasWrapperMaybeDead()) {
     return !aNode->HasKnownLiveWrapperAndDoesNotNeedTracing(aNode);
   }
   return aNode->IsDocument() && !aNode->HasNothingToTrace(aNode);
@@ -664,9 +664,12 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(FragmentOrElement)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 void FragmentOrElement::MarkNodeChildren(nsINode* aNode) {
-  JSObject* o = GetJSObjectChild(aNode);
-  if (o) {
-    JS::ExposeObjectToActiveJS(o);
+  if (aNode->PreservingWrapper()) {
+    if (aNode->WrapperIsAnchor()) {
+      vge::jsapi::AnchorMarkLive(aNode->WrapperAnchor());
+    } else if (JSObject* o = aNode->GetWrapperPreserveColor()) {
+      JS::ExposeObjectToActiveJS(o);
+    }
   }
 
   EventListenerManager* elm = aNode->GetExistingListenerManager();
@@ -860,9 +863,15 @@ static bool ShouldClearPurple(nsIContent* aContent) {
     return true;
   }
 
-  JSObject* o = GetJSObjectChild(aContent);
-  if (o && JS::ObjectIsMarkedGray(o)) {
-    return true;
+  if (aContent->PreservingWrapper()) {
+    if (aContent->WrapperIsAnchor()) {
+      if (!vge::jsapi::AnchorIsKnownLive(aContent->WrapperAnchor())) {
+        return true;
+      }
+    } else if (JSObject* o = aContent->GetWrapperPreserveColor();
+               o && JS::ObjectIsMarkedGray(o)) {
+      return true;
+    }
   }
 
   if (aContent->HasListenerManager()) {

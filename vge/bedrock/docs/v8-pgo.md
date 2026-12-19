@@ -20,7 +20,7 @@ V8 is compiled with the same clang that builds Gecko
 Common `args.gn` additions on top of `out.gn/vge`:
 
 ```
-clang_base_path = "C:/Users/pavel/.mozbuild/clang"
+clang_base_path = "<path-to-clang>"
 clang_use_chrome_plugins = false
 clang_version = "22"
 ```
@@ -48,14 +48,14 @@ afterwards.
 1. Instrumented V8: `chrome_pgo_phase = 1`, build `v8_monolith`, copy it to
    `dist/Lib/Win64MD/wee8.lib`.
 2. Gecko with the profile runtime linked in:
-   `VGE_V8_PROFILE_RUNTIME=C:/Users/pavel/.mozbuild/clang/lib/clang/22/lib/windows/clang_rt.profile-x86_64.lib ./mach build`.
+   `VGE_V8_PROFILE_RUNTIME=<path-to-clang>/lib/clang/22/lib/windows/clang_rt.profile-x86_64.lib ./mach build`.
 3. Training: `python vge/bedrock/tools/pgotrain.py <dir> --seconds 30 <urls...>`.
    Each page is closed with `WM_CLOSE`, so the process leaves `main` normally
    and the profile runtime writes `vge-<n>-<pid>.profraw` at exit. The second
    process of each run is killed at shutdown and its file is unreadable; it is
    skipped.
 4. `llvm-profdata merge --failure-mode=warn -o v8.profdata <dir>/*.profraw`;
-   the current profile is kept in `C:/Projects/v8-build/pgo/v8.profdata`.
+   the current profile is kept in `<v8-pgo-profdata>`.
 5. Optimized V8: `chrome_pgo_phase = 2`, `pgo_data_path = <profdata>`,
    `use_thin_lto = true`; copy to `wee8.lib` and build Gecko without
    `VGE_V8_PROFILE_RUNTIME`.

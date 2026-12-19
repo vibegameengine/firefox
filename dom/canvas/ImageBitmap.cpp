@@ -372,6 +372,36 @@ static already_AddRefed<DataSourceSurface> ScaleDataSourceSurface(
   return dstDataSurface.forget();
 }
 
+static already_AddRefed<DataSourceSurface> CopyFlipYDataSourceSurface(
+    DataSourceSurface* aSurface) {
+  MOZ_ASSERT(aSurface);
+  DataSourceSurface::ScopedMap srcMap(aSurface, DataSourceSurface::READ);
+  if (NS_WARN_IF(!srcMap.IsMapped())) {
+    return nullptr;
+  }
+  const IntSize size = aSurface->GetSize();
+  const SurfaceFormat fmt = aSurface->GetFormat();
+  RefPtr<DataSourceSurface> dst =
+      Factory::CreateDataSourceSurface(size, fmt, false);
+  if (NS_WARN_IF(!dst)) {
+    return nullptr;
+  }
+  DataSourceSurface::ScopedMap dstMap(dst, DataSourceSurface::WRITE);
+  if (NS_WARN_IF(!dstMap.IsMapped())) {
+    return nullptr;
+  }
+  const size_t rowBytes = size_t(size.width) * size_t(BytesPerPixel(fmt));
+  const uint8_t* srcPtr = srcMap.GetData();
+  uint8_t* dstPtr = dstMap.GetData();
+  const int32_t srcStride = srcMap.GetStride();
+  const int32_t dstStride = dstMap.GetStride();
+  for (int32_t y = 0; y < size.height; ++y) {
+    memcpy(dstPtr + size_t(y) * size_t(dstStride),
+           srcPtr + size_t(size.height - 1 - y) * size_t(srcStride), rowBytes);
+  }
+  return dst.forget();
+}
+
 static DataSourceSurface* FlipYDataSourceSurface(DataSourceSurface* aSurface) {
   MOZ_ASSERT(aSurface);
 
@@ -2232,45 +2262,43 @@ CreateImageBitmapFromBlob::OnImageReady(imgIContainer* aImgContainer,
   RefPtr<SourceSurface> croppedSurface = surface;
   RefPtr<DataSourceSurface> dataSurface = surface->GetDataSurface();
 
-  // force a copy into unprotected memory as a side effect of
-  // CropAndCopyDataSourceSurface
-  bool copyRequired = mCropRect.isSome() ||
-                      mOptions.mImageOrientation == ImageOrientation::FlipY;
-
-  if (copyRequired) {
-    // The blob is just decoded into a RasterImage and not optimized yet, so the
-    // _surface_ we get is a DataSourceSurface which wraps the RasterImage's
-    // raw buffer.
-    //
-    // The _surface_ might already be optimized so that its type is not
-    // SurfaceType::DATA. However, we could keep using the generic cropping and
-    // copying since the decoded buffer is only used in this ImageBitmap so we
-    // should crop it to save memory usage.
-    //
-    // TODO: Bug1189632 is going to refactor this create-from-blob part to
-    //       decode the blob off the main thread. Re-check if we should do
-    //       cropping at this moment again there.
-
-    IntRect cropRect =
-        mCropRect.isSome() ? mCropRect.ref() : dataSurface->GetRect();
-
-    croppedSurface = CropAndCopyDataSourceSurface(dataSurface, cropRect);
-    if (NS_WARN_IF(!croppedSurface)) {
+  if (mCropRect.isNothing() &&
+      mOptions.mImageOrientation == ImageOrientation::FlipY) {
+    RefPtr<DataSourceSurface> flipped =
+        CopyFlipYDataSourceSurface(dataSurface);
+    if (NS_WARN_IF(!flipped)) {
       MimeTypeAndDecodeAndCropBlobCompletedMainThread(
           nullptr, NS_ERROR_DOM_INVALID_STATE_ERR);
       return NS_OK;
     }
+    croppedSurface = flipped;
+    dataSurface = flipped;
+  } else {
+    bool copyRequired = mCropRect.isSome() ||
+                        mOptions.mImageOrientation == ImageOrientation::FlipY;
 
-    dataSurface = croppedSurface->GetDataSurface();
+    if (copyRequired) {
+      IntRect cropRect =
+          mCropRect.isSome() ? mCropRect.ref() : dataSurface->GetRect();
 
-    if (mCropRect.isSome()) {
-      mCropRect->SetRect(0, 0, dataSurface->GetSize().width,
-                         dataSurface->GetSize().height);
+      croppedSurface = CropAndCopyDataSourceSurface(dataSurface, cropRect);
+      if (NS_WARN_IF(!croppedSurface)) {
+        MimeTypeAndDecodeAndCropBlobCompletedMainThread(
+            nullptr, NS_ERROR_DOM_INVALID_STATE_ERR);
+        return NS_OK;
+      }
+
+      dataSurface = croppedSurface->GetDataSurface();
+
+      if (mCropRect.isSome()) {
+        mCropRect->SetRect(0, 0, dataSurface->GetSize().width,
+                           dataSurface->GetSize().height);
+      }
     }
-  }
 
-  if (mOptions.mImageOrientation == ImageOrientation::FlipY) {
-    croppedSurface = FlipYDataSourceSurface(dataSurface);
+    if (mOptions.mImageOrientation == ImageOrientation::FlipY) {
+      croppedSurface = FlipYDataSourceSurface(dataSurface);
+    }
   }
 
   if (mOptions.mResizeWidth.WasPassed() || mOptions.mResizeHeight.WasPassed()) {

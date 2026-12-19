@@ -152,12 +152,17 @@ GeneratedFile(
     inputs=["!metrics_yamls.cached"],
 )
 
+slim_glean_flags = (
+    ["--slim-glean"] if CONFIG["MOZ_BUILD_APP"] == "vge/bedrock" else []
+)
+
 GeneratedFile(
     "GleanJSMetricsLookup.cpp",
     "GleanJSMetricsLookup.h",
     entry_point="js_metrics",
     script="build_scripts/glean_parser_ext/run_glean_parser.py",
     flags=glean_parser_flags
+    + slim_glean_flags
     + [
         "GleanJSMetricsLookup.h",
     ],
@@ -168,7 +173,7 @@ GeneratedFile(
     "api/src/metrics.rs",
     entry_point="rust_metrics",
     script="build_scripts/glean_parser_ext/run_glean_parser.py",
-    flags=glean_parser_flags,
+    flags=glean_parser_flags + slim_glean_flags,
     inputs=["!metrics_yamls.cached"],
 )
 

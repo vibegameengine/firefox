@@ -247,6 +247,7 @@ EXPORTS.js.friend += [
     "../public/friend/PerformanceHint.h",
     "../public/friend/StackLimits.h",
     "../public/friend/UsageStatistics.h",
+    "../public/friend/VgeSecurity.h",
     "../public/friend/WindowProxy.h",
     "../public/friend/Wrapper.h",
     "../public/friend/XrayJitInfo.h",

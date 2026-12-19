@@ -15,6 +15,10 @@
 #include "nsID.h"
 #include "nscore.h"
 
+namespace vge::jsapi {
+struct DirectHandle;
+}
+
 /**
  * Note: the following two IIDs only differ in one bit in the last byte.  This
  * is a hack and is intentional in order to speed up the comparison inside
@@ -153,6 +157,8 @@ struct TraceCallbacks {
                      void* aClosure) const = 0;
   virtual void Trace(JS::Heap<JSFunction*>* aPtr, const char* aName,
                      void* aClosure) const = 0;
+  virtual void Trace(vge::jsapi::DirectHandle* aPtr, const char* aName,
+                     void* aClosure) const {}
 };
 
 /*

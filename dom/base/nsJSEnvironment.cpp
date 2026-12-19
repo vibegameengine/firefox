@@ -1449,8 +1449,13 @@ void nsJSContext::DoLowMemoryGC() {
   }
   nsJSContext::GarbageCollectNow(JS::GCReason::MEM_PRESSURE,
                                  nsJSContext::ShrinkingGC);
-  nsJSContext::CycleCollectNow(CCReason::MEM_PRESSURE);
-  if (sScheduler->NeedsGCAfterCC()) {
+  for (int round = 0; round < 3; ++round) {
+    nsJSContext::CycleCollectNow(CCReason::MEM_PRESSURE);
+    nsCycleCollector_doDeferredDeletion();
+    if (!sScheduler->NeedsGCAfterCC() &&
+        sScheduler->mCCollectedWaitingForGC == 0) {
+      break;
+    }
     nsJSContext::GarbageCollectNow(JS::GCReason::MEM_PRESSURE,
                                    nsJSContext::ShrinkingGC);
   }

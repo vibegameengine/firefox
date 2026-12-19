@@ -10,10 +10,9 @@
 #include "ObjectModel.h"
 #include "nsWrapperCache.h"
 
-namespace mozilla::webgpu {
-namespace ffi {
 struct WGPULimits;
-}
+
+namespace mozilla::webgpu {
 class Adapter;
 
 enum class Limit : uint8_t {
@@ -55,12 +54,13 @@ enum class Limit : uint8_t {
   _LAST = MaxComputeWorkgroupsPerDimension,
 };
 
-uint64_t GetLimit(const ffi::WGPULimits&, Limit);
-void SetLimit(ffi::WGPULimits*, Limit, uint64_t);
+uint64_t GetLimit(const WGPULimits&, Limit);
+void SetLimit(WGPULimits*, Limit, uint64_t);
+WGPULimits DefaultLimits();
 
 class SupportedLimits final : public nsWrapperCache, public ChildOf<Adapter> {
  public:
-  const std::unique_ptr<ffi::WGPULimits> mFfi;
+  const std::unique_ptr<WGPULimits> mFfi;
 
   GPU_DECL_CYCLE_COLLECTION(SupportedLimits)
   GPU_DECL_JS_WRAP(SupportedLimits)
@@ -106,7 +106,7 @@ class SupportedLimits final : public nsWrapperCache, public ChildOf<Adapter> {
 
 #undef _
 
-  SupportedLimits(Adapter* const aParent, const ffi::WGPULimits&);
+  SupportedLimits(Adapter* const aParent, const WGPULimits&);
 
  private:
   virtual ~SupportedLimits();

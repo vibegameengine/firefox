@@ -36,6 +36,7 @@
 // XXX These includes can be replaced by forward declarations by moving the On*
 // method implementations to the cpp file
 #include "nsIChannel.h"
+#include "nsIContentPolicy.h"
 #include "nsIHttpChannel.h"
 #include "nsSocketTransportService2.h"
 
@@ -129,6 +130,10 @@ class nsHttpHandler final : public nsIHttpProtocolHandler,
       const nsCString& aLanguageOverride);
   [[nodiscard]] nsresult AddConnectionHeader(nsHttpRequestHead*, uint32_t caps);
   bool IsAcceptableEncoding(const char* encoding, bool isSecure);
+  [[nodiscard]] nsresult AddSnapshotRequestHeaders(
+      nsHttpRequestHead* aRequest, bool aIsHTTPS,
+      ExtContentPolicyType aContentPolicyType,
+      bool aShouldResistFingerprinting, const nsCString& aLanguageOverride);
 
   const nsCString& UserAgent(bool aShouldResistFingerprinting);
 
@@ -560,6 +565,17 @@ class nsHttpHandler final : public nsIHttpProtocolHandler,
                                 uint32_t proxyResolveFlags, nsIURI* proxyURI,
                                 nsILoadInfo* aLoadInfo, nsIChannel** result);
 
+ public:
+  nsresult CreateOffMainThreadChannel(nsIURI* aURI, nsIProxyInfo* aProxyInfo,
+                                      nsILoadInfo* aLoadInfo,
+                                      nsIChannel** aResult);
+  void ForgetOriginProxies();
+  bool ProxyDependsOnPath();
+  uint64_t OriginProxyGeneration();
+  void RememberOriginProxy(nsIURI* aURI, nsIProxyInfo* aProxyInfo,
+                           uint64_t aGeneration);
+  bool LookupOriginProxy(nsIURI* aURI, nsIProxyInfo** aProxyInfo);
+
  private:
   // cached services
   nsMainThreadPtrHandle<nsIIOService> mIOService;
@@ -821,6 +837,28 @@ class nsHttpHandler final : public nsIHttpProtocolHandler,
       "nsHttpConnectionMgr::LastActiveTabLoadOptimization"};
 
   Mutex mHttpExclusionLock{"nsHttpHandler::HttpExclusion"};
+
+  struct StandardHeaders {
+    NS_INLINE_DECL_THREADSAFE_REFCOUNTING(StandardHeaders)
+    nsCString mUserAgent;
+    nsCString mResistingUserAgent;
+    nsCString mAcceptLanguages;
+    nsCString mHttpAcceptEncodings;
+    nsCString mHttpsAcceptEncodings;
+    nsCString mDictionaryAcceptEncodings;
+    nsCString mDocumentAccept;
+    nsCString mImageAccept;
+    bool mSafeHint = false;
+
+   private:
+    ~StandardHeaders() = default;
+  };
+
+  void PublishStandardHeaders();
+  already_AddRefed<StandardHeaders> CurrentStandardHeaders();
+
+  Mutex mStandardHeadersLock{"nsHttpHandler::StandardHeaders"};
+  RefPtr<StandardHeaders> mStandardHeaders MOZ_GUARDED_BY(mStandardHeadersLock);
 
  public:
   [[nodiscard]] uint64_t NewChannelId();

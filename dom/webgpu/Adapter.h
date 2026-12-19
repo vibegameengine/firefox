@@ -14,6 +14,8 @@
 #include "nsPrintfCString.h"
 #include "nsString.h"
 
+struct WGPUAdapterImpl;
+
 namespace mozilla {
 class ErrorResult;
 namespace dom {
@@ -35,9 +37,19 @@ class Instance;
 class SupportedFeatures;
 class SupportedLimits;
 class WebGPUChild;
-namespace ffi {
-struct WGPUAdapterInformation;
-}  // namespace ffi
+struct AdapterDescription {
+  nsString vendor;
+  nsString architecture;
+  nsString device;
+  nsString description;
+  uint32_t vendorId = 0;
+  uint32_t deviceId = 0;
+  uint32_t subgroupMinSize = 4;
+  uint32_t subgroupMaxSize = 128;
+  bool isCpu = false;
+  nsString adapterType;
+  nsString backend;
+};
 
 class AdapterInfo final : public nsWrapperCache, public ChildOf<Adapter> {
  public:
@@ -45,22 +57,22 @@ class AdapterInfo final : public nsWrapperCache, public ChildOf<Adapter> {
   GPU_DECL_JS_WRAP(AdapterInfo)
 
  protected:
-  const std::shared_ptr<ffi::WGPUAdapterInformation> mAboutSupportInfo;
+  const std::shared_ptr<AdapterDescription> mAboutSupportInfo;
   virtual ~AdapterInfo() = default;
 
  public:
   explicit AdapterInfo(
       Adapter* const aParent,
-      const std::shared_ptr<ffi::WGPUAdapterInformation>& aAboutSupportInfo)
+      const std::shared_ptr<AdapterDescription>& aAboutSupportInfo)
       : ChildOf(aParent), mAboutSupportInfo(aAboutSupportInfo) {}
 
   /// Changing implementation in a way that increases fingerprinting
   /// surface? Please create a bug in [Core::Privacy: Anti
   /// Tracking](https://bugzilla.mozilla.org/enter_bug.cgi?product=Core&component=Privacy%3A%20Anti-Tracking)
-  void GetVendor(nsString& s) const { s = nsString(); }
-  void GetArchitecture(nsString& s) const { s = nsString(); }
-  void GetDevice(nsString& s) const { s = nsString(); }
-  void GetDescription(nsString& s) const { s = nsString(); }
+  void GetVendor(nsString& s) const;
+  void GetArchitecture(nsString& s) const;
+  void GetDevice(nsString& s) const;
+  void GetDescription(nsString& s) const;
   uint32_t SubgroupMinSize() const;
   uint32_t SubgroupMaxSize() const;
   bool IsFallbackAdapter() const;
@@ -94,11 +106,11 @@ class Adapter final : public nsWrapperCache,
   RefPtr<SupportedFeatures> mFeatures;
   RefPtr<SupportedLimits> mLimits;
   RefPtr<AdapterInfo> mInfo;
-  const std::shared_ptr<ffi::WGPUAdapterInformation> mInfoInner;
+  const std::shared_ptr<AdapterDescription> mInfoInner;
 
  public:
   Adapter(Instance* const aParent, WebGPUChild* const aChild,
-          const std::shared_ptr<ffi::WGPUAdapterInformation>& aInfo);
+          WGPUAdapterImpl* aAdapter);
   const RefPtr<SupportedFeatures>& Features() const;
   const RefPtr<SupportedLimits>& Limits() const;
   const RefPtr<AdapterInfo>& Info() const;
@@ -108,7 +120,7 @@ class Adapter final : public nsWrapperCache,
   nsCString LabelOrId() const {
     nsCString ret = this->CLabel();
     if (ret.IsEmpty()) {
-      ret = ToHexCString(GetId());
+      ret = ToHexCString(reinterpret_cast<uintptr_t>(this));
     }
     return ret;
   }

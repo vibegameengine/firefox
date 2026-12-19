@@ -192,7 +192,7 @@ ProfilerJSSourceData SourceDataFor(ScriptData* aData, int aScriptId,
   JS::UniqueChars path = DupChars(aData->filename);
   JS::UniqueTwoByteChars map = DupChars16(aData->sourceMapURL);
   if (aGatherText && !aData->source.empty()) {
-    JS::UniqueTwoByteChars text = DupChars16(aData->source);
+    JS::UniqueTwoByteChars text = DupChars16(aData->source.copyUtf16());
     return ProfilerJSSourceData(uint32_t(aScriptId), std::move(text),
                                 aData->source.size(), std::move(path),
                                 aData->filename.size(), aData->lineno,
@@ -514,7 +514,7 @@ JS_PUBLIC_API ProfilerJSSourceData js::RetrieveProfilerSourceContent(
     if (!data || data->filename != filename || data->source.empty()) {
       continue;
     }
-    std::string utf8 = Utf8FromUtf16(data->source.data(), data->source.size());
+    std::string utf8 = data->source.toUtf8();
     size_t length = utf8.size();
     return ProfilerJSSourceData(DupChars(utf8), length);
   }
@@ -603,9 +603,7 @@ JS_PUBLIC_API JSString* JS::GetPCCountScriptContents(JSContext* cx,
   int id = state.pcCountScripts[index];
   ScriptData* data = ScriptDataByV8Id(id);
   std::string json = "{\"text\":";
-  AppendJsonString(json, data ? Utf8FromUtf16(data->source.data(),
-                                              data->source.size())
-                              : std::string());
+  AppendJsonString(json, data ? data->source.toUtf8() : std::string());
   json += ",\"line\":" + std::to_string(data ? data->lineno : 0);
   json += ",\"opcodes\":[]}";
   return NewUtf8String(cx, json);

@@ -1,0 +1,26 @@
+DIRS += [
+    "module",
+    "rt",
+]
+
+EXPORTS.vge.webgpu += [
+    "MagmaRTAbi.h",
+    "MagmaWebGPUAbi.h",
+    "VgeDawn.h",
+    "VgeDawnCallback.h",
+    "VgeDawnEnums.h",
+    "VgeDawnWire.h",
+    "VgeShaderCache.h",
+]
+
+SOURCES += [
+    "VgeWebGPULoader.cpp",
+]
+
+include("/vge/bedrock/dawn.mozbuild")
+
+OS_LIBS += [
+    "%s/Lib/dawn_proc_static" % CONFIG["VGE_DAWN_DIR"],
+]
+
+FINAL_LIBRARY = "xul"

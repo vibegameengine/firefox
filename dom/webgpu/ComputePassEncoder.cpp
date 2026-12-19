@@ -5,21 +5,22 @@
 #include "ComputePassEncoder.h"
 
 #include "BindGroup.h"
+#include "Buffer.h"
 #include "CommandEncoder.h"
 #include "ComputePipeline.h"
 #include "ExternalTexture.h"
 #include "Utility.h"
+#include "dawn/webgpu.h"
 #include "mozilla/dom/WebGPUBinding.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
 
 namespace mozilla::webgpu {
 
 GPU_IMPL_CYCLE_COLLECTION(ComputePassEncoder, mParent)
 GPU_IMPL_JS_WRAP(ComputePassEncoder)
 
-ComputePassEncoder::ComputePassEncoder(CommandEncoder* const aParent, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId,
-                 ffi::wgpu_client_drop_compute_pass_encoder),
+ComputePassEncoder::ComputePassEncoder(CommandEncoder* const aParent,
+                                       WGPUComputePassEncoder aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuComputePassEncoderRelease),
       ChildOf(aParent) {}
 
 ComputePassEncoder::~ComputePassEncoder() = default;
@@ -28,22 +29,26 @@ void ComputePassEncoder::SetBindGroup(uint32_t aSlot,
                                       BindGroup* const aBindGroup,
                                       const uint32_t* aDynamicOffsets,
                                       size_t aDynamicOffsetsLength) {
-  RawId bindGroup = 0;
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  WGPUBindGroup bindGroup = nullptr;
   if (aBindGroup) {
     mUsedCanvasContexts.AppendElements(aBindGroup->GetCanvasContexts());
     mExternalTextures.AppendElements(aBindGroup->GetExternalTextures());
-    bindGroup = aBindGroup->GetId();
+    bindGroup = aBindGroup->GetHandle<WGPUBindGroup>();
   }
-  ffi::wgpu_client_compute_pass_encoder_set_bind_group(
-      GetClient(), GetId(), aSlot, bindGroup,
-      {aDynamicOffsets, aDynamicOffsetsLength});
+  wgpuComputePassEncoderSetBindGroup(pass, aSlot, bindGroup,
+                                     aDynamicOffsetsLength, aDynamicOffsets);
 }
 
 void ComputePassEncoder::SetBindGroup(
     uint32_t aSlot, BindGroup* const aBindGroup,
     const dom::Sequence<uint32_t>& aDynamicOffsets, ErrorResult& aRv) {
-  this->SetBindGroup(aSlot, aBindGroup, aDynamicOffsets.Elements(),
-                     aDynamicOffsets.Length());
+  SetBindGroup(aSlot, aBindGroup, aDynamicOffsets.Elements(),
+               aDynamicOffsets.Length());
 }
 
 void ComputePassEncoder::SetBindGroup(
@@ -54,47 +59,85 @@ void ComputePassEncoder::SetBindGroup(
   auto dynamicOffsets =
       GetDynamicOffsetsFromArray(aDynamicOffsetsData, aDynamicOffsetsDataStart,
                                  aDynamicOffsetsDataLength, aRv);
-
   if (dynamicOffsets.isSome()) {
-    this->SetBindGroup(aSlot, aBindGroup, dynamicOffsets->Elements(),
-                       dynamicOffsets->Length());
+    SetBindGroup(aSlot, aBindGroup, dynamicOffsets->Elements(),
+                 dynamicOffsets->Length());
   }
 }
 
 void ComputePassEncoder::SetPipeline(const ComputePipeline& aPipeline) {
-  ffi::wgpu_client_compute_pass_encoder_set_pipeline(GetClient(), GetId(),
-                                                     aPipeline.GetId());
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  wgpuComputePassEncoderSetPipeline(
+      pass, aPipeline.GetHandle<WGPUComputePipeline>());
 }
 
 void ComputePassEncoder::DispatchWorkgroups(uint32_t workgroupCountX,
                                             uint32_t workgroupCountY,
                                             uint32_t workgroupCountZ) {
-  ffi::wgpu_client_compute_pass_encoder_dispatch_workgroups(
-      GetClient(), GetId(), workgroupCountX, workgroupCountY, workgroupCountZ);
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  wgpuComputePassEncoderDispatchWorkgroups(pass, workgroupCountX,
+                                           workgroupCountY, workgroupCountZ);
 }
 
 void ComputePassEncoder::DispatchWorkgroupsIndirect(
     const Buffer& aIndirectBuffer, uint64_t aIndirectOffset) {
-  ffi::wgpu_client_compute_pass_encoder_dispatch_workgroups_indirect(
-      GetClient(), GetId(), aIndirectBuffer.GetId(), aIndirectOffset);
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  wgpuComputePassEncoderDispatchWorkgroupsIndirect(
+      pass, aIndirectBuffer.GetHandle<WGPUBuffer>(), aIndirectOffset);
 }
 
 void ComputePassEncoder::PushDebugGroup(const nsAString& aString) {
-  const NS_ConvertUTF16toUTF8 utf8(aString);
-  ffi::wgpu_client_compute_pass_encoder_push_debug_group(GetClient(), GetId(),
-                                                         utf8.get());
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  DawnString label(aString);
+  wgpuComputePassEncoderPushDebugGroup(pass, label.Get());
 }
+
 void ComputePassEncoder::PopDebugGroup() {
-  ffi::wgpu_client_compute_pass_encoder_pop_debug_group(GetClient(), GetId());
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  wgpuComputePassEncoderPopDebugGroup(pass);
 }
+
 void ComputePassEncoder::InsertDebugMarker(const nsAString& aString) {
-  const NS_ConvertUTF16toUTF8 utf8(aString);
-  ffi::wgpu_client_compute_pass_encoder_insert_debug_marker(
-      GetClient(), GetId(), utf8.get());
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  DawnString label(aString);
+  wgpuComputePassEncoderInsertDebugMarker(pass, label.Get());
 }
 
 void ComputePassEncoder::End() {
-  mParent->EndComputePass(GetId(), mUsedCanvasContexts, mExternalTextures);
+  auto* pass = GetHandle<WGPUComputePassEncoder>();
+  if (!pass) {
+    mParent->InjectEndedPassError("ComputePassEncoder is already ended");
+    return;
+  }
+  wgpuComputePassEncoderEnd(pass);
+  mParent->EndPass(mUsedCanvasContexts, mExternalTextures);
+  mUsedCanvasContexts.Clear();
+  mExternalTextures.Clear();
+  ReleaseHandle();
 }
 
 }  // namespace mozilla::webgpu

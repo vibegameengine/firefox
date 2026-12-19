@@ -1568,25 +1568,10 @@ static void DoUpgrade(Element* aElement, CustomElementDefinition* aDefinition,
 
   // 9.3. Let constructResult be the result of constructing C, with no
   //      arguments.
-  JS::Rooted<JS::Value> constructResult(RootingCx());
-  // Rethrow the exception since it might actually throw the exception from the
-  // upgrade steps back out to the caller of document.createElement.
-  aConstructor->Construct(&constructResult, aRv, "Custom Element Upgrade",
-                          CallbackFunction::eRethrowExceptions);
-  if (aRv.Failed()) {
-    return;
-  }
-
   // 9.4. If SameValue(constructResult, element) is false, then throw a
   //      TypeError.
-  Element* element;
-  // constructResult is an ObjectValue because construction with a callback
-  // always forms the return value from a JSObject.
-  if (NS_FAILED(UNWRAP_OBJECT(Element, &constructResult, element)) ||
-      element != aElement) {
-    aRv.ThrowTypeError("Custom element constructor returned a wrong element");
-    return;
-  }
+  aConstructor->ConstructDirect(aElement, aRv, "Custom Element Upgrade",
+                                CallbackFunction::eRethrowExceptions);
 }
 
 }  // anonymous namespace

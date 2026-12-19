@@ -459,4 +459,113 @@ extern JS_PUBLIC_API bool RuntimeIsBeingDestroyed();
 
 }  // namespace js
 
+namespace vge::jsapi {
+
+struct DirectHandle {
+  static constexpr uint32_t kNoIndex = ~uint32_t(0);
+  static constexpr uint8_t kFlagPromoted = 1 << 0;
+  static constexpr uint8_t kFlagYoung = 1 << 1;
+  static constexpr uint8_t kFlagRooted = 1 << 2;
+  static constexpr uint8_t kFlagGray = 1 << 3;
+  static constexpr uint8_t kFlagExposedWhileGrayPending = 1 << 4;
+
+  DirectHandle() = default;
+  DirectHandle(const DirectHandle&) = delete;
+  DirectHandle& operator=(const DirectHandle&) = delete;
+  DirectHandle(DirectHandle&&) = delete;
+  DirectHandle& operator=(DirectHandle&&) = delete;
+
+  explicit operator bool() const { return mSlot != nullptr; }
+
+  void* mSlot = nullptr;
+  JSRuntime* mRuntime = nullptr;
+  DirectHandle* mPrev = nullptr;
+  DirectHandle* mNext = nullptr;
+  uint32_t mYoungIdx = kNoIndex;
+  mutable uint32_t mStrongIdx = kNoIndex;
+  mutable uint32_t mGrayIdx = kNoIndex;
+  bool mIsLocal = false;
+  mutable uint8_t mFlags = 0;
+};
+
+JS_PUBLIC_API void DirectHandlePromote(DirectHandle& aHandle);
+JS_PUBLIC_API void DirectHandleCopy(DirectHandle& aTarget,
+                                    const DirectHandle& aSource);
+
+JS_PUBLIC_API void DirectHandleSetObject(DirectHandle& aHandle,
+                                         JSObject* aObject);
+JS_PUBLIC_API void DirectHandleClear(DirectHandle& aHandle);
+JS_PUBLIC_API JS::Realm* DirectHandleRealm(const DirectHandle& aHandle);
+JS_PUBLIC_API JSObject* DirectRealmGlobal(JS::Realm* aRealm);
+JS_PUBLIC_API void* DirectRealmNativeGlobal(JS::Realm* aRealm);
+JS_PUBLIC_API void DirectSetRealmNativeGlobal(JS::Realm* aRealm,
+                                              void* aNativeGlobal);
+
+JS_PUBLIC_API void DirectCountPath(const char* aName);
+
+JS_PUBLIC_API void* ReflectorAnchorOf(JSObject* aCell);
+JS_PUBLIC_API JSObject* AnchorReflectorCell(void* aAnchor);
+JS_PUBLIC_API JSObject* AnchorMaterializeCell(void* aAnchor,
+                                              const char* aReason);
+JS_PUBLIC_API void TraceAnchorEdge(JSTracer* aTracer, void* aAnchor,
+                                   const char* aName);
+JS_PUBLIC_API bool AnchorIsKnownLive(void* aAnchor);
+JS_PUBLIC_API void AnchorMarkLive(void* aAnchor);
+JS_PUBLIC_API bool AnchorMatchesObject(void* aAnchor, JSObject* aObject);
+JS_PUBLIC_API JS::Zone* AnchorPreserveZone(void* aAnchor);
+JS_PUBLIC_API bool IsV8WrapTarget(const void* aCache);
+JS_PUBLIC_API bool FinishExistingV8Wrap(JSContext* aCx, void* aAnchor);
+JS_PUBLIC_API void* CreateDOMReflectorV8(JSContext* aCx,
+                                         const JSClass* aClass,
+                                         JS::Handle<JSObject*> aProto,
+                                         void* aNative);
+
+struct DirectEntryState {
+  DirectEntryState() = default;
+  DirectEntryState(const DirectEntryState&) = delete;
+  DirectEntryState& operator=(const DirectEntryState&) = delete;
+
+  JS::Realm* mOldRealm = nullptr;
+  void* mOldReporter = nullptr;
+  bool mActive = false;
+  bool mCallerHidden = false;
+  alignas(8) unsigned char mTryCatch[64];
+};
+
+using DirectEntryReporter = void (*)(JSContext* aCx, JSErrorReport* aReport);
+using DirectExceptionSink = void (*)(JSContext* aCx, JSErrorReport* aReport,
+                                     const char* aToString,
+                                     JS::Handle<JS::Value> aException,
+                                     JS::Handle<JSObject*> aStack,
+                                     void* aClosure);
+
+JS_PUBLIC_API void DirectEnterEntry(JSContext* aCx, JS::Realm* aRealm,
+                                    DirectEntryReporter aReporter,
+                                    DirectEntryState& aState);
+JS_PUBLIC_API void DirectEntryUnhideCaller(JSContext* aCx,
+                                           DirectEntryState& aState);
+JS_PUBLIC_API bool DirectEntryHasException(const DirectEntryState& aState);
+JS_PUBLIC_API JS::Realm* DirectEntryExceptionRealm(JSContext* aCx,
+                                                   DirectEntryState& aState);
+JS_PUBLIC_API void DirectEntryAdoptPending(JSContext* aCx,
+                                           DirectEntryState& aState);
+JS_PUBLIC_API void DirectEntryReport(JSContext* aCx, DirectEntryState& aState,
+                                     DirectExceptionSink aSink,
+                                     void* aClosure);
+JS_PUBLIC_API void DirectEntryToPending(JSContext* aCx,
+                                        DirectEntryState& aState);
+JS_PUBLIC_API void* DirectEntryTakeException(JSContext* aCx,
+                                             DirectEntryState& aState);
+JS_PUBLIC_API void DirectLeaveEntry(JSContext* aCx, DirectEntryState& aState);
+
+JS_PUBLIC_API void DirectV8ExceptionFree(void* aException);
+JS_PUBLIC_API void* DirectV8ExceptionClone(void* aException);
+JS_PUBLIC_API void DirectV8ExceptionSetPending(JSContext* aCx,
+                                               void* aException);
+JS_PUBLIC_API void DirectV8ExceptionThrow(JSContext* aCx, void* aException);
+JS_PUBLIC_API JS::Value DirectV8ExceptionValue(JSContext* aCx,
+                                               void* aException);
+
+}  // namespace vge::jsapi
+
 #endif /* js_TracingAPI_h */

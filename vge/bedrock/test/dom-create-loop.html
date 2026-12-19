@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head><title>dom create loop</title></head>
+<body>
+<script>
+const ops = {
+  text: () => document.createTextNode(""),
+  element: () => document.createElement("span"),
+  event: () => new Event("x"),
+};
+const make = ops[location.hash.slice(1)] || ops.text;
+const end = performance.now() + 14000;
+let created = 0;
+function frame() {
+  const stop = performance.now() + 12;
+  const keep = [];
+  while (performance.now() < stop) {
+    keep.push(make());
+    created++;
+  }
+  if (performance.now() < end) {
+    requestAnimationFrame(frame);
+  } else {
+    console.log(`domcreate ${created}`);
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

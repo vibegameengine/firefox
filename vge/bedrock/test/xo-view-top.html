@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<script>
+const frame = document.createElement("iframe");
+const otherPort = String(Number(location.port) + 1);
+frame.src = `http://localhost:${otherPort}/xo-view-frame.html`;
+function report(name, action) {
+  try {
+    console.log(`ccwarg xo-${name} ${action()}`);
+  } catch (e) {
+    console.log(`ccwarg xo-${name} threw ${e.name}: ${e.message}`);
+  }
+}
+let messageSource = null;
+let loaded = false;
+window.addEventListener("message", (e) => {
+  if (messageSource === null && e.data === "from-frame") {
+    messageSource = [e.data, e.source === frame.contentWindow, e.source === window].join(" ");
+    if (loaded) run();
+  }
+});
+frame.onload = () => {
+  loaded = true;
+  if (messageSource !== null) run();
+};
+function run() {
+  const other = frame.contentWindow;
+  report("message-source", () => messageSource);
+  report("clone-window", () => {
+    window.postMessage(other, "*");
+    return "posted";
+  });
+  report("cross-origin", () => {
+    try {
+      return String(other.document === undefined);
+    } catch (e) {
+      return `document ${e.name}`;
+    }
+  });
+  report("mouse-view", () => {
+    const event = new MouseEvent("x", { view: other });
+    return [event.view === other, event.view === null, event.view === window].join(" ");
+  });
+  report("ui-view", () => {
+    const event = new UIEvent("x", { view: other });
+    return [event.view === other, event.view === null].join(" ");
+  });
+  report("init-mouse-view", () => {
+    const event = document.createEvent("MouseEvent");
+    event.initMouseEvent("x", true, true, other, 0, 0, 0, 0, 0, false, false, false, false, 0, null);
+    return [event.view === other, event.view === null].join(" ");
+  });
+  report("window-as-dictionary", () => String(new Event("x", other).bubbles));
+  report("location-as-dictionary", () => String(new Event("x", other.location).bubbles));
+  report("same-view", () => {
+    const event = new MouseEvent("x", { view: window });
+    return String(event.view === window);
+  });
+  console.log("ccwarg done");
+  setTimeout(() => window.close(), 100);
+}
+document.body.appendChild(frame);
+</script>

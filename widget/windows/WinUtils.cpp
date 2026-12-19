@@ -1465,8 +1465,10 @@ uint32_t WinUtils::IsTouchDeviceSupportPresent() {
 
 /* static */
 uint32_t WinUtils::GetMaxTouchPoints() {
-  if (IsTouchDeviceSupportPresent()) {
-    return GetSystemMetrics(SM_MAXIMUMTOUCHES);
+  const int32_t touchCapabilities = ::GetSystemMetrics(SM_DIGITIZER);
+  const int32_t touchFlags = NID_EXTERNAL_TOUCH | NID_INTEGRATED_TOUCH;
+  if ((touchCapabilities & NID_READY) && (touchCapabilities & touchFlags)) {
+    return ::GetSystemMetrics(SM_MAXIMUMTOUCHES);
   }
   return 0;
 }

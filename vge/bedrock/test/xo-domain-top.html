@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<script>
+function report(name, action) {
+  try {
+    console.log(`ccwarg dom-${name} ${action()}`);
+  } catch (e) {
+    console.log(`ccwarg dom-${name} threw ${e.name}`);
+  }
+}
+const frame = document.createElement("iframe");
+frame.src = "xo-domain-frame.html";
+window.addEventListener("message", (e) => {
+  if (e.data !== "domain-set") {
+    return;
+  }
+  const kept = window.keptWindow;
+  report("kept-document-after", () => String(typeof kept.document.title));
+  report("kept-location-href-after", () => String(typeof kept.location.href));
+  report("kept-closed-after", () => String(kept.closed));
+  report("fresh-document-after", () => String(typeof frame.contentWindow.document.title));
+  report("mouse-view-after", () => String(new MouseEvent("x", { view: kept }).view === kept));
+  console.log("ccwarg done");
+  setTimeout(() => window.close(), 100);
+});
+frame.onload = () => {
+  window.keptWindow = frame.contentWindow;
+  report("kept-document-before", () => String(typeof window.keptWindow.document.title));
+  window.keptWindow.postMessage("set-domain", "*");
+};
+document.body.appendChild(frame);
+</script>

@@ -35,14 +35,19 @@ enum ReflectOp : int {
 
 struct ProxyRecord {
   bool lazyProto = false;
-  bool callable = false;
+  bool globalProxy = false;
 };
 
 struct RuntimeState {
   JSRuntime* runtime = nullptr;
   v8::Global<v8::ObjectTemplate> plainTemplate;
+  v8::Global<v8::ObjectTemplate> indexedOnlyTemplate;
+  v8::Global<v8::ObjectTemplate> nonMaskingNamedTemplate;
   v8::Global<v8::ObjectTemplate> callableTemplate;
+  v8::Global<v8::ObjectTemplate> callableHandlerTemplate;
+  v8::Global<v8::ObjectTemplate> arrayHandlerTemplate;
   v8::Global<v8::ObjectTemplate> undetectableTemplate;
+  v8::Global<v8::ObjectTemplate> namedVisibilityTemplate;
   v8::Global<v8::Context> intrinsics;
   v8::Global<v8::Function> reflect[kReflectCount];
   std::unordered_map<ObjectCell*, ProxyRecord> proxies;
@@ -51,6 +56,7 @@ struct RuntimeState {
   std::unordered_set<JS::Compartment*> nukedOutgoing;
   std::unordered_set<ObjectCell*> syncingPrototype;
   const JSClass* windowProxyClass = nullptr;
+  v8::Global<v8::Object> nextGlobalProxy;
 };
 
 RuntimeState& State();

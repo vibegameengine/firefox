@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head><title>window globals</title></head>
+<body>
+<iframe id="frame" srcdoc="<p>frame</p>"></iframe>
+<script>
+const results = [];
+const check = (name, fn) => {
+  let outcome;
+  try {
+    outcome = JSON.stringify(fn());
+  } catch (error) {
+    outcome = `throws ${error.name}: ${error.message}`;
+  }
+  results.push(`${name} ${outcome}`);
+};
+check("in-before", () => "DOMParser" in window);
+check("descriptor-before", () => {
+  const d = Object.getOwnPropertyDescriptor(window, "TextDecoder");
+  return d && [typeof d.value, d.writable, d.enumerable, d.configurable];
+});
+check("typeof-element", () => typeof HTMLElement);
+check("same-object", () => window.HTMLDivElement === HTMLDivElement);
+check("instanceof", () => document.body instanceof HTMLBodyElement);
+check("assign-before-access", () => {
+  window.XMLSerializer = 42;
+  return window.XMLSerializer;
+});
+check("delete-before-access", () => {
+  const removed = delete window.ImageData;
+  return [removed, typeof window.ImageData, "ImageData" in window];
+});
+check("redefine", () => {
+  Object.defineProperty(window, "Blob", { value: "mine", configurable: true });
+  return window.Blob;
+});
+check("names-listed", () => Object.getOwnPropertyNames(window).includes("MutationObserver"));
+check("not-enumerable", () => Object.keys(window).includes("MutationObserver"));
+check("for-in", () => {
+  for (const key in window) if (key === "Range") return "listed";
+  return "not listed";
+});
+check("unknown-global", () => typeof SomethingThatDoesNotExist);
+check("reference-error", () => SomethingThatDoesNotExist);
+check("frame-globals", () => {
+  const w = document.getElementById("frame").contentWindow;
+  return [typeof w.HTMLElement, w.HTMLElement !== HTMLElement, w.document.body instanceof w.HTMLBodyElement];
+});
+check("var-shadow", () => {
+  globalThis.eval("var URLSearchParams = 'shadow';");
+  return URLSearchParams;
+});
+check("builtins", () => [typeof Math.max, typeof JSON.parse, typeof Array.from]);
+check("named-access", () => typeof window.frame);
+for (const line of results) console.log(`wgcheck ${line}`);
+console.log("wgcheck done");
+</script>
+</body>
+</html>

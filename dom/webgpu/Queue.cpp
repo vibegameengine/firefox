@@ -5,25 +5,35 @@
 #include "Queue.h"
 
 #include <algorithm>
+#include <vector>
 
 #include "CommandBuffer.h"
 #include "CommandEncoder.h"
+#include "Device.h"
 #include "ExternalTexture.h"
+#include "PromiseHelpers.h"
+#include "TextureUtils.h"
 #include "Utility.h"
+#include "dawn/webgpu.h"
 #include "ipc/WebGPUChild.h"
+#include "vge/webgpu/VgeDawnCallback.h"
+#include "vge/webgpu/VgeDawnEnums.h"
 #include "mozilla/Casting.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/dom/BufferSourceBinding.h"
 #include "mozilla/dom/HTMLCanvasElement.h"
 #include "mozilla/dom/HTMLImageElement.h"
+#include "mozilla/dom/HTMLVideoElement.h"
 #include "mozilla/dom/ImageBitmap.h"
 #include "mozilla/dom/OffscreenCanvas.h"
+#include "mozilla/dom/VideoFrame.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/PromiseNativeHandler.h"
 #include "mozilla/dom/UnionTypes.h"
 #include "mozilla/dom/WebGLTexelConversions.h"
 #include "mozilla/dom/WebGLTypes.h"
 #include "mozilla/dom/WebGPUBinding.h"
+#include "mozilla/gfx/Swizzle.h"
 #include "mozilla/ipc/SharedMemoryHandle.h"
 #include "mozilla/ipc/SharedMemoryMapping.h"
 #include "nsLayoutUtils.h"
@@ -33,8 +43,8 @@ namespace mozilla::webgpu {
 GPU_IMPL_CYCLE_COLLECTION(Queue, mParent)
 GPU_IMPL_JS_WRAP(Queue)
 
-Queue::Queue(Device* const aParent, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId, ffi::wgpu_client_drop_queue),
+Queue::Queue(Device* const aParent, WGPUQueue aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuQueueRelease),
       ChildOf(aParent) {}
 
 Queue::~Queue() = default;
@@ -71,40 +81,23 @@ NS_IMPL_ISUPPORTS0(ExternalTextureWorkDoneHandler)
 
 void Queue::Submit(
     const dom::Sequence<OwningNonNull<CommandBuffer>>& aCommandBuffers) {
-  nsTArray<RawId> list(aCommandBuffers.Length());
+  std::vector<WGPUCommandBuffer> list;
+  list.reserve(aCommandBuffers.Length());
   nsTArray<RefPtr<ExternalTexture>> externalTextures;
   for (uint32_t i = 0; i < aCommandBuffers.Length(); ++i) {
-    auto idMaybe = aCommandBuffers[i]->Commit();
-
-    // Generate a validation error if any external texture used by any command
-    // buffer is expired. Technically this is a Device timeline step, but since
-    // the external texture's expired state is only set on the content timeline
-    // it is functionally equivalent to check here and raise any error on the
-    // device timeline. A compromised content process could skip this step, but
-    // equally it could skip setting the external texture's expired state even
-    // if this check were performed on the server side.
-    // https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit
     for (const auto& externalTexture :
          aCommandBuffers[i]->GetExternalTextures()) {
       if (externalTexture->IsExpired()) {
-        ffi::wgpu_report_validation_error(GetClient(), mParent->GetId(),
-                                          "External texture is expired");
+        mParent->InjectValidationError("External texture is expired");
         return;
       }
     }
     externalTextures.AppendElements(aCommandBuffers[i]->GetExternalTextures());
-
-    if (idMaybe) {
-      list.AppendElement(idMaybe);
-    }
+    list.push_back(aCommandBuffers[i]->Commit());
   }
 
-  nsTArray<RawId> externalTextureSourceIds;
-  for (auto& externalTexture : externalTextures) {
-    externalTextureSourceIds.AppendElement(externalTexture->Source()->GetId());
-  }
-
-  GetChild()->QueueSubmit(GetId(), list, externalTextureSourceIds);
+  wgpuQueueSubmit(GetHandle<WGPUQueue>(), list.size(), list.data());
+  GetChild()->ScheduleDawnFlush();
 
   if (!externalTextures.IsEmpty()) {
     for (const auto& externalTexture : externalTextures) {
@@ -133,10 +126,13 @@ already_AddRefed<dom::Promise> Queue::OnSubmittedWorkDone(ErrorResult& aRv) {
     return nullptr;
   }
 
-  ffi::wgpu_client_on_submitted_work_done(GetClient(), mParent->GetId(),
-                                          GetId());
-
-  GetChild()->EnqueueOnSubmittedWorkDonePromise(GetId(), promise);
+  wgpuQueueOnSubmittedWorkDone(
+      GetHandle<WGPUQueue>(),
+      vge::webgpu::OnceCallback<WGPUQueueWorkDoneCallbackInfo>(
+          [promise](WGPUQueueWorkDoneStatus, WGPUStringView) {
+            promise::MaybeResolveWithUndefined(RefPtr(promise));
+          }));
+  GetChild()->ScheduleDawnFlush();
 
   return promise.forget();
 }
@@ -146,12 +142,6 @@ void Queue::WriteBuffer(
     const dom::MaybeSharedArrayBufferOrMaybeSharedArrayBufferView& aData,
     uint64_t aDataOffset, const dom::Optional<uint64_t>& aSize,
     ErrorResult& aRv) {
-  if (!aBuffer.GetId()) {
-    // Invalid buffers are unknown to the parent -- don't try to write
-    // to them.
-    return;
-  }
-
   size_t elementByteSize = 1;
   if (aData.IsArrayBufferView()) {
     auto type = aData.GetAsArrayBufferView().Type();
@@ -161,111 +151,66 @@ void Queue::WriteBuffer(
   }
   dom::ProcessTypedArraysFixed(aData, [&, elementByteSize](
                                           const Span<const uint8_t>& aData) {
-    uint64_t byteLength = aData.Length();
-
-    auto checkedByteOffset =
-        CheckedInt<uint64_t>(aDataOffset) * elementByteSize;
-    if (!checkedByteOffset.isValid()) {
-      aRv.ThrowOperationError("offset x element size overflows");
-      return;
-    }
-    auto offset = checkedByteOffset.value();
-
-    size_t size;
-    if (aSize.WasPassed()) {
-      const auto checkedByteSize =
-          CheckedInt<size_t>(aSize.Value()) * elementByteSize;
-      if (!checkedByteSize.isValid()) {
-        aRv.ThrowOperationError("write size x element size overflows");
-        return;
-      }
-      size = checkedByteSize.value();
-    } else {
-      const auto checkedByteSize = CheckedInt<size_t>(byteLength) - offset;
-      if (!checkedByteSize.isValid()) {
-        aRv.ThrowOperationError("data byte length - offset underflows");
-        return;
-      }
-      size = checkedByteSize.value();
-    }
-
-    auto checkedByteEnd = CheckedInt<uint64_t>(offset) + size;
-    if (!checkedByteEnd.isValid() || checkedByteEnd.value() > byteLength) {
-      aRv.ThrowOperationError(
-          nsPrintfCString("Wrong data size %" PRIuPTR, size));
-      return;
-    }
-
-    if (size % 4 != 0) {
-      aRv.ThrowOperationError("Byte size must be a multiple of 4");
-      return;
-    }
-
-    if (size < 1024) {
-      ipc::ByteBuf bb{};
-      bb.Allocate(size);
-      memcpy(bb.mData, aData.Elements() + offset, size);
-      auto data_buffer_index = GetChild()->QueueDataBuffer(std::move(bb));
-      ffi::wgpu_queue_write_buffer_inline(GetClient(), GetId(), aBuffer.GetId(),
-                                          aBufferOffset, data_buffer_index);
-      return;
-    }
-
-    mozilla::ipc::MutableSharedMemoryHandle handle;
-    if (size != 0) {
-      handle = mozilla::ipc::shared_memory::Create(size);
-      auto mapping = handle.Map();
-      if (!handle || !mapping) {
-        aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
-        return;
-      }
-
-      memcpy(mapping.DataAs<uint8_t>(), aData.Elements() + offset, size);
-    }
-    auto shmem_handle_index = GetChild()->QueueShmemHandle(std::move(handle));
-    ffi::wgpu_queue_write_buffer_via_shmem(GetClient(), GetId(),
-                                           aBuffer.GetId(), aBufferOffset,
-                                           shmem_handle_index);
+    WriteBufferBytes(aBuffer, aBufferOffset, aData, elementByteSize,
+                     aDataOffset, aSize, aRv);
   });
 }
 
-static CheckedInt<size_t> ComputeApproxSize(
-    const dom::GPUTexelCopyTextureInfo& aDestination,
-    const dom::GPUTexelCopyBufferLayout& aDataLayout,
-    const ffi::WGPUExtent3d& extent,
-    const ffi::WGPUTextureFormatBlockInfo& info) {
-  // The spec's algorithm for [validating linear texture data][vltd] computes
-  // an exact size for the transfer. wgpu implements the algorithm and will
-  // fully validate the operation as described in the spec.
-  //
-  // Here, we just want to avoid copying excessive amounts of data in the case
-  // where the transfer will use only a small portion of the buffer. So we
-  // compute an approximation that will be at least the actual transfer size
-  // for any valid request. Then we copy the smaller of the approximated size
-  // or the remainder of the buffer.
-  //
-  // [vltd]:
-  // https://www.w3.org/TR/webgpu/#abstract-opdef-validating-linear-texture-data
+void Queue::WriteBuffer(const Buffer& aBuffer, uint64_t aBufferOffset,
+                        const dom::BufferSourceView& aData,
+                        uint64_t aDataOffset,
+                        const dom::Optional<uint64_t>& aSize,
+                        ErrorResult& aRv) {
+  WriteBufferBytes(aBuffer, aBufferOffset, aData.mBytes, aData.mElementSize,
+                   aDataOffset, aSize, aRv);
+}
 
-  // VLTD requires that width/height are multiples of the block size.
-  auto widthInBlocks = extent.width / info.width;
-  auto heightInBlocks = extent.height / info.height;
-  auto bytesInLastRow = CheckedInt<size_t>(widthInBlocks) * info.copy_size;
+void Queue::WriteBufferBytes(const Buffer& aBuffer, uint64_t aBufferOffset,
+                             Span<const uint8_t> aData, size_t aElementSize,
+                             uint64_t aDataOffset,
+                             const dom::Optional<uint64_t>& aSize,
+                             ErrorResult& aRv) {
+  uint64_t byteLength = aData.Length();
 
-  // VLTD requires bytesPerRow present if heightInBlocks > 1.
-  auto bytesPerRow = CheckedInt<size_t>(aDataLayout.mBytesPerRow.WasPassed()
-                                            ? aDataLayout.mBytesPerRow.Value()
-                                            : bytesInLastRow);
-
-  if (extent.depth_or_array_layers > 1) {
-    // VLTD requires rowsPerImage present if layers > 1
-    auto rowsPerImage = aDataLayout.mRowsPerImage.WasPassed()
-                            ? aDataLayout.mRowsPerImage.Value()
-                            : heightInBlocks;
-    return bytesPerRow * rowsPerImage * extent.depth_or_array_layers;
-  } else {
-    return bytesPerRow * heightInBlocks;
+  auto checkedByteOffset = CheckedInt<uint64_t>(aDataOffset) * aElementSize;
+  if (!checkedByteOffset.isValid()) {
+    aRv.ThrowOperationError("offset x element size overflows");
+    return;
   }
+  auto offset = checkedByteOffset.value();
+
+  size_t size;
+  if (aSize.WasPassed()) {
+    const auto checkedByteSize =
+        CheckedInt<size_t>(aSize.Value()) * aElementSize;
+    if (!checkedByteSize.isValid()) {
+      aRv.ThrowOperationError("write size x element size overflows");
+      return;
+    }
+    size = checkedByteSize.value();
+  } else {
+    const auto checkedByteSize = CheckedInt<size_t>(byteLength) - offset;
+    if (!checkedByteSize.isValid()) {
+      aRv.ThrowOperationError("data byte length - offset underflows");
+      return;
+    }
+    size = checkedByteSize.value();
+  }
+
+  auto checkedByteEnd = CheckedInt<uint64_t>(offset) + size;
+  if (!checkedByteEnd.isValid() || checkedByteEnd.value() > byteLength) {
+    aRv.ThrowOperationError(nsPrintfCString("Wrong data size %" PRIuPTR, size));
+    return;
+  }
+
+  if (size % 4 != 0) {
+    aRv.ThrowOperationError("Byte size must be a multiple of 4");
+    return;
+  }
+
+  wgpuQueueWriteBuffer(GetHandle<WGPUQueue>(), aBuffer.GetHandle<WGPUBuffer>(),
+                       aBufferOffset, aData.Elements() + offset, size);
+  GetChild()->ScheduleDawnFlush();
 }
 
 void Queue::WriteTexture(
@@ -273,62 +218,32 @@ void Queue::WriteTexture(
     const dom::MaybeSharedArrayBufferOrMaybeSharedArrayBufferView& aData,
     const dom::GPUTexelCopyBufferLayout& aDataLayout,
     const dom::GPUExtent3D& aSize, ErrorResult& aRv) {
-  ffi::WGPUTexelCopyTextureInfo copyView = {};
-  CommandEncoder::ConvertTextureCopyViewToFFI(aDestination, &copyView);
-  ffi::WGPUFfiTexelCopyBufferLayout dataLayout = {};
-  CommandEncoder::ConvertTextureDataLayoutToFFI(aDataLayout, &dataLayout);
-  dataLayout.offset = 0;  // our Shmem has the contents starting from 0.
-  ffi::WGPUExtent3d extent = {};
-  ConvertExtent3DToFFI(aSize, &extent);
-
-  auto format = ConvertTextureFormat(aDestination.mTexture->Format());
-  auto aspect = ConvertTextureAspect(aDestination.mAspect);
-  ffi::WGPUTextureFormatBlockInfo info = {};
-  bool valid = ffi::wgpu_texture_format_get_block_info(format, aspect, &info);
-  CheckedInt<size_t> approxSize;
-  if (valid) {
-    approxSize = ComputeApproxSize(aDestination, aDataLayout, extent, info);
-  } else {
-    // This happens when the caller does not indicate a single aspect to
-    // target in a multi-aspect texture. It needs to be validated on the
-    // device timeline, so proceed without an estimated size for now
-    approxSize = CheckedInt<size_t>(SIZE_MAX) + 1;
+  const WGPUExtent3D extent = ConvertExtent(aSize);
+  const WGPUTexelCopyTextureInfo destination =
+      ConvertTexelCopyTexture(aDestination);
+  WGPUTexelCopyBufferLayout layout;
+  if (const char* error = ConvertTexelCopyBufferLayout(aDataLayout, &layout)) {
+    mParent->InjectValidationError(error);
+    return;
   }
 
   dom::ProcessTypedArraysFixed(aData, [&](const Span<const uint8_t>& aData) {
-    const auto checkedSize =
-        CheckedInt<size_t>(aData.Length()) - aDataLayout.mOffset;
-    size_t size;
-    if (checkedSize.isValid() && approxSize.isValid()) {
-      size = std::min(checkedSize.value(), approxSize.value());
-    } else if (checkedSize.isValid()) {
-      size = checkedSize.value();
-    } else {
-      // CheckedSize is invalid when the caller-provided offset was past the
-      // end of their buffer. Maintain that condition, and fail the operation
-      // on the device timeline.
-      dataLayout.offset = 1;
-      size = 0;
+    if (layout.offset > aData.Length()) {
+      mParent->InjectValidationError("Data offset is too large");
+      return;
     }
-
-    mozilla::ipc::MutableSharedMemoryHandle handle;
-    if (size != 0) {
-      handle = mozilla::ipc::shared_memory::Create(size);
-      auto mapping = handle.Map();
-      if (!handle || !mapping) {
-        aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
-        return;
-      }
-
-      memcpy(mapping.DataAs<uint8_t>(), aData.Elements() + aDataLayout.mOffset,
-             size);
-    } else {
-      handle = mozilla::ipc::MutableSharedMemoryHandle();
-    }
-
-    auto shmem_handle_index = GetChild()->QueueShmemHandle(std::move(handle));
-    ffi::wgpu_queue_write_texture_via_shmem(
-        GetClient(), GetId(), copyView, dataLayout, extent, shmem_handle_index);
+    const uint8_t* data = aData.Elements() + layout.offset;
+    const size_t available = aData.Length() - static_cast<size_t>(layout.offset);
+    WGPUTexelCopyBufferLayout sentLayout = layout;
+    sentLayout.offset = 0;
+    const size_t upperBound = EstimateWriteTextureBytesUpperBound(
+        sentLayout, extent,
+        vge::webgpu::ToDawn(aDestination.mTexture->Format()),
+        destination.aspect);
+    const size_t size = std::min(available, upperBound);
+    wgpuQueueWriteTexture(GetHandle<WGPUQueue>(), &destination, data, size,
+                          &sentLayout, &extent);
+    GetChild()->ScheduleDawnFlush();
   });
 }
 
@@ -393,7 +308,12 @@ void Queue::CopyExternalImageToTexture(
     return;
   }
 
-  const uint32_t surfaceFlags = nsLayoutUtils::SFE_ALLOW_NON_PREMULT;
+  uint32_t surfaceFlags = nsLayoutUtils::SFE_ALLOW_NON_PREMULT;
+  if (aSource.mSource.GetType() ==
+          decltype(aSource.mSource)::Type::eHTMLImageElement &&
+      aDestination.mPremultipliedAlpha) {
+    surfaceFlags = 0;
+  }
   SurfaceFromElementResult sfeResult;
   switch (aSource.mSource.GetType()) {
     case decltype(aSource.mSource)::Type::eImageBitmap: {
@@ -414,6 +334,26 @@ void Queue::CopyExternalImageToTexture(
       }
 
       sfeResult = nsLayoutUtils::SurfaceFromElement(image, surfaceFlags);
+      break;
+    }
+    case decltype(aSource.mSource)::Type::eHTMLVideoElement: {
+      const auto& video = aSource.mSource.GetAsHTMLVideoElement();
+      if (video->VideoWidth() == 0 || video->VideoHeight() == 0) {
+        aRv.ThrowInvalidStateError("Zero-sized HTMLVideoElement");
+        return;
+      }
+
+      sfeResult = nsLayoutUtils::SurfaceFromElement(video, surfaceFlags);
+      break;
+    }
+    case decltype(aSource.mSource)::Type::eVideoFrame: {
+      const auto& videoFrame = aSource.mSource.GetAsVideoFrame();
+      if (videoFrame->CodedWidth() == 0 || videoFrame->CodedHeight() == 0) {
+        aRv.ThrowInvalidStateError("Zero-sized VideoFrame");
+        return;
+      }
+
+      sfeResult = nsLayoutUtils::SurfaceFromVideoFrame(videoFrame, surfaceFlags);
       break;
     }
     case decltype(aSource.mSource)::Type::eHTMLCanvasElement: {
@@ -497,9 +437,8 @@ void Queue::CopyExternalImageToTexture(
     return;
   }
 
-  ffi::WGPUExtent3d extent = {};
-  ConvertExtent3DToFFI(aCopySize, &extent);
-  if (extent.depth_or_array_layers > 1) {
+  const WGPUExtent3D extent = ConvertExtent(aCopySize);
+  if (extent.depthOrArrayLayers > 1) {
     aRv.ThrowOperationError("Depth is greater than 1");
     return;
   }
@@ -542,63 +481,135 @@ void Queue::CopyExternalImageToTexture(
     return;
   }
 
-  if (!aDestination.mTexture->mBytesPerBlock) {
-    // TODO(bug 1781071) This should emmit a GPUValidationError on the device
-    // timeline.
-    aRv.ThrowInvalidStateError("Invalid destination format");
+  const TexelBlockInfo blockInfo = GetTexelBlockInfoForCopy(
+      vge::webgpu::ToDawn(aDestination.mTexture->Format()),
+      WGPUTextureAspect_All);
+  if (blockInfo.byteSize == 0 || blockInfo.width != 1) {
+    mParent->InjectValidationError("Invalid destination format");
     return;
   }
 
-  // Note: This assumes bytes per block == bytes per pixel which is the case
-  // here because the spec only allows non-compressed texture formats for the
-  // destination.
-  const auto dstStride = CheckedInt<uint32_t>(extent.width) *
-                         aDestination.mTexture->mBytesPerBlock.value();
-  const auto dstByteLength = dstStride * extent.height;
-  if (!dstStride.isValid() || !dstByteLength.isValid()) {
+  const auto dstStride =
+      CheckedInt<uint32_t>(extent.width) * blockInfo.byteSize;
+  if (!dstStride.isValid()) {
     aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
     return;
   }
-
-  auto handle = mozilla::ipc::shared_memory::Create(dstByteLength.value());
-  auto mapping = handle.Map();
-  if (!handle || !mapping) {
+  const auto dstByteLength =
+      CheckedInt<size_t>(dstStride.value()) * extent.height;
+  if (!dstByteLength.isValid()) {
     aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
     return;
   }
 
   const int32_t pixelSize = gfx::BytesPerPixel(surfaceFormat);
-  auto* dstBegin = mapping.DataAs<uint8_t>();
   const auto* srcBegin =
       map.GetData() + srcOriginX * pixelSize + srcOriginY * map.GetStride();
-  const auto srcOriginPos = gl::OriginPos::TopLeft;
   const auto srcStride = AssertedCast<uint32_t>(map.GetStride());
-  const auto dstOriginPos =
-      aSource.mFlipY ? gl::OriginPos::BottomLeft : gl::OriginPos::TopLeft;
-  bool wasTrivial;
-
   auto dstStrideVal = dstStride.value();
 
-  if (!ConvertImage(dstWidth, dstHeight, srcBegin, srcStride, srcOriginPos,
-                    srcFormat, srcPremultiplied, dstBegin, dstStrideVal,
-                    dstOriginPos, dstFormat, aDestination.mPremultipliedAlpha,
-                    dom::PredefinedColorSpace::Srgb,
-                    dom::PredefinedColorSpace::Srgb, &wasTrivial)) {
-    MOZ_ASSERT_UNREACHABLE("ConvertImage failed!");
-    aRv.ThrowInvalidStateError(
-        nsPrintfCString("Failed to convert source to destination format "
-                        "(%i/%i), please file a bug!",
-                        (int)srcFormat, (int)dstFormat));
+  WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+  layout.offset = 0;
+  layout.rowsPerImage = dstHeight;
+  const WGPUTexelCopyTextureInfo destination =
+      ConvertTexelCopyTexture(aDestination);
+
+  const bool exactAlphaFormat =
+      surfaceFormat == gfx::SurfaceFormat::B8G8R8A8 ||
+      surfaceFormat == gfx::SurfaceFormat::R8G8B8A8;
+  if (exactAlphaFormat && srcFormat == dstFormat &&
+      srcPremultiplied == aDestination.mPremultipliedAlpha && !aSource.mFlipY) {
+    layout.bytesPerRow = srcStride;
+    const size_t dataSize =
+        static_cast<size_t>(srcStride) * (dstHeight - 1) + dstStrideVal;
+    wgpuQueueWriteTexture(GetHandle<WGPUQueue>(), &destination, srcBegin,
+                          dataSize, &layout, &extent);
+    GetChild()->ScheduleDawnFlush();
     return;
   }
 
-  ffi::WGPUFfiTexelCopyBufferLayout dataLayout = {0, &dstStrideVal, &dstHeight};
-  ffi::WGPUTexelCopyTextureInfo copyView = {};
-  CommandEncoder::ConvertTextureCopyViewToFFI(aDestination, &copyView);
+  uint8_t* dstBegin = GetChild()->AcquireUploadScratch(dstByteLength.value());
+  if (!dstBegin) {
+    aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
+    return;
+  }
 
-  auto shmem_handle_index = GetChild()->QueueShmemHandle(std::move(handle));
-  ffi::wgpu_queue_write_texture_via_shmem(
-      GetClient(), GetId(), copyView, dataLayout, extent, shmem_handle_index);
+  const bool canSimd =
+      (srcFormat == WebGLTexelFormat::BGRA8 ||
+       srcFormat == WebGLTexelFormat::RGBA8) &&
+      (dstFormat == WebGLTexelFormat::BGRA8 ||
+       dstFormat == WebGLTexelFormat::RGBA8) &&
+      dstWidth <= static_cast<uint32_t>(INT32_MAX / 4) &&
+      dstHeight <= static_cast<uint32_t>(INT32_MAX) &&
+      srcStride <= static_cast<uint32_t>(INT32_MAX);
+  bool convertedOk = false;
+  if (canSimd) {
+    const gfx::SurfaceFormat dstSurfaceFormat =
+        dstFormat == WebGLTexelFormat::RGBA8 ? gfx::SurfaceFormat::R8G8B8A8
+                                             : gfx::SurfaceFormat::B8G8R8A8;
+    const gfx::IntSize copyIntSize(static_cast<int32_t>(dstWidth),
+                                   static_cast<int32_t>(dstHeight));
+    const int32_t srcStrideInt = static_cast<int32_t>(srcStride);
+    const int32_t dstStrideInt = static_cast<int32_t>(dstStrideVal);
+    if (srcPremultiplied == aDestination.mPremultipliedAlpha) {
+      convertedOk =
+          aSource.mFlipY
+              ? gfx::SwizzleYFlipData(srcBegin, srcStrideInt, surfaceFormat,
+                                      dstBegin, dstStrideInt, dstSurfaceFormat,
+                                      copyIntSize)
+              : gfx::SwizzleData(srcBegin, srcStrideInt, surfaceFormat,
+                                 dstBegin, dstStrideInt, dstSurfaceFormat,
+                                 copyIntSize);
+    } else if (exactAlphaFormat && !srcPremultiplied) {
+      convertedOk =
+          aSource.mFlipY
+              ? gfx::PremultiplyYFlipData(srcBegin, srcStrideInt, surfaceFormat,
+                                          dstBegin, dstStrideInt,
+                                          dstSurfaceFormat, copyIntSize)
+              : gfx::PremultiplyData(srcBegin, srcStrideInt, surfaceFormat,
+                                     dstBegin, dstStrideInt, dstSurfaceFormat,
+                                     copyIntSize);
+    } else if (exactAlphaFormat && srcPremultiplied) {
+      if (!aSource.mFlipY) {
+        convertedOk = gfx::UnpremultiplyData(srcBegin, srcStrideInt,
+                                             surfaceFormat, dstBegin,
+                                             dstStrideInt, dstSurfaceFormat,
+                                             copyIntSize);
+      } else if (auto rowFn =
+                     gfx::UnpremultiplyRow(surfaceFormat, dstSurfaceFormat)) {
+        for (uint32_t y = 0; y < dstHeight; ++y) {
+          const uint8_t* srcRow =
+              srcBegin + static_cast<size_t>(dstHeight - 1 - y) * srcStride;
+          uint8_t* dstRow = dstBegin + static_cast<size_t>(y) * dstStrideVal;
+          rowFn(srcRow, dstRow, copyIntSize.width);
+        }
+        convertedOk = true;
+      }
+    }
+  }
+  if (!convertedOk) {
+    const auto srcOriginPos = gl::OriginPos::TopLeft;
+    const auto dstOriginPos =
+        aSource.mFlipY ? gl::OriginPos::BottomLeft : gl::OriginPos::TopLeft;
+    bool wasTrivial;
+    if (!ConvertImage(dstWidth, dstHeight, srcBegin, srcStride, srcOriginPos,
+                      srcFormat, srcPremultiplied, dstBegin, dstStrideVal,
+                      dstOriginPos, dstFormat, aDestination.mPremultipliedAlpha,
+                      dom::PredefinedColorSpace::Srgb,
+                      dom::PredefinedColorSpace::Srgb, &wasTrivial)) {
+      MOZ_ASSERT_UNREACHABLE("ConvertImage failed!");
+      aRv.ThrowInvalidStateError(
+          nsPrintfCString("Failed to convert source to destination format "
+                          "(%i/%i), please file a bug!",
+                          (int)srcFormat, (int)dstFormat));
+      return;
+    }
+  }
+
+  layout.bytesPerRow = dstStrideVal;
+  wgpuQueueWriteTexture(GetHandle<WGPUQueue>(), &destination, dstBegin,
+                        dstByteLength.value(), &layout, &extent);
+  GetChild()->ScheduleDawnFlush();
 }
 
 }  // namespace mozilla::webgpu

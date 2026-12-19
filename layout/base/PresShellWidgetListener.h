@@ -83,6 +83,8 @@ class PresShellWidgetListener final : public nsIWidgetListener {
   mozilla::PresShell* mPresShell = nullptr;
   nsCOMPtr<nsIWidget> mWindow;
   nsCOMPtr<nsIWidget> mPreviousWindow;
+  mozilla::layers::TransactionId mNonBlankTransaction;
+  bool mHasComposited = false;
 };
 
 }  // namespace mozilla

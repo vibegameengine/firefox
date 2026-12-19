@@ -78,6 +78,7 @@ fn get_cache_path_from_prof_path(prof_path: &nsAString) -> Option<PathBuf> {
     let prof_path = OsString::from_wide(prof_path.as_ref());
     let mut cache_path = PathBuf::from(&prof_path);
     cache_path.push("shader-cache");
+    cache_path.push("magma");
 
     Some(cache_path)
 }
@@ -93,6 +94,7 @@ fn get_cache_path_from_prof_path(prof_path: &nsAString) -> Option<PathBuf> {
     let prof_path = OsString::from(utf8);
     let mut cache_path = PathBuf::from(&prof_path);
     cache_path.push("shader-cache");
+    cache_path.push("magma");
 
     Some(cache_path)
 }

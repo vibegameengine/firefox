@@ -9,6 +9,7 @@ DIRS += [
 ]
 
 UNIFIED_SOURCES += [
+    "VgeDirectEntry.cpp",
     "VgeJsHeap.cpp",
     "VgeJsMisc.cpp",
     "VgeJsRuntime.cpp",

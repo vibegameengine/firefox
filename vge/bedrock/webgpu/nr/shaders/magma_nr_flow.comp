@@ -1,0 +1,82 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "nr_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D currColor;
+layout(set = 0, binding = 1) uniform sampler2D prevColor;
+layout(std140, set = 0, binding = 4) uniform Params { NrParams params; };
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D motionOut;
+
+float sampleLuma(sampler2D tex, vec2 uv) {
+  vec3 c = textureLod(tex, clamp(uv, vec2(0.001), vec2(0.999)), 0.0).rgb;
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+float crossSad(vec2 baseUv, vec2 candUv, vec2 stepUv) {
+  float e = abs(sampleLuma(currColor, baseUv) - sampleLuma(prevColor, candUv));
+  e += abs(sampleLuma(currColor, baseUv + vec2(stepUv.x, 0.0)) - sampleLuma(prevColor, candUv + vec2(stepUv.x, 0.0)));
+  e += abs(sampleLuma(currColor, baseUv - vec2(stepUv.x, 0.0)) - sampleLuma(prevColor, candUv - vec2(stepUv.x, 0.0)));
+  e += abs(sampleLuma(currColor, baseUv + vec2(0.0, stepUv.y)) - sampleLuma(prevColor, candUv + vec2(0.0, stepUv.y)));
+  e += abs(sampleLuma(currColor, baseUv - vec2(0.0, stepUv.y)) - sampleLuma(prevColor, candUv - vec2(0.0, stepUv.y)));
+  return e * 0.2;
+}
+
+void tryCand(vec2 baseUv, vec2 stepUv, vec2 off, inout vec2 bestOff, inout float bestSad) {
+  vec2 candUv = baseUv + off * stepUv;
+  if (candUv.x < 0.001 || candUv.x > 0.999 || candUv.y < 0.001 || candUv.y > 0.999) return;
+  float sad = crossSad(baseUv, candUv, stepUv) + 0.0015 * length(off);
+  if (sad < bestSad) {
+    bestSad = sad;
+    bestOff = off;
+  }
+}
+
+void main() {
+  ivec2 outSize = imageSize(motionOut);
+  ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+  if (id.x >= outSize.x || id.y >= outSize.y) return;
+  if (params.historyValid == 0u || params.nrEnabled == 0u) {
+    imageStore(motionOut, id, vec4(0.0, 0.0, 0.0, 1.0));
+    return;
+  }
+
+  vec2 stepUv = 1.0 / vec2(outSize);
+  vec2 baseUv = (vec2(id) + 0.5) * stepUv;
+
+  float bestSad = crossSad(baseUv, baseUv, stepUv);
+  vec2 bestOff = vec2(0.0);
+
+  if (bestSad > 0.012) {
+    vec2 center = bestOff;
+    tryCand(baseUv, stepUv, center + vec2( 2.0,  0.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2(-2.0,  0.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 0.0,  2.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 0.0, -2.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 3.0,  3.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2(-3.0,  3.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 3.0, -3.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2(-3.0, -3.0), bestOff, bestSad);
+
+    center = bestOff;
+    tryCand(baseUv, stepUv, center + vec2( 1.0,  0.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2(-1.0,  0.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 0.0,  1.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 0.0, -1.0), bestOff, bestSad);
+
+    center = bestOff;
+    tryCand(baseUv, stepUv, center + vec2( 0.5,  0.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2(-0.5,  0.0), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 0.0,  0.5), bestOff, bestSad);
+    tryCand(baseUv, stepUv, center + vec2( 0.0, -0.5), bestOff, bestSad);
+  }
+
+  vec2 bestDelta = bestOff * stepUv;
+  float confidence = bestSad < 0.065 ? 1.0 : 0.0;
+  vec2 prevUv = baseUv + bestDelta;
+  if (prevUv.x < 0.002 || prevUv.x > 0.998 || prevUv.y < 0.002 || prevUv.y > 0.998) {
+    confidence = 0.0;
+  }
+  imageStore(motionOut, id, vec4(bestDelta.x, bestDelta.y, confidence, 1.0));
+}

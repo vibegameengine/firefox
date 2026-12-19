@@ -41,11 +41,27 @@ JS::UniqueChars DuplicateChars(const std::string& aText) {
   return JS::UniqueChars(copy);
 }
 
+struct WasmLambdaTask final : v8::Task {
+  explicit WasmLambdaTask(std::function<void()> aFn) : mFn(std::move(aFn)) {}
+  void Run() override {
+    if (mFn) {
+      auto fn = std::move(mFn);
+      fn();
+    }
+  }
+  std::function<void()> mFn;
+};
+
 class VgeStreamConsumer final : public JS::StreamConsumer {
  public:
   VgeStreamConsumer(std::shared_ptr<v8::WasmStreaming> aStreaming,
                     JSContext* aCx)
-      : mStreaming(std::move(aStreaming)), mCx(aCx) {}
+      : mStreaming(std::move(aStreaming)),
+        mCx(aCx),
+        mOwner(aCx->runtime->id),
+        mRunner(CurrentPlatform()
+                    ? CurrentPlatform()->GetForegroundTaskRunner(aCx->isolate)
+                    : nullptr) {}
 
   bool consumeChunk(const uint8_t* aBegin, size_t aLength) override {
     std::lock_guard<std::mutex> lock(mLock);
@@ -56,70 +72,92 @@ class VgeStreamConsumer final : public JS::StreamConsumer {
     return true;
   }
 
-  void streamEnd(JS::OptimizedEncodingListener* aListener) override {
+  void streamEnd(JS::OptimizedEncodingListener*) override {
+    std::shared_ptr<std::vector<uint8_t>> cached;
+    std::shared_ptr<v8::WasmStreaming> streaming;
+    std::shared_ptr<v8::TaskRunner> runner;
+    JSContext* cx = nullptr;
+    uint64_t owner = 0;
     {
       std::lock_guard<std::mutex> lock(mLock);
       if (mDone) {
         return;
       }
       mDone = true;
-      if (aListener) {
-        aListener->AddRef();
-        std::shared_ptr<JS::OptimizedEncodingListener> listener(
-            aListener,
-            [](JS::OptimizedEncodingListener* aHeld) { aHeld->Release(); });
-        mStreaming->SetMoreFunctionsCanBeSerializedCallback(
-            [listener](v8::CompiledWasmModule aCompiled) {
-              v8::OwnedBuffer serialized = aCompiled.Serialize();
-              if (serialized.size) {
-                listener->storeOptimizedEncoding(serialized.buffer.get(),
-                                                 serialized.size);
-              }
-            });
-      }
-      auto cached = std::make_shared<std::vector<uint8_t>>(
+      cached = std::make_shared<std::vector<uint8_t>>(
           std::move(mCompiledBytes));
-      mStreaming->Finish(
-          [cached](v8::WasmStreaming::ModuleCachingInterface& aCaching) {
-            if (!cached->empty()) {
+      streaming = mStreaming;
+      runner = mRunner;
+      cx = mCx;
+      owner = mOwner;
+    }
+    auto finishFn = [streaming, cached, cx, owner, self = std::shared_ptr<VgeStreamConsumer>(this)]() {
+      JSContext* cur = CurrentContext();
+      if (!cur || cur != cx || !cur->runtime || cur->runtime->id != owner) {
+        return;
+      }
+      AutoV8 scope(cur);
+      if (cached->empty()) {
+        streaming->Finish({});
+      } else {
+        streaming->Finish(
+            [cached](v8::WasmStreaming::ModuleCachingInterface& aCaching) {
               aCaching.SetCachedCompiledModuleBytes(
                   std::span<const uint8_t>(cached->data(), cached->size()));
-            }
-          });
+            });
+      }
+    };
+    if (runner) {
+      runner->PostTask(std::make_unique<WasmLambdaTask>(std::move(finishFn)));
+    } else {
+      Bury(owner, std::move(finishFn));
     }
-    Bury([this] { delete this; });
   }
 
   void streamError(size_t aErrorCode) override {
+    std::shared_ptr<v8::WasmStreaming> streaming;
+    std::shared_ptr<v8::TaskRunner> runner;
+    JSContext* cx = nullptr;
+    uint64_t owner = 0;
     {
       std::lock_guard<std::mutex> lock(mLock);
       if (mDone) {
         return;
       }
       mDone = true;
+      streaming = mStreaming;
+      runner = mRunner;
+      cx = mCx;
+      owner = mOwner;
     }
-    std::shared_ptr<v8::WasmStreaming> streaming = mStreaming;
-    JSContext* cx = mCx;
-    Bury([streaming, cx, aErrorCode, this] {
+    auto abortFn = [streaming, cx, owner, aErrorCode, self = std::shared_ptr<VgeStreamConsumer>(this)]() {
+      JSContext* cur = CurrentContext();
+      if (!cur || cur != cx || !cur->runtime || cur->runtime->id != owner) {
+        return;
+      }
       JS::ReportStreamErrorCallback report =
-          RuntimeState(cx->runtime).reportStreamError;
-      AutoV8 scope(cx);
+          RuntimeState(cur->runtime).reportStreamError;
+      AutoV8 scope(cur);
       v8::Local<v8::Value> error;
       if (report) {
-        report(cx, aErrorCode);
-        JS::Rooted<JS::Value> pending(cx);
-        if (JS_GetPendingException(cx, &pending)) {
-          error = ToV8(cx, pending);
+        report(cur, aErrorCode);
+        JS::Rooted<JS::Value> pending(cur);
+        if (JS_GetPendingException(cur, &pending)) {
+          error = ToV8(cur, pending);
         }
-        JS_ClearPendingException(cx);
+        JS_ClearPendingException(cur);
       }
       if (error.IsEmpty()) {
         error = v8::Exception::TypeError(
-            V8String(cx->isolate, "WebAssembly stream failed"));
+            V8String(cur->isolate, "WebAssembly stream failed"));
       }
       streaming->Abort(error);
-      delete this;
-    });
+    };
+    if (runner) {
+      runner->PostTask(std::make_unique<WasmLambdaTask>(std::move(abortFn)));
+    } else {
+      Bury(owner, std::move(abortFn));
+    }
   }
 
   void consumeOptimizedEncoding(const uint8_t* aBegin,
@@ -144,6 +182,8 @@ class VgeStreamConsumer final : public JS::StreamConsumer {
   std::mutex mLock;
   std::shared_ptr<v8::WasmStreaming> mStreaming;
   JSContext* mCx;
+  uint64_t mOwner;
+  std::shared_ptr<v8::TaskRunner> mRunner;
   bool mDone = false;
   std::vector<uint8_t> mCompiledBytes;
 };
@@ -218,7 +258,7 @@ JS::SharedWasmCompileArgs JS::BuildCompileArgsForESM(
 JS::ESMCompileResult JS::CompileForESM(const JS::WasmCompileArgs& compileArgs,
                                        const uint8_t* bytes, size_t length) {
   JS::ESMCompileResult result;
-  RunOnHelperIsolate([&](v8::Isolate* aIsolate,
+  bool ran = RunOnHelperIsolate([&](v8::Isolate* aIsolate,
                          v8::Local<v8::Context> aContext) {
     v8::TryCatch tryCatch(aIsolate);
     v8::Local<v8::WasmModuleObject> module;
@@ -248,6 +288,11 @@ JS::ESMCompileResult JS::CompileForESM(const JS::WasmCompileArgs& compileArgs,
     }
     result.status = JS::ESMCompileResult::Status::OutOfMemory;
   });
+  if (!ran) {
+    result.error = DuplicateChars("wasm compilation requested after engine shutdown");
+    result.status = result.error ? JS::ESMCompileResult::Status::Failed
+                                 : JS::ESMCompileResult::Status::OutOfMemory;
+  }
   return result;
 }
 

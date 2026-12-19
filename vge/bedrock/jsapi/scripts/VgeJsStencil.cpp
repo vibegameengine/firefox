@@ -1,15 +1,111 @@
 #include "VgeJsScripts.h"
 #include "platform/VgeJsPlatform.h"
+#include "v8-vge.h"
 
 #include <windows.h>
 
+#include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <unordered_set>
+#include <vector>
+
+#include "v8-locker.h"
+
 #include "js/Transcoding.h"
 #include "js/friend/ErrorMessages.h"
+
+namespace vge::jsapi {
+
+struct StreamedHolder {
+  std::mutex lock;
+  std::unique_ptr<v8::ScriptCompiler::StreamedSource> stream;
+};
+
+namespace {
+
+std::mutex gLiveStreamsLock;
+std::unordered_map<uint64_t, std::vector<std::weak_ptr<StreamedHolder>>>
+    gLiveStreams;
+std::unordered_set<uint64_t> gPurgedStreamRuntimes;
+
+std::shared_ptr<StreamedHolder> RegisterRuntimeStream(
+    uint64_t aRuntimeId,
+    std::unique_ptr<v8::ScriptCompiler::StreamedSource> aStream) {
+  if (!aStream) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(gLiveStreamsLock);
+  if (gPurgedStreamRuntimes.count(aRuntimeId)) {
+    aStream.reset();
+    return nullptr;
+  }
+  auto holder = std::make_shared<StreamedHolder>();
+  holder->stream = std::move(aStream);
+  auto& vec = gLiveStreams[aRuntimeId];
+  if (vec.size() >= 64) {
+    vec.erase(
+        std::remove_if(vec.begin(), vec.end(),
+                       [](const std::weak_ptr<StreamedHolder>& w) {
+                         return w.expired();
+                       }),
+        vec.end());
+  }
+  vec.push_back(holder);
+  return holder;
+}
+
+std::unique_ptr<v8::ScriptCompiler::StreamedSource> TakeStreamedSource(
+    std::shared_ptr<StreamedHolder>& aHolder) {
+  std::shared_ptr<StreamedHolder> holder = std::move(aHolder);
+  if (!holder) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(holder->lock);
+  return std::move(holder->stream);
+}
+
+}
+
+void PurgeRuntimeStreams(uint64_t aRuntimeId) {
+  std::vector<std::weak_ptr<StreamedHolder>> entries;
+  {
+    std::lock_guard<std::mutex> lock(gLiveStreamsLock);
+    gPurgedStreamRuntimes.insert(aRuntimeId);
+    auto it = gLiveStreams.find(aRuntimeId);
+    if (it != gLiveStreams.end()) {
+      entries = std::move(it->second);
+      gLiveStreams.erase(it);
+    }
+  }
+  for (auto& weak : entries) {
+    if (std::shared_ptr<StreamedHolder> holder = weak.lock()) {
+      std::lock_guard<std::mutex> hlock(holder->lock);
+      holder->stream.reset();
+    }
+  }
+}
+
+}
+
+js::frontend::InitialStencilAndDelazifications::
+    ~InitialStencilAndDelazifications() {
+  streamed.reset();
+}
 
 namespace js {
 
 class FrontendContext {
  public:
+  ~FrontendContext() { ClearFailedStream(); }
+
+  void ClearFailedStream() {
+    failedStream.reset();
+    failedStencil = nullptr;
+    failedRuntime = 0;
+  }
+
   std::atomic<bool> cancelRequested{false};
   bool allowCancel = false;
   bool cancelled = false;
@@ -24,6 +120,10 @@ class FrontendContext {
   size_t tokenOffset = 0;
   bool muted = false;
   JS::NativeStackSize stackQuota = 0;
+  uint64_t ownerRuntime = 0;
+  uint64_t failedRuntime = 0;
+  std::shared_ptr<vge::jsapi::StreamedHolder> failedStream;
+  RefPtr<JS::Stencil> failedStencil;
 };
 
 }
@@ -38,49 +138,178 @@ struct HelperIsolate {
   v8::Global<v8::Context> context;
 
   HelperIsolate() {
+    NoteHelperIsolateCreated();
     v8::Isolate::CreateParams params;
     allocator = v8::ArrayBuffer::Allocator::NewDefaultAllocator();
     params.array_buffer_allocator = allocator;
     isolate = v8::Isolate::New(params);
+    v8::Locker locker(isolate);
     v8::Isolate::Scope isolateScope(isolate);
     v8::HandleScope scope(isolate);
-    context.Reset(isolate, v8::Context::New(isolate));
+    v8::Local<v8::Context> ctx = v8::Context::New(isolate);
+    ctx->SetAlignedPointerInEmbedderData(kRealmEmbedderIndex, nullptr,
+                                         kRealmEmbedderTag);
+    context.Reset(isolate, ctx);
   }
 
   ~HelperIsolate() {
-    context.Reset();
-    PumpHelperIsolate(CurrentPlatform(), isolate);
+    {
+      v8::Locker locker(isolate);
+      context.Reset();
+      PumpHelperIsolate(CurrentPlatform(), isolate);
+    }
     ForgetHelperIsolate(CurrentPlatform(), isolate);
     isolate->Dispose();
     delete allocator;
   }
 };
 
-thread_local std::unique_ptr<HelperIsolate> tHelper;
+struct HelperPool {
+  std::mutex lock;
+  std::condition_variable released;
+  std::vector<std::unique_ptr<HelperIsolate>> helpers;
+  std::vector<HelperIsolate*> freeHelpers;
+  size_t creating = 0;
+  bool closed = false;
+};
 
-HelperIsolate& Helper() {
-  if (!tHelper) {
-    tHelper = std::make_unique<HelperIsolate>();
+HelperPool& GetHelperPool() {
+  static auto* sPool = new HelperPool();
+  return *sPool;
+}
+
+HelperIsolate* AcquireHelper() {
+  HelperPool& pool = GetHelperPool();
+  {
+    std::lock_guard<std::mutex> lock(pool.lock);
+    if (pool.closed) {
+      return nullptr;
+    }
+    if (!pool.freeHelpers.empty()) {
+      HelperIsolate* helper = pool.freeHelpers.back();
+      pool.freeHelpers.pop_back();
+      return helper;
+    }
+    pool.creating++;
   }
-  return *tHelper;
+  auto created = std::make_unique<HelperIsolate>();
+  HelperIsolate* helper = created.get();
+  std::lock_guard<std::mutex> lock(pool.lock);
+  pool.creating--;
+  pool.helpers.push_back(std::move(created));
+  return helper;
 }
+
+void ReleaseHelper(HelperIsolate* aHelper) {
+  HelperPool& pool = GetHelperPool();
+  {
+    std::lock_guard<std::mutex> lock(pool.lock);
+    pool.freeHelpers.push_back(aHelper);
+  }
+  pool.released.notify_all();
+}
+
+class HelperLease {
+ public:
+  HelperLease() : mHelper(AcquireHelper()) {
+    if (mHelper) {
+      mLocker.emplace(mHelper->isolate);
+    }
+  }
+  ~HelperLease() {
+    if (mHelper) {
+      mLocker.reset();
+      ReleaseHelper(mHelper);
+    }
+  }
+  explicit operator bool() const { return mHelper; }
+  HelperIsolate& get() { return *mHelper; }
+
+ private:
+  HelperIsolate* mHelper;
+  std::optional<v8::Locker> mLocker;
+};
+
+class BorrowedSourceStream final
+    : public v8::ScriptCompiler::FlexibleExternalSourceStream {
+ public:
+  BorrowedSourceStream(const SharedSource& aSource,
+                       const std::atomic<bool>* aCancelRequested)
+      : mLength(aSource.size()),
+        mOneByte(aSource.isOneByte()),
+        mCancelRequested(aCancelRequested) {
+    if (mLength) {
+      if (mOneByte) {
+        mKeep1 = aSource.pinOneByte();
+      } else {
+        mKeep2 = aSource.pinTwoByte();
+      }
+    }
+  }
+
+  Chunk GetNextChunk() override {
+    if ((mCancelRequested &&
+         mCancelRequested->load(std::memory_order_relaxed)) ||
+        mOffset >= mLength) {
+      return Chunk();
+    }
+    constexpr size_t kChunkChars = 65536;
+    size_t take = std::min(kChunkChars, mLength - mOffset);
+    size_t pos = mOffset;
+    mOffset += take;
+    if (mOneByte) {
+      return Chunk(reinterpret_cast<const uint8_t*>(mKeep1->data() + pos), pos,
+                   take, ChunkEncoding::kOneByte);
+    }
+    return Chunk(reinterpret_cast<const uint8_t*>(mKeep2->data() + pos), pos,
+                 take, ChunkEncoding::kTwoByte);
+  }
+
+ private:
+  size_t mLength = 0;
+  size_t mOffset = 0;
+  bool mOneByte = true;
+  const std::atomic<bool>* mCancelRequested = nullptr;
+  std::shared_ptr<const std::string> mKeep1;
+  std::shared_ptr<const std::u16string> mKeep2;
+};
 
 }
 
-void RunOnHelperIsolate(
+void DisposeHelperIsolates() {
+  HelperPool& pool = GetHelperPool();
+  std::vector<std::unique_ptr<HelperIsolate>> helpers;
+  {
+    std::unique_lock<std::mutex> lock(pool.lock);
+    pool.closed = true;
+    pool.released.wait(lock, [&pool] {
+      return pool.creating == 0 &&
+             pool.freeHelpers.size() == pool.helpers.size();
+    });
+    helpers.swap(pool.helpers);
+    pool.freeHelpers.clear();
+  }
+}
+
+bool RunOnHelperIsolate(
     const std::function<void(v8::Isolate*, v8::Local<v8::Context>)>& aWork) {
-  HelperIsolate& helper = Helper();
+  HelperLease lease;
+  if (!lease) {
+    return false;
+  }
+  HelperIsolate& helper = lease.get();
   v8::Isolate::Scope isolateScope(helper.isolate);
   v8::HandleScope scope(helper.isolate);
   v8::Local<v8::Context> context = helper.context.Get(helper.isolate);
   v8::Context::Scope contextScope(context);
   aWork(helper.isolate, context);
+  return true;
 }
 
 namespace {
 
-void FillStencil(JS::Stencil* aStencil, const JS::ReadOnlyCompileOptions& aOptions,
-                 bool aIsModule) {
+void FillStencil(JS::Stencil* aStencil,
+                 const JS::ReadOnlyCompileOptions& aOptions, bool aIsModule) {
   aStencil->isModule = aIsModule;
   if (aOptions.filename()) {
     aStencil->filename = aOptions.filename().c_str();
@@ -119,8 +348,7 @@ void FillDataFromStencil(JSContext* aCx, ScriptData* aData,
 }
 
 void RecordFrontendError(js::FrontendContext* aFc, v8::Isolate* aIsolate,
-                         v8::Local<v8::Context> aContext,
-                         v8::TryCatch& aTry) {
+                         v8::Local<v8::Context> aContext, v8::TryCatch& aTry) {
   aFc->hadError = true;
   if (aTry.HasTerminated() || aTry.Exception().IsEmpty()) {
     aFc->outOfMemory = true;
@@ -181,8 +409,10 @@ bool CompileInIsolate(v8::Isolate* aIsolate, v8::Local<v8::Context> aContext,
     if (!v8::ScriptCompiler::CompileModule(aIsolate, &source).ToLocal(aModule)) {
       return false;
     }
-    cache = v8::ScriptCompiler::CreateCodeCache(
-        (*aModule)->GetUnboundModuleScript());
+    if (aMakeCache) {
+      cache = v8::ScriptCompiler::CreateCodeCache(
+          (*aModule)->GetUnboundModuleScript());
+    }
   } else {
     if (!v8::ScriptCompiler::CompileUnboundScript(aIsolate, &source)
              .ToLocal(aUnbound)) {
@@ -199,13 +429,10 @@ bool CompileInIsolate(v8::Isolate* aIsolate, v8::Local<v8::Context> aContext,
   return true;
 }
 
-template <typename Unit>
-std::u16string SourceUnits(JS::SourceText<Unit>& aSrcBuf) {
-  if constexpr (std::is_same_v<Unit, char16_t>) {
-    return std::u16string(aSrcBuf.get(), aSrcBuf.length());
-  } else {
-    return Utf16FromUtf8(aSrcBuf.get(), aSrcBuf.length());
-  }
+void ResetStencilV8Handles(JS::Stencil* aStencil) {
+  aStencil->firstModule.Reset();
+  aStencil->cachedUnbound.Reset();
+  aStencil->cachedModuleScript.Reset();
 }
 
 template <typename Unit>
@@ -218,9 +445,60 @@ already_AddRefed<JS::Stencil> CompileOffThread(
   }
   RefPtr<JS::Stencil> stencil = already_AddRefed<JS::Stencil>(new JS::Stencil());
   FillStencil(stencil, aOptions, aIsModule);
-  stencil->source = SourceUnits(aSrcBuf);
-  stencil->sourceLength = aSrcBuf.length();
-  HelperIsolate& helper = Helper();
+  stencil->source = SharedSource::FromSourceText(aSrcBuf);
+  stencil->sourceLength = stencil->source.size();
+
+  uint64_t rtId =
+      aFc->ownerRuntime ? aFc->ownerRuntime : PrimaryRuntimeId();
+  if (v8::Isolate* targetIsolate = RetainRuntimeIsolate(rtId)) {
+    auto stream = std::make_unique<BorrowedSourceStream>(
+        stencil->source, &aFc->cancelRequested);
+    auto streamed =
+        std::make_unique<v8::ScriptCompiler::StreamedSource>(std::move(stream));
+    std::unique_ptr<v8::ScriptCompiler::ScriptStreamingTask> task(
+        v8::ScriptCompiler::StartStreaming(
+            targetIsolate, streamed.get(),
+            aIsModule ? v8::ScriptType::kModule : v8::ScriptType::kClassic));
+    if (task) {
+      NoteStreamedCompile();
+      v8::vge::RunStreamedScriptTask(targetIsolate, streamed.get(),
+                                     aFc->stackQuota);
+      if (aFc->cancelRequested) {
+        streamed.reset();
+        ReleaseRuntimeIsolate(rtId);
+        aFc->cancelled = true;
+        return nullptr;
+      }
+      bool hasErr = v8::vge::StreamedScriptHasError(streamed.get());
+      std::shared_ptr<StreamedHolder> holder =
+          RegisterRuntimeStream(rtId, std::move(streamed));
+      ReleaseRuntimeIsolate(rtId);
+      if (!holder) {
+        aFc->cancelled = true;
+        return nullptr;
+      }
+      if (hasErr) {
+        aFc->ClearFailedStream();
+        aFc->hadError = true;
+        aFc->failedStream = std::move(holder);
+        aFc->failedStencil = stencil;
+        aFc->failedRuntime = rtId;
+        return nullptr;
+      }
+      stencil->ownerRuntime = rtId;
+      stencil->streamed = std::move(holder);
+      return stencil.forget();
+    }
+    streamed.reset();
+    ReleaseRuntimeIsolate(rtId);
+  }
+
+  HelperLease lease;
+  if (!lease) {
+    aFc->cancelled = true;
+    return nullptr;
+  }
+  HelperIsolate& helper = lease.get();
   v8::Isolate::Scope isolateScope(helper.isolate);
   v8::HandleScope scope(helper.isolate);
   v8::Local<v8::Context> context = helper.context.Get(helper.isolate);
@@ -262,9 +540,15 @@ already_AddRefed<JS::Stencil> CompileOnContext(
   }
   RefPtr<JS::Stencil> stencil = already_AddRefed<JS::Stencil>(new JS::Stencil());
   FillStencil(stencil, aOptions, aIsModule);
-  stencil->source = SourceUnits(aSrcBuf);
-  stencil->sourceLength = aSrcBuf.length();
+  stencil->source = SharedSource::FromSourceText(aSrcBuf);
+  stencil->sourceLength = stencil->source.size();
   AutoV8 scope(aCx);
+  v8::Local<v8::Context> ctx =
+      scope.context().IsEmpty() ? EnsureCompilerContext(aCx) : scope.context();
+  mozilla::Maybe<v8::Context::Scope> fallbackScope;
+  if (scope.context().IsEmpty()) {
+    fallbackScope.emplace(ctx);
+  }
   ScriptData* data = new ScriptData();
   FillDataFromStencil(aCx, data, stencil);
   data->realm = nullptr;
@@ -272,43 +556,67 @@ already_AddRefed<JS::Stencil> CompileOnContext(
   v8::TryCatch tryCatch(aCx->isolate);
   v8::Local<v8::UnboundScript> unbound;
   v8::Local<v8::Module> module;
-  if (!CompileInIsolate(aCx->isolate, scope.context(), stencil,
+  if (!CompileInIsolate(aCx->isolate, ctx, stencil,
                         data->referrerId, &unbound, &module, false, tryCatch)) {
+    MaybeReleaseScriptData(data);
     ReportPending(aCx, tryCatch);
     return nullptr;
   }
-  stencil->ownerIsolate = aCx->isolate;
+  stencil->ownerRuntime = aCx->runtime->id;
   stencil->mainData = data;
+  HoldScriptData(data);
   if (aIsModule) {
     stencil->firstModule.Reset(aCx->isolate, module);
+    stencil->cachedModuleScript.Reset(aCx->isolate,
+                                      module->GetUnboundModuleScript());
+    LinkCompiledScript(
+        aCx->isolate, data,
+        v8::vge::ScriptHostDefinedOptions(module->GetUnboundModuleScript()));
     RegisterV8ScriptId(data, module->ScriptId());
   } else {
     data->unbound.Reset(aCx->isolate, unbound);
+    stencil->cachedUnbound.Reset(aCx->isolate, unbound);
+    LinkCompiledScript(aCx->isolate, data,
+                       v8::vge::ScriptHostDefinedOptions(unbound));
     RegisterV8ScriptId(data, unbound->GetId());
   }
   return stencil.forget();
 }
 
 bool EnsureCodeCache(JS::Stencil* aStencil) {
-  if (!aStencil->codeCache.empty() || aStencil->isModule ||
-      !aStencil->mainData || aStencil->mainData->unbound.IsEmpty()) {
+  if (!aStencil->codeCache.empty()) {
     return true;
   }
   JSContext* cx = CurrentContext();
-  if (!cx || cx->isolate != aStencil->ownerIsolate) {
+  if (!cx || cx->runtime->id != aStencil->ownerRuntime) {
     return true;
   }
   v8::HandleScope scope(cx->isolate);
-  std::unique_ptr<v8::ScriptCompiler::CachedData> cache(
-      v8::ScriptCompiler::CreateCodeCache(
+  std::unique_ptr<v8::ScriptCompiler::CachedData> cache;
+  if (aStencil->isModule) {
+    if (!aStencil->cachedModuleScript.IsEmpty()) {
+      cache.reset(v8::ScriptCompiler::CreateCodeCache(
+          aStencil->cachedModuleScript.Get(cx->isolate)));
+    } else if (!aStencil->firstModule.IsEmpty()) {
+      cache.reset(v8::ScriptCompiler::CreateCodeCache(
+          aStencil->firstModule.Get(cx->isolate)->GetUnboundModuleScript()));
+    }
+  } else {
+    if (!aStencil->cachedUnbound.IsEmpty()) {
+      cache.reset(v8::ScriptCompiler::CreateCodeCache(
+          aStencil->cachedUnbound.Get(cx->isolate)));
+    } else if (aStencil->mainData && !aStencil->mainData->unbound.IsEmpty()) {
+      cache.reset(v8::ScriptCompiler::CreateCodeCache(
           aStencil->mainData->unbound.Get(cx->isolate)));
+    }
+  }
   if (cache) {
     aStencil->codeCache.assign(cache->data, cache->data + cache->length);
   }
   return true;
 }
 
-constexpr char kStencilMagic[8] = {'V', 'G', 'E', 'S', 'T', 'N', 'C', '1'};
+constexpr char kStencilMagic[8] = {'V', 'G', 'E', 'S', 'T', 'N', 'C', '2'};
 
 struct Writer {
   JS::TranscodeBuffer& buffer;
@@ -325,6 +633,20 @@ struct Writer {
   void str16(const std::u16string& aValue) {
     u32(uint32_t(aValue.size()));
     bytes(aValue.data(), aValue.size() * sizeof(char16_t));
+  }
+  void source(const SharedSource& aSource) {
+    if (aSource.isOneByte()) {
+      u32(1);
+      auto s = aSource.pinOneByte();
+      if (s) {
+        str(*s);
+      } else {
+        u32(0);
+      }
+      return;
+    }
+    u32(2);
+    str16(aSource.copyUtf16());
   }
 };
 
@@ -350,7 +672,7 @@ struct Reader {
   std::string str() {
     uint32_t length = u32();
     std::string out;
-    if (ok && size_t(end - cursor) >= length) {
+    if (ok && size_t(readerRemaining()) >= length) {
       out.assign(reinterpret_cast<const char*>(cursor), length);
       cursor += length;
     } else {
@@ -361,7 +683,7 @@ struct Reader {
   std::u16string str16() {
     uint32_t length = u32();
     std::u16string out;
-    if (ok && size_t(end - cursor) / sizeof(char16_t) >= length) {
+    if (ok && readerRemaining() / sizeof(char16_t) >= length) {
       out.resize(length);
       memcpy(out.data(), cursor, size_t(length) * sizeof(char16_t));
       cursor += size_t(length) * sizeof(char16_t);
@@ -370,10 +692,27 @@ struct Reader {
     }
     return out;
   }
+  SharedSource source() {
+    uint32_t kind = u32();
+    if (kind == 1) {
+      return SharedSource::FromLatin1(str());
+    }
+    if (kind == 2) {
+      SharedSource out;
+      out = str16();
+      return out;
+    }
+    ok = false;
+    return SharedSource();
+  }
+  size_t readerRemaining() const { return size_t(end - cursor); }
 };
 
 JS::TranscodeResult Encode(JS::Stencil* aStencil, JS::TranscodeBuffer& aBuffer) {
   EnsureCodeCache(aStencil);
+  if (aStencil->codeCache.empty()) {
+    return JS::TranscodeResult::Failure_BadBuildId;
+  }
   Writer writer{aBuffer};
   writer.bytes(kStencilMagic, sizeof(kStencilMagic));
   writer.u32(v8::ScriptCompiler::CachedDataVersionTag());
@@ -388,7 +727,7 @@ JS::TranscodeResult Encode(JS::Stencil* aStencil, JS::TranscodeBuffer& aBuffer) 
   writer.u32(uint32_t(aStencil->sourceLength));
   writer.str(aStencil->filename);
   writer.str16(aStencil->sourceMapURL);
-  writer.str16(aStencil->source);
+  writer.source(aStencil->source);
   writer.u32(uint32_t(aStencil->codeCache.size()));
   writer.bytes(aStencil->codeCache.data(), aStencil->codeCache.size());
   return writer.ok ? JS::TranscodeResult::Ok : JS::TranscodeResult::Throw;
@@ -418,7 +757,7 @@ JS::TranscodeResult Decode(const JS::ReadOnlyDecodeOptions& aOptions,
   stencil->sourceLength = reader.u32();
   stencil->filename = reader.str();
   stencil->sourceMapURL = reader.str16();
-  stencil->source = reader.str16();
+  stencil->source = reader.source();
   uint32_t cacheLength = reader.u32();
   if (reader.ok && size_t(reader.end - reader.cursor) >= cacheLength) {
     stencil->codeCache.assign(reader.cursor, reader.cursor + cacheLength);
@@ -484,6 +823,11 @@ JS::FrontendContext* JS::NewFrontendContext(
   js::FrontendContext* fc = new js::FrontendContext();
   fc->allowCancel =
       allowCancellingCompilation == JS::AllowCancellingCompilation::Yes;
+  if (JSContext* cx = CurrentContext()) {
+    fc->ownerRuntime = cx->runtime->id;
+  } else {
+    fc->ownerRuntime = PrimaryRuntimeId();
+  }
   return fc;
 }
 
@@ -501,6 +845,40 @@ bool JS::HadFrontendErrors(JS::FrontendContext* fc) {
 bool JS::ConvertFrontendErrorsToRuntimeErrors(
     JSContext* cx, JS::FrontendContext* fc,
     const JS::ReadOnlyCompileOptions& options) {
+  if (fc->failedStream && fc->failedStencil) {
+    std::unique_ptr<v8::ScriptCompiler::StreamedSource> failed =
+        TakeStreamedSource(fc->failedStream);
+    if (failed && cx && cx->runtime->id == fc->failedRuntime) {
+      EnsureIsolateSetup(cx);
+      AutoV8 scope(cx);
+      v8::Local<v8::Context> ctx =
+          scope.context().IsEmpty() ? EnsureCompilerContext(cx) : scope.context();
+      mozilla::Maybe<v8::Context::Scope> fallbackScope;
+      if (scope.context().IsEmpty()) {
+        fallbackScope.emplace(ctx);
+      }
+      v8::TryCatch tryCatch(cx->isolate);
+      JS::Stencil* st = fc->failedStencil.get();
+      v8::ScriptOrigin origin = StencilOrigin(cx->isolate, st, 0);
+      v8::Local<v8::String> fullSource = V8Source(cx->isolate, st->source);
+      if (st->isModule) {
+        (void)v8::ScriptCompiler::CompileModule(
+            ctx, failed.get(), fullSource, origin);
+      } else {
+        (void)v8::vge::CompileStreamedUnboundScript(
+            cx->isolate, failed.get(), fullSource, origin);
+      }
+      RecordFrontendError(fc, cx->isolate, ctx, tryCatch);
+    } else {
+      fc->errorType = JSEXN_SYNTAXERR;
+      fc->message = "SyntaxError";
+      fc->filename =
+          options.filename() ? options.filename().c_str() : "<unknown>";
+      fc->line = options.lineno;
+      fc->column = options.column.oneOriginValue();
+    }
+    fc->ClearFailedStream();
+  }
   if (fc->outOfMemory) {
     ReportOutOfMemoryWithStack(cx);
     return false;
@@ -520,6 +898,7 @@ void JS::RequestFrontendCompilationCancellation(JS::FrontendContext* fc) {
 }
 
 void JS::ClearFrontendErrors(JS::FrontendContext* fc) {
+  fc->ClearFailedStream();
   fc->hadError = false;
   fc->outOfMemory = false;
   fc->cancelled = false;
@@ -606,10 +985,29 @@ void JS::StencilAddRef(JS::Stencil* stencil) { stencil->refCount++; }
 
 void JS::StencilRelease(JS::Stencil* stencil) {
   if (--stencil->refCount == 0) {
-    if (stencil->firstModule.IsEmpty()) {
+    stencil->streamed.reset();
+    JSContext* cx = CurrentContext();
+    bool onOwner = cx && cx->runtime->id == stencil->ownerRuntime;
+    bool hasV8Globals = !stencil->firstModule.IsEmpty() ||
+                        !stencil->cachedUnbound.IsEmpty() ||
+                        !stencil->cachedModuleScript.IsEmpty();
+    if ((!hasV8Globals && !stencil->mainData) || onOwner) {
+      ResetStencilV8Handles(stencil);
+      if (stencil->mainData) {
+        DropScriptData(stencil->mainData);
+      }
       delete stencil;
-    } else {
-      Bury([stencil] { delete stencil; });
+      return;
+    }
+    bool queued = Bury(stencil->ownerRuntime, [stencil] {
+      ResetStencilV8Handles(stencil);
+      if (stencil->mainData) {
+        DropScriptData(stencil->mainData);
+      }
+      delete stencil;
+    });
+    if (!queued) {
+      delete stencil;
     }
   }
 }
@@ -618,8 +1016,7 @@ bool JS::StencilIsBorrowed(JS::Stencil* stencil) { return stencil->borrowed; }
 
 size_t JS::SizeOfStencil(JS::Stencil* stencil,
                          mozilla::MallocSizeOf mallocSizeOf) {
-  return mallocSizeOf(stencil) +
-         stencil->source.capacity() * sizeof(char16_t) +
+  return mallocSizeOf(stencil) + stencil->source.residentBytes() +
          stencil->codeCache.capacity() + stencil->filename.capacity() +
          stencil->introducerFilename.capacity() +
          stencil->sourceMapURL.capacity() * sizeof(char16_t);
@@ -636,29 +1033,66 @@ JSScript* JS::InstantiateGlobalStencil(JSContext* cx,
     return nullptr;
   }
   ScriptData* main = stencil->mainData;
-  if (main && stencil->ownerIsolate == cx->isolate && !main->unbound.IsEmpty() &&
+  if (main && stencil->ownerRuntime == cx->runtime->id &&
+      !main->unbound.IsEmpty() &&
       (!main->cell || main->realm == cx->realm())) {
-    main->realm = cx->realm();
+    SetScriptDataRealm(main, cx->realm());
     main->hideFromDebugger = options.hideScriptFromDebugger;
-    EnsureCodeCache(stencil);
     stencil->mainData = nullptr;
     if (!main->cell) {
       NewScriptCell(cx, main);
     }
+    DropScriptData(main);
     return main->cell;
   }
   AutoV8 scope(cx);
+  v8::Local<v8::Context> ctx =
+      scope.context().IsEmpty() ? EnsureCompilerContext(cx) : scope.context();
+  mozilla::Maybe<v8::Context::Scope> fallbackScope;
+  if (scope.context().IsEmpty()) {
+    fallbackScope.emplace(ctx);
+  }
   ScriptData* data = new ScriptData();
   FillDataFromStencil(cx, data, stencil);
   data->hideFromDebugger = options.hideScriptFromDebugger;
   NewReferrerId(data);
   v8::TryCatch tryCatch(cx->isolate);
   v8::Local<v8::UnboundScript> unbound;
-  if (!CompileFromStencilCache(cx, stencil, data).ToLocal(&unbound)) {
-    ReportPending(cx, tryCatch);
-    return nullptr;
+  std::unique_ptr<v8::ScriptCompiler::StreamedSource> streamed =
+      stencil->ownerRuntime == cx->runtime->id
+          ? TakeStreamedSource(stencil->streamed)
+          : nullptr;
+  if (streamed) {
+    bool ok =
+        v8::vge::CompileStreamedUnboundScript(
+            cx->isolate, streamed.get(),
+            V8Source(cx->isolate, data->source),
+            OriginFor(cx->isolate, data, false))
+            .ToLocal(&unbound);
+    streamed.reset();
+    if (!ok) {
+      MaybeReleaseScriptData(data);
+      ReportPending(cx, tryCatch);
+      return nullptr;
+    }
+    stencil->cachedUnbound.Reset(cx->isolate, unbound);
+  } else if (!stencil->cachedUnbound.IsEmpty() &&
+             stencil->ownerRuntime == cx->runtime->id) {
+    unbound = stencil->cachedUnbound.Get(cx->isolate);
+  } else {
+    if (!CompileFromStencilCache(cx, stencil, data).ToLocal(&unbound)) {
+      MaybeReleaseScriptData(data);
+      ReportPending(cx, tryCatch);
+      return nullptr;
+    }
+    if (!stencil->ownerRuntime) {
+      stencil->ownerRuntime = cx->runtime->id;
+      stencil->cachedUnbound.Reset(cx->isolate, unbound);
+    }
   }
   data->unbound.Reset(cx->isolate, unbound);
+  LinkCompiledScript(cx->isolate, data,
+                     v8::vge::ScriptHostDefinedOptions(unbound));
   RegisterV8ScriptId(data, unbound->GetId());
   return NewScriptCell(cx, data);
 }
@@ -674,16 +1108,24 @@ JSObject* JS::InstantiateModuleStencil(JSContext* cx,
     return nullptr;
   }
   AutoV8 scope(cx);
-  if (stencil->mainData && stencil->ownerIsolate == cx->isolate &&
+  v8::Local<v8::Context> ctx =
+      scope.context().IsEmpty() ? EnsureCompilerContext(cx) : scope.context();
+  mozilla::Maybe<v8::Context::Scope> fallbackScope;
+  if (scope.context().IsEmpty()) {
+    fallbackScope.emplace(ctx);
+  }
+  if (stencil->mainData && stencil->ownerRuntime == cx->runtime->id &&
       !stencil->firstModule.IsEmpty()) {
     ScriptData* data = stencil->mainData;
-    data->realm = cx->realm();
+    SetScriptDataRealm(data, cx->realm());
     data->hideFromDebugger = options.hideScriptFromDebugger;
     v8::Local<v8::Module> module = stencil->firstModule.Get(cx->isolate);
     stencil->firstModule.Reset();
     stencil->mainData = nullptr;
     NewScriptCell(cx, data);
-    return NewModuleObjectFor(cx, module, data);
+    JSObject* moduleObject = NewModuleObjectFor(cx, module, data);
+    DropScriptData(data);
+    return moduleObject;
   }
   ScriptData* data = new ScriptData();
   FillDataFromStencil(cx, data, stencil);
@@ -691,10 +1133,40 @@ JSObject* JS::InstantiateModuleStencil(JSContext* cx,
   NewReferrerId(data);
   v8::TryCatch tryCatch(cx->isolate);
   v8::Local<v8::Module> module;
-  if (!CompileModuleFromStencilCache(cx, stencil, data).ToLocal(&module)) {
-    ReportPending(cx, tryCatch);
-    return nullptr;
+  std::unique_ptr<v8::ScriptCompiler::StreamedSource> streamed =
+      stencil->ownerRuntime == cx->runtime->id
+          ? TakeStreamedSource(stencil->streamed)
+          : nullptr;
+  if (streamed) {
+    bool ok =
+        v8::ScriptCompiler::CompileModule(
+            ctx, streamed.get(),
+            V8Source(cx->isolate, data->source),
+            OriginFor(cx->isolate, data, true))
+            .ToLocal(&module);
+    streamed.reset();
+    if (!ok) {
+      MaybeReleaseScriptData(data);
+      ReportPending(cx, tryCatch);
+      return nullptr;
+    }
+    stencil->cachedModuleScript.Reset(cx->isolate,
+                                      module->GetUnboundModuleScript());
+  } else {
+    if (!CompileModuleFromStencilCache(cx, stencil, data).ToLocal(&module)) {
+      MaybeReleaseScriptData(data);
+      ReportPending(cx, tryCatch);
+      return nullptr;
+    }
+    if (!stencil->ownerRuntime) {
+      stencil->ownerRuntime = cx->runtime->id;
+      stencil->cachedModuleScript.Reset(cx->isolate,
+                                        module->GetUnboundModuleScript());
+    }
   }
+  LinkCompiledScript(
+      cx->isolate, data,
+      v8::vge::ScriptHostDefinedOptions(module->GetUnboundModuleScript()));
   RegisterV8ScriptId(data, module->ScriptId());
   NewScriptCell(cx, data);
   return NewModuleObjectFor(cx, module, data);
@@ -779,7 +1251,7 @@ size_t JS::GetScriptSourceLength(JS::Stencil* stencil) {
 
 bool JS::GetScriptSourceText(JSContext* cx, JS::Stencil* stencil,
                              JS::MutableHandle<JS::Value> result) {
-  JSString* text = NewJSStringUtf16(cx, stencil->source);
+  JSString* text = NewJSStringFromSource(cx, stencil->source);
   if (!text) {
     return false;
   }

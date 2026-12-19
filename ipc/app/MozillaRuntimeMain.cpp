@@ -20,6 +20,13 @@
 #  endif
 #endif  // defined(XP_WIN)
 
+#if defined(XP_WIN)
+extern "C" {
+__declspec(dllexport) extern const uint32_t D3D12SDKVersion = 621;
+__declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
+
 using namespace mozilla;
 
 int main(int argc, char* argv[]) {

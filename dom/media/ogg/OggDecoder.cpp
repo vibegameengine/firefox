@@ -6,6 +6,7 @@
 
 #include "MediaContainerType.h"
 #include "MediaDecoder.h"
+#include "VideoUtils.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "nsMimeTypes.h"
 
@@ -13,7 +14,7 @@ namespace mozilla {
 
 /* static */
 bool OggDecoder::IsSupportedType(const MediaContainerType& aContainerType) {
-  if (!StaticPrefs::media_ogg_enabled()) {
+  if (!StaticPrefs::media_ogg_enabled() || !IsGkCodecsAvailable()) {
     return false;
   }
 

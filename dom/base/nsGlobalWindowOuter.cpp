@@ -2037,12 +2037,14 @@ static JS::RealmCreationOptions& SelectZone(
     }
   }
 
-  // If we have an ancestor window, use its zone.
   if (ancestor && ancestor->GetGlobalJSObject()) {
-    JS::Zone* zone = JS::GetObjectZone(ancestor->GetGlobalJSObject());
-    // Now try to find an existing compartment that's same-origin
-    // with our principal.
     CompartmentFinderState data(aPrincipal);
+    FindSameOriginCompartment(
+        aCx, &data, JS::GetCompartment(ancestor->GetGlobalJSObject()));
+    if (data.compartment) {
+      return aOptions.setExistingCompartment(data.compartment);
+    }
+    JS::Zone* zone = JS::GetObjectZone(ancestor->GetGlobalJSObject());
     JS_IterateCompartmentsInZone(aCx, zone, &data, FindSameOriginCompartment);
     if (data.compartment) {
       return aOptions.setExistingCompartment(data.compartment);
@@ -2315,11 +2317,16 @@ nsresult nsGlobalWindowOuter::SetNewDocument(Document* aDocument,
 
       // Every script context we are initialized with must create a
       // new global.
+      {
+        JS::Rooted<JSObject*> outer(cx, GetWrapper());
+        js::SetNextGlobalWindowProxy(cx, outer);
+      }
       rv = CreateNativeGlobalForInner(
           cx, newInnerWindow, aDocument, &newInnerGlobal,
           ComputeIsSecureContext(aDocument),
           newInnerWindow->IsSharedMemoryAllowedInternal(
               aDocument->NodePrincipal()));
+      js::SetNextGlobalWindowProxy(cx, nullptr);
       NS_ASSERTION(
           NS_SUCCEEDED(rv) && newInnerGlobal &&
               newInnerWindow->GetWrapperPreserveColor() == newInnerGlobal,

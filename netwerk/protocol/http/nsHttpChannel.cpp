@@ -4444,6 +4444,7 @@ nsresult nsHttpChannel::AsyncDoReplaceWithProxy(nsIProxyInfo* pi) {
 
 nsresult nsHttpChannel::ResolveProxy() {
   LOG(("nsHttpChannel::ResolveProxy [this=%p]\n", this));
+  mProxyGeneration = gHttpHandler->OriginProxyGeneration();
 
   nsresult rv;
 
@@ -8853,6 +8854,9 @@ nsHttpChannel::OnProxyAvailable(nsICancelable* request, nsIChannel* channel,
 
   if (NS_SUCCEEDED(status)) {
     mProxyInfo = pi;
+    if (mProxyResolveFlags == 0) {
+      gHttpHandler->RememberOriginProxy(mURI, pi, mProxyGeneration);
+    }
 
     if (mProxyInfo) {
       nsAutoCStringN<8> type;

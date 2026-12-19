@@ -14,6 +14,7 @@ EXPORTS.mozilla.dom += [
 EXPORTS.mozilla.dom.workerinternals += [
     "CacheLoadHandler.h",
     "NetworkLoadHandler.h",
+    "OffMainThreadLoadHandler.h",
     "ScriptResponseHeaderProcessor.h",
     "WorkerModuleLoader.h",
 ]
@@ -21,11 +22,19 @@ EXPORTS.mozilla.dom.workerinternals += [
 UNIFIED_SOURCES += [
     "CacheLoadHandler.cpp",
     "NetworkLoadHandler.cpp",
+    "OffMainThreadLoadHandler.cpp",
     "ScriptResponseHeaderProcessor.cpp",
     "WorkerLoadContext.cpp",
     "WorkerModuleLoader.cpp",
 ]
 
+
+LOCAL_INCLUDES += [
+    "/netwerk/base",
+    "/netwerk/cookie",
+    "/netwerk/dns",
+    "/netwerk/protocol/http",
+]
 
 include("/ipc/chromium/chromium-config.mozbuild")
 

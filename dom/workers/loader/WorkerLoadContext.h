@@ -10,9 +10,11 @@
 #include "js/loader/ScriptLoadRequest.h"
 #include "mozilla/CORSMode.h"
 #include "mozilla/Mutex.h"
+#include "mozilla/OriginAttributes.h"
 #include "mozilla/dom/Promise.h"
 #include "nsIChannel.h"
 #include "nsIInputStream.h"
+#include "nsIProxyInfo.h"
 #include "nsIRequest.h"
 #include "nsThreadUtils.h"
 
@@ -122,6 +124,10 @@ class WorkerLoadContext : public JS::loader::LoadContextBase {
   Kind mKind;
   Maybe<ClientInfo> mClientInfo;
   nsCOMPtr<nsIChannel> mChannel;
+  nsCOMPtr<nsIProxyInfo> mOffMainThreadProxy;
+  OriginAttributes mOffMainThreadOriginAttributes;
+  OriginAttributes mOffMainThreadCacheOriginAttributes;
+  nsLoadFlags mOffMainThreadLoadFlags = 0;
   RefPtr<workerinternals::loader::WorkerScriptLoader> mScriptLoader;
 
   /* These fields are only used by service workers */
@@ -191,6 +197,7 @@ class ThreadSafeRequestHandle final {
 
   // Sets the owning runnable. Called on the main thread before loading begins.
   void SetRunnable(workerinternals::loader::ScriptLoaderRunnable* aRunnable);
+  already_AddRefed<workerinternals::loader::ScriptLoaderRunnable> GetRunnable();
 
   // Whether this handle has been handed off to a ScriptExecutorRunnable, after
   // which the request belongs to the worker thread. Main thread only; this is

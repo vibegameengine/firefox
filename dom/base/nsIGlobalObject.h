@@ -112,6 +112,8 @@ class nsIGlobalObject : public nsISupports {
   bool IsScriptForbidden(JSObject* aCallback,
                          bool aIsJSImplementedWebIDL = false) const;
 
+  bool IsScriptForbiddenInRealm(JS::Realm* aRealm) const;
+
   /**
    * Should a JavaScript microtask be allowed to run from this global?
    *

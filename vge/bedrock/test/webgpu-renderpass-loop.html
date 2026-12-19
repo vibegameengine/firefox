@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head><title>render pass loop</title></head>
+<body>
+<script type="module">
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+device.addEventListener("uncapturederror", () => {});
+const texture = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+const view = texture.createView();
+const end = performance.now() + 12000;
+let passes = 0;
+function frame() {
+  const encoder = device.createCommandEncoder();
+  const stop = performance.now() + 12;
+  while (performance.now() < stop) {
+    encoder
+      .beginRenderPass({ colorAttachments: [{ view, clearValue: [0, 0, 0, 1], loadOp: "clear", storeOp: "store" }] })
+      .end();
+    passes++;
+  }
+  device.queue.submit([encoder.finish()]);
+  if (performance.now() < end) {
+    requestAnimationFrame(frame);
+  } else {
+    console.log(`renderpassloop passes ${passes}`);
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

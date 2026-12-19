@@ -42,7 +42,7 @@ class EdgeVectorTracer final : public JS::CallbackTracer {
   bool okay = true;
 
   bool onChild(JS::GCCellPtr aThing, const char* aName) override {
-    if (!okay || !aThing.is<JSObject>() || !LiveTail(aThing)) {
+    if (!okay || !aThing.is<JSObject>() || !LiveRef(aThing)) {
       return true;
     }
     char16_t* name16 = nullptr;
@@ -256,7 +256,10 @@ const char* Concrete<JSObject>::jsObjectClassName() const {
 }
 
 Node::Size Concrete<JSObject>::size(mozilla::MallocSizeOf mallocSizeOf) const {
-  Node::Size size = sizeof(ObjectCell);
+  vge::jsapi::ObjectCell* cell = vge::jsapi::ObjectCell::from(&get());
+  Node::Size size = vge::jsapi::IsCompactCell(cell)
+                        ? cell->shape->cellBytes
+                        : sizeof(vge::jsapi::CellTail) + cell->shape->cellBytes;
   JSRuntime* rt = vge::jsapi::Runtime();
   GcState* state = rt ? MaybeStateOf(rt) : nullptr;
   if (state && state->ubiValid) {

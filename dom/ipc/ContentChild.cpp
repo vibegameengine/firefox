@@ -2922,6 +2922,12 @@ mozilla::ipc::IPCResult ContentChild::RecvNotifyProcessPriorityChanged(
       moz_set_max_dirty_page_modifier(4);
     }
 #endif
+    if (CycleCollectedJSContext* ccx = CycleCollectedJSContext::Get()) {
+      if (JSContext* cx = ccx->Context()) {
+        JS::SetLowMemoryState(cx,
+                              mProcessPriority == hal::PROCESS_PRIORITY_BACKGROUND);
+      }
+    }
     if (mProcessPriority == hal::PROCESS_PRIORITY_BACKGROUND) {
 #ifdef MOZ_MEMORY
       moz_set_max_dirty_page_modifier(-2);

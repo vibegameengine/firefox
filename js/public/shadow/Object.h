@@ -56,23 +56,13 @@ struct NativeObject : public Object {
   }
 
   Value& slotRef(size_t slot) const {
-    size_t nfixed = numFixedSlots();
-    if (slot < nfixed) {
-      return fixedSlots()[slot];
-    }
-    return slots[slot - nfixed];
+    MOZ_ASSERT(slots);
+    return slots[slot];
   }
 
-  // Like slotRef, but optimized for reserved slots. This relies on the fact
-  // that the first reserved slots (up to MAX_FIXED_SLOTS) are always stored in
-  // fixed slots. This lets the compiler optimize away the branch below when
-  // |slot| is a constant (after inlining).
   MOZ_ALWAYS_INLINE Value& reservedSlotRef(size_t slot) const {
-    MOZ_ASSERT((slot < numFixedSlots()) == (slot < MAX_FIXED_SLOTS));
-    if (slot < MAX_FIXED_SLOTS) {
-      return fixedSlots()[slot];
-    }
-    return slots[slot - MAX_FIXED_SLOTS];
+    MOZ_ASSERT(slots);
+    return slots[slot];
   }
 };
 

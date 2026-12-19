@@ -3,7 +3,20 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 if CONFIG["MOZ_WIDGET_TOOLKIT"] != "android":
-    DIRS += ["/third_party/llama.cpp"]
+    if CONFIG["MOZ_BUILD_APP"] != "vge/bedrock":
+        DIRS += ["/third_party/llama.cpp"]
+    else:
+        EXPORTS.llama += [
+            "/third_party/llama.cpp/include/llama.h",
+        ]
+        EXPORTS += [
+            "/third_party/llama.cpp/ggml/include/ggml-alloc.h",
+            "/third_party/llama.cpp/ggml/include/ggml-backend.h",
+            "/third_party/llama.cpp/ggml/include/ggml-cpu.h",
+            "/third_party/llama.cpp/ggml/include/ggml-opt.h",
+            "/third_party/llama.cpp/ggml/include/ggml.h",
+            "/third_party/llama.cpp/ggml/include/gguf.h",
+        ]
 
     UNIFIED_SOURCES += [
         "LlamaBackend.cpp",

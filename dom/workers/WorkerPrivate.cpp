@@ -3781,6 +3781,8 @@ nsresult WorkerPrivate::GetLoadInfo(
   MOZ_DIAGNOSTIC_ASSERT(loadInfo.mLoadingPrincipal);
   MOZ_DIAGNOSTIC_ASSERT(loadInfo.PrincipalIsValid());
 
+  loadInfo.mLoadGroupFlags = net::LoadGroupFlags::For(loadInfo.mLoadGroup);
+
   *aLoadInfo = std::move(loadInfo);
   return NS_OK;
 }

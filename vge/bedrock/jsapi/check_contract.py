@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 NM = os.path.expanduser("~/.mozbuild/clang/bin/llvm-nm.exe")
-OBJDIR = "C:/Projects/gecko-obj-bedrock/vge/bedrock/jsapi"
+OBJDIR = "<gecko-objdir>/vge/bedrock/jsapi"
 CONTRACTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "contract")
 
 

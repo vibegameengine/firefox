@@ -1,0 +1,3 @@
+# Magma compile-time profile: MegaBrowser (multi-process e10s + Windows Sandbox)
+ac_add_options --enable-sandbox
+ac_add_options --enable-webrtc

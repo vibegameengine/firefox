@@ -27,6 +27,7 @@ EXPORTS.mozilla.dom += [
     "BindingDeclarations.h",
     "BindingIPCUtils.h",
     "BindingUtils.h",
+    "BufferSourceView.h",
     "CallbackFunction.h",
     "CallbackInterface.h",
     "CallbackObject.h",

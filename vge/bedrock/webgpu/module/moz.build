@@ -1,0 +1,37 @@
+SharedLibrary("magma_webgpu")
+SYMBOLS_FILE = "magma_webgpu.symbols"
+
+LOCAL_INCLUDES += [
+    "/vge/bedrock/webgpu",
+]
+
+SOURCES += [
+    "/vge/bedrock/webgpu/VgeDawn.cpp",
+    "/vge/bedrock/webgpu/VgeShaderCache.cpp",
+    "MagmaWebGPUModule.cpp",
+]
+
+include("/vge/bedrock/dawn.mozbuild")
+
+OS_LIBS += [
+    "%s/Lib/dawn_native_static" % CONFIG["VGE_DAWN_DIR"],
+    "%s/Lib/dawn_wire_static" % CONFIG["VGE_DAWN_DIR"],
+    "%s/Lib/dawn_platform_static" % CONFIG["VGE_DAWN_DIR"],
+    "%s/Lib/dawn_proc_static" % CONFIG["VGE_DAWN_DIR"],
+    "d3d12",
+    "dxgi",
+    "dxguid",
+    "onecore",
+    "winmm",
+]
+
+FINAL_TARGET_FILES += [
+    "%%%s/Bin/dxcompiler.dll" % CONFIG["VGE_DAWN_DIR"],
+]
+
+FINAL_TARGET_FILES.D3D12 += [
+    "%%%s/Bin/D3D12/D3D12Core.dll" % CONFIG["VGE_DAWN_DIR"],
+]
+
+NO_PGO = True
+DisableStlWrapping()

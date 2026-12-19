@@ -5,6 +5,8 @@
 #include "TextureView.h"
 
 #include "Device.h"
+#include "Texture.h"
+#include "dawn/webgpu.h"
 #include "ipc/WebGPUChild.h"
 #include "mozilla/dom/WebGPUBinding.h"
 #include "mozilla/webgpu/CanvasContext.h"
@@ -14,8 +16,8 @@ namespace mozilla::webgpu {
 GPU_IMPL_CYCLE_COLLECTION(TextureView, mParent)
 GPU_IMPL_JS_WRAP(TextureView)
 
-TextureView::TextureView(Texture* const aParent, RawId aId)
-    : ObjectBase(aParent->GetChild(), aId, ffi::wgpu_client_drop_texture_view),
+TextureView::TextureView(Texture* const aParent, WGPUTextureView aHandle)
+    : ObjectBase(aParent->GetChild(), aHandle, wgpuTextureViewRelease),
       ChildOf(aParent) {}
 
 TextureView::~TextureView() = default;

@@ -213,6 +213,19 @@ uint32_t ReferrerInfo::GetUserXOriginTrimmingPolicy() {
 ReferrerPolicy ReferrerInfo::GetDefaultReferrerPolicy(nsIHttpChannel* aChannel,
                                                       nsIURI* aURI,
                                                       bool aPrivateBrowsing) {
+  // Select the appropriate pref starting with
+  // "network.http.referer.defaultPolicy" to use based on private-browsing
+  // ("pbmode") AND third-party trackers ("trackers").
+  return DefaultReferrerPolicyToReferrerPolicy(
+      IsThirdPartyTrackerIsolated(aChannel, aURI, aPrivateBrowsing)
+          ? GetDefaultThirdPartyReferrerPolicyPref(aPrivateBrowsing)
+          : GetDefaultFirstPartyReferrerPolicyPref(aPrivateBrowsing));
+}
+
+/* static */
+bool ReferrerInfo::IsThirdPartyTrackerIsolated(nsIHttpChannel* aChannel,
+                                               nsIURI* aURI,
+                                               bool aPrivateBrowsing) {
   bool thirdPartyTrackerIsolated = false;
   if (aChannel && aURI) {
     nsCOMPtr<nsILoadInfo> loadInfo = aChannel->LoadInfo();
@@ -246,14 +259,112 @@ ReferrerPolicy ReferrerInfo::GetDefaultReferrerPolicy(nsIHttpChannel* aChannel,
       // web console report.)
     }
   }
+  return thirdPartyTrackerIsolated;
+}
 
-  // Select the appropriate pref starting with
-  // "network.http.referer.defaultPolicy" to use based on private-browsing
-  // ("pbmode") AND third-party trackers ("trackers").
-  return DefaultReferrerPolicyToReferrerPolicy(
-      thirdPartyTrackerIsolated
-          ? GetDefaultThirdPartyReferrerPolicyPref(aPrivateBrowsing)
-          : GetDefaultFirstPartyReferrerPolicyPref(aPrivateBrowsing));
+nsresult ReferrerInfo::ComputeSameOriginReferrerOffMainThread(
+    nsIURI* aURI, bool aTrackerIsolated, bool aPrivateBrowsing,
+    nsACString& aResult) const {
+  NS_ENSURE_ARG(aURI);
+  aResult.Truncate();
+
+  if (!mSendReferrer || !mOriginalReferrer ||
+      mPolicy == ReferrerPolicy::No_referrer) {
+    return NS_OK;
+  }
+
+  ReferrerPolicyEnum policy = mPolicy;
+  if (policy == ReferrerPolicy::_empty) {
+    policy = DefaultReferrerPolicyToReferrerPolicy(
+        aTrackerIsolated
+            ? GetDefaultThirdPartyReferrerPolicyPref(aPrivateBrowsing)
+            : GetDefaultFirstPartyReferrerPolicyPref(aPrivateBrowsing));
+  }
+  if (policy == ReferrerPolicy::No_referrer) {
+    return NS_OK;
+  }
+
+  if (GetUserReferrerSendingPolicy() <
+      ReferrerSendingPolicy::ePolicySendInlineContent) {
+    return NS_OK;
+  }
+
+  if (!IsReferrerSchemeAllowed(mOriginalReferrer)) {
+    return NS_OK;
+  }
+
+  bool isSecureToInsecureAllowed = false;
+  nsresult rv = HandleSecureToInsecureReferral(mOriginalReferrer, aURI, policy,
+                                               isSecureToInsecureAllowed);
+  NS_ENSURE_SUCCESS(rv, rv);
+  if (!isSecureToInsecureAllowed) {
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIURI> referrer;
+  rv = NS_GetURIWithoutRef(mOriginalReferrer, getter_AddRefs(referrer));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  bool isUserXOriginAllowed = false;
+  rv = HandleUserXOriginSendingPolicy(aURI, referrer, isUserXOriginAllowed);
+  NS_ENSURE_SUCCESS(rv, rv);
+  if (!isUserXOriginAllowed) {
+    return NS_OK;
+  }
+
+  if (StaticPrefs::network_http_referer_spoofSource()) {
+    nsCOMPtr<nsIURI> userSpoofReferrer;
+    rv = NS_GetURIWithoutRef(aURI, getter_AddRefs(userSpoofReferrer));
+    NS_ENSURE_SUCCESS(rv, rv);
+    referrer = std::move(userSpoofReferrer);
+  }
+
+  nsCOMPtr<nsIURI> exposableURI = nsIOService::CreateExposableURI(referrer);
+  referrer = std::move(exposableURI);
+
+  bool referrerCrossOrigin =
+      !nsScriptSecurityManager::SecurityCompareURIs(aURI, referrer);
+  if (policy == ReferrerPolicy::Same_origin && referrerCrossOrigin) {
+    return NS_OK;
+  }
+
+  uint32_t trimmingPolicy = GetUserTrimmingPolicy();
+  switch (policy) {
+    case ReferrerPolicy::Origin:
+    case ReferrerPolicy::Strict_origin:
+      trimmingPolicy = TrimmingPolicy::ePolicySchemeHostPort;
+      break;
+    case ReferrerPolicy::Origin_when_cross_origin:
+    case ReferrerPolicy::Strict_origin_when_cross_origin:
+      if (referrerCrossOrigin) {
+        trimmingPolicy = TrimmingPolicy::ePolicySchemeHostPort;
+      }
+      break;
+    default:
+      break;
+  }
+
+  nsAutoCString trimmedReferrer;
+  rv = TrimReferrerWithPolicy(
+      referrer, static_cast<TrimmingPolicy>(trimmingPolicy), trimmedReferrer);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  uint32_t lengthLimit = StaticPrefs::network_http_referer_referrerLengthLimit();
+  if (lengthLimit && trimmedReferrer.Length() > lengthLimit) {
+    if (trimmingPolicy == TrimmingPolicy::ePolicySchemeHostPort) {
+      trimmedReferrer.Truncate();
+    } else {
+      rv = GetOriginFromReferrerURI(referrer, trimmedReferrer);
+      NS_ENSURE_SUCCESS(rv, rv);
+      trimmedReferrer.AppendLiteral("/");
+      if (trimmedReferrer.Length() > lengthLimit) {
+        trimmedReferrer.Truncate();
+      }
+    }
+  }
+
+  aResult = trimmedReferrer;
+  return NS_OK;
 }
 
 /* static */

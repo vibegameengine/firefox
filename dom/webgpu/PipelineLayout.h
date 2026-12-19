@@ -20,7 +20,7 @@ class PipelineLayout final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(PipelineLayout)
   GPU_DECL_JS_WRAP(PipelineLayout)
 
-  PipelineLayout(Device* const aParent, RawId aId);
+  PipelineLayout(Device* const aParent, WGPUPipelineLayoutImpl* aHandle);
 
  private:
   virtual ~PipelineLayout();

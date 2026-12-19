@@ -6,7 +6,9 @@
 #define GPU_Queue_H_
 
 #include "ObjectModel.h"
+#include "mozilla/Span.h"
 #include "mozilla/dom/BufferSourceBindingFwd.h"
+#include "mozilla/dom/BufferSourceView.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
 #include "nsWrapperCache.h"
 
@@ -40,7 +42,7 @@ class Queue final : public nsWrapperCache,
   GPU_DECL_CYCLE_COLLECTION(Queue)
   GPU_DECL_JS_WRAP(Queue)
 
-  Queue(Device* const aParent, RawId aId);
+  Queue(Device* const aParent, WGPUQueueImpl* aHandle);
 
   void Submit(
       const dom::Sequence<OwningNonNull<CommandBuffer>>& aCommandBuffers);
@@ -51,6 +53,10 @@ class Queue final : public nsWrapperCache,
                    const dom::AllowSharedBufferSource& data,
                    uint64_t aDataOffset, const dom::Optional<uint64_t>& aSize,
                    ErrorResult& aRv);
+
+  void WriteBuffer(const Buffer& aBuffer, uint64_t aBufferOffset,
+                   const dom::BufferSourceView& aData, uint64_t aDataOffset,
+                   const dom::Optional<uint64_t>& aSize, ErrorResult& aRv);
 
   void WriteTexture(const dom::GPUTexelCopyTextureInfo& aDestination,
                     const dom::AllowSharedBufferSource& data,
@@ -64,6 +70,11 @@ class Queue final : public nsWrapperCache,
 
  private:
   virtual ~Queue();
+
+  void WriteBufferBytes(const Buffer& aBuffer, uint64_t aBufferOffset,
+                        Span<const uint8_t> aData, size_t aElementSize,
+                        uint64_t aDataOffset,
+                        const dom::Optional<uint64_t>& aSize, ErrorResult& aRv);
 
   // Index to use for the next submission containing external textures. Used to
   // keep track of when work involving external textures is done.

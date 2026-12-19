@@ -4,8 +4,14 @@
 
 #include "Device.h"
 
+#include <memory>
+#include <vector>
+
 #include "Adapter.h"
 #include "BindGroup.h"
+#include "BindGroupLayout.h"
+#include "Blas.h"
+#include "NeuralRenderer.h"
 #include "Buffer.h"
 #include "CommandEncoder.h"
 #include "CompilationInfo.h"
@@ -14,6 +20,7 @@
 #include "ExternalTexture.h"
 #include "InternalError.h"
 #include "OutOfMemoryError.h"
+#include "PipelineError.h"
 #include "PipelineLayout.h"
 #include "PromiseHelpers.h"
 #include "QuerySet.h"
@@ -21,63 +28,417 @@
 #include "RenderBundleEncoder.h"
 #include "RenderPipeline.h"
 #include "Sampler.h"
+#include "ShaderModule.h"
 #include "SupportedFeatures.h"
 #include "SupportedLimits.h"
 #include "Texture.h"
 #include "TextureView.h"
+#include "Tlas.h"
 #include "Utility.h"
 #include "ValidationError.h"
+#include "dawn/webgpu.h"
 #include "ipc/WebGPUChild.h"
 #include "js/Value.h"
+#include "mozilla/AppShutdown.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/ClearOnShutdown.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/Logging.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/StaticPtr.h"
 #include "mozilla/dom/Console.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/GPUUncapturedErrorEvent.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/VideoFrame.h"
 #include "mozilla/dom/WebGPUBinding.h"
 #include "mozilla/gfx/gfxVars.h"
-#include "mozilla/webgpu/ffi/wgpu.h"
 #include "nsGlobalWindowInner.h"
+#include "nsImageLoadingContent.h"
+#include "nsITimer.h"
+#include "nsJSEnvironment.h"
+#include "nsTHashMap.h"
+#include "vge/webgpu/VgeDawnCallback.h"
+#include "vge/webgpu/VgeDawnEnums.h"
 
 namespace mozilla::webgpu {
 
 mozilla::LazyLogModule gWebGPULog("WebGPU");
 
 NS_IMPL_CYCLE_COLLECTION_WEAK_PTR_INHERITED(Device, DOMEventTargetHelper,
-                                            mQueue, mFeatures, mLimits,
-                                            mAdapterInfo, mLostPromise);
+                                            mAdapter, mQueue, mFeatures,
+                                            mLimits, mAdapterInfo,
+                                            mLostPromise);
 NS_IMPL_ISUPPORTS_CYCLE_COLLECTION_INHERITED_0(Device, DOMEventTargetHelper)
 GPU_IMPL_JS_WRAP(Device)
 
-/* static */ CheckedInt<uint32_t> Device::BufferStrideWithMask(
-    const gfx::IntSize& aSize, const gfx::SurfaceFormat& aFormat) {
-  constexpr uint32_t kBufferAlignmentMask = 0xff;
-  return CheckedInt<uint32_t>(aSize.width) * gfx::BytesPerPixel(aFormat) +
-         kBufferAlignmentMask;
+namespace {
+
+class ProgrammableStage final {
+ public:
+  explicit ProgrammableStage(const dom::GPUProgrammableStage& aStage) {
+    mModule = aStage.mModule->GetHandle<WGPUShaderModule>();
+    if (aStage.mEntryPoint.WasPassed()) {
+      mEntryPoint = Some(NS_ConvertUTF16toUTF8(aStage.mEntryPoint.Value()));
+    }
+    if (aStage.mConstants.WasPassed()) {
+      const auto& entries = aStage.mConstants.Value().Entries();
+      mKeys.reserve(entries.Length());
+      mConstants.reserve(entries.Length());
+      for (const auto& entry : entries) {
+        mKeys.push_back(NS_ConvertUTF16toUTF8(entry.mKey));
+        WGPUConstantEntry constant = WGPU_CONSTANT_ENTRY_INIT;
+        constant.value = entry.mValue;
+        mConstants.push_back(constant);
+      }
+      for (size_t i = 0; i < mConstants.size(); ++i) {
+        mConstants[i].key =
+            vge::webgpu::ToStringView(mKeys[i].get(), mKeys[i].Length());
+      }
+    }
+  }
+
+  ProgrammableStage(const ProgrammableStage&) = delete;
+  ProgrammableStage& operator=(const ProgrammableStage&) = delete;
+
+  template <typename T>
+  void Fill(T& aOut) const {
+    aOut.module = mModule;
+    if (mEntryPoint) {
+      aOut.entryPoint =
+          vge::webgpu::ToStringView(mEntryPoint->get(), mEntryPoint->Length());
+    }
+    aOut.constantCount = mConstants.size();
+    aOut.constants = mConstants.data();
+  }
+
+ private:
+  WGPUShaderModule mModule = nullptr;
+  Maybe<nsCString> mEntryPoint;
+  std::vector<nsCString> mKeys;
+  std::vector<WGPUConstantEntry> mConstants;
+};
+
+WGPUPipelineLayout PipelineLayoutOf(
+    const dom::OwningGPUPipelineLayoutOrGPUAutoLayoutMode& aLayout) {
+  if (aLayout.IsGPUPipelineLayout()) {
+    return aLayout.GetAsGPUPipelineLayout()->GetHandle<WGPUPipelineLayout>();
+  }
+  return nullptr;
 }
 
-Device::Device(Adapter* const aParent, RawId aDeviceId, RawId aQueueId,
-               RefPtr<SupportedFeatures> aFeatures,
-               RefPtr<SupportedLimits> aLimits,
-               RefPtr<webgpu::AdapterInfo> aAdapterInfo,
+class ComputePipelineDescriptor final {
+ public:
+  explicit ComputePipelineDescriptor(
+      const dom::GPUComputePipelineDescriptor& aDesc)
+      : mLabel(aDesc.mLabel), mStage(aDesc.mCompute) {
+    mDesc.label = mLabel.Get();
+    mDesc.layout = PipelineLayoutOf(aDesc.mLayout);
+    mStage.Fill(mDesc.compute);
+  }
+
+  const WGPUComputePipelineDescriptor* Get() const { return &mDesc; }
+
+ private:
+  DawnString mLabel;
+  ProgrammableStage mStage;
+  WGPUComputePipelineDescriptor mDesc =
+      WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+};
+
+class RenderPipelineDescriptor final {
+ public:
+  explicit RenderPipelineDescriptor(
+      const dom::GPURenderPipelineDescriptor& aDesc)
+      : mLabel(aDesc.mLabel), mVertexStage(aDesc.mVertex) {
+    mDesc.label = mLabel.Get();
+    mDesc.layout = PipelineLayoutOf(aDesc.mLayout);
+
+    mVertexStage.Fill(mDesc.vertex);
+    const auto& buffers = aDesc.mVertex.mBuffers;
+    mAttributes.resize(buffers.Length());
+    mBuffers.resize(buffers.Length());
+    for (size_t i = 0; i < buffers.Length(); ++i) {
+      WGPUVertexBufferLayout layout = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+      if (!buffers[i].IsNull()) {
+        const auto& buffer = buffers[i].Value();
+        layout.stepMode = vge::webgpu::ToDawn(buffer.mStepMode);
+        layout.arrayStride = buffer.mArrayStride;
+        for (const auto& attribute : buffer.mAttributes) {
+          WGPUVertexAttribute out = WGPU_VERTEX_ATTRIBUTE_INIT;
+          out.format = vge::webgpu::ToDawn(attribute.mFormat);
+          out.offset = attribute.mOffset;
+          out.shaderLocation = attribute.mShaderLocation;
+          mAttributes[i].push_back(out);
+        }
+        layout.attributeCount = mAttributes[i].size();
+        layout.attributes = mAttributes[i].data();
+      }
+      mBuffers[i] = layout;
+    }
+    mDesc.vertex.bufferCount = mBuffers.size();
+    mDesc.vertex.buffers = mBuffers.data();
+
+    const auto& primitive = aDesc.mPrimitive;
+    mDesc.primitive.topology = vge::webgpu::ToDawn(primitive.mTopology);
+    if (primitive.mStripIndexFormat.WasPassed()) {
+      mDesc.primitive.stripIndexFormat =
+          vge::webgpu::ToDawn(primitive.mStripIndexFormat.Value());
+    }
+    mDesc.primitive.frontFace = vge::webgpu::ToDawn(primitive.mFrontFace);
+    mDesc.primitive.cullMode = vge::webgpu::ToDawn(primitive.mCullMode);
+    mDesc.primitive.unclippedDepth = primitive.mUnclippedDepth;
+
+    if (aDesc.mDepthStencil.WasPassed()) {
+      mDepthStencil = ConvertDepthStencilState(aDesc.mDepthStencil.Value());
+      mDesc.depthStencil = &mDepthStencil;
+    }
+
+    mDesc.multisample = ConvertMultisampleState(aDesc.mMultisample);
+
+    if (aDesc.mFragment.WasPassed()) {
+      const auto& fragment = aDesc.mFragment.Value();
+      mFragmentStage.emplace(fragment);
+      mFragmentStage->Fill(mFragment);
+      const auto& targets = fragment.mTargets;
+      mBlends.resize(targets.Length());
+      mTargets.resize(targets.Length());
+      for (size_t i = 0; i < targets.Length(); ++i) {
+        WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+        if (!targets[i].IsNull()) {
+          const auto& state = targets[i].Value();
+          target.format = vge::webgpu::ToDawn(state.mFormat);
+          target.writeMask = state.mWriteMask;
+          if (state.mBlend.WasPassed()) {
+            mBlends[i].color = ConvertBlendComponent(state.mBlend.Value().mColor);
+            mBlends[i].alpha = ConvertBlendComponent(state.mBlend.Value().mAlpha);
+            target.blend = &mBlends[i];
+          }
+        }
+        mTargets[i] = target;
+      }
+      mFragment.targetCount = mTargets.size();
+      mFragment.targets = mTargets.data();
+      mDesc.fragment = &mFragment;
+    }
+  }
+
+  const WGPURenderPipelineDescriptor* Get() const { return &mDesc; }
+
+ private:
+  DawnString mLabel;
+  ProgrammableStage mVertexStage;
+  std::vector<std::vector<WGPUVertexAttribute>> mAttributes;
+  std::vector<WGPUVertexBufferLayout> mBuffers;
+  WGPUDepthStencilState mDepthStencil = WGPU_DEPTH_STENCIL_STATE_INIT;
+  Maybe<ProgrammableStage> mFragmentStage;
+  std::vector<WGPUBlendState> mBlends;
+  std::vector<WGPUColorTargetState> mTargets;
+  WGPUFragmentState mFragment = WGPU_FRAGMENT_STATE_INIT;
+  WGPURenderPipelineDescriptor mDesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+};
+
+RefPtr<PipelineError> MakePipelineError(WGPUCreatePipelineAsyncStatus aStatus,
+                                        WGPUStringView aMessage) {
+  const dom::GPUPipelineErrorReason reason =
+      aStatus == WGPUCreatePipelineAsyncStatus_ValidationError
+          ? dom::GPUPipelineErrorReason::Validation
+          : dom::GPUPipelineErrorReason::Internal;
+  return new PipelineError(ToCString(aMessage), reason);
+}
+
+StaticRefPtr<nsITimer> sUnloadReclaimTimer;
+bool sUnloadReclaimShutdownHooked = false;
+bool sUnloadReclaimPending = false;
+StaticAutoPtr<nsTHashMap<nsPtrHashKey<const Device>, uint64_t>>
+    sDeviceWebGPUWindows;
+
+void TrackDeviceWebGPUWindow(const Device* aDevice, uint64_t aWindowId) {
+  if (!NS_IsMainThread() || aWindowId == 0) {
+    return;
+  }
+  if (!sDeviceWebGPUWindows) {
+    sDeviceWebGPUWindows =
+        new nsTHashMap<nsPtrHashKey<const Device>, uint64_t>();
+    ClearOnShutdown(&sDeviceWebGPUWindows);
+  }
+  sDeviceWebGPUWindows->InsertOrUpdate(aDevice, aWindowId);
+  nsImageLoadingContent::RegisterWebGPUWindow(aWindowId);
+}
+
+void UntrackDeviceWebGPUWindow(const Device* aDevice) {
+  if (!NS_IsMainThread() || !sDeviceWebGPUWindows) {
+    return;
+  }
+  if (auto entry = sDeviceWebGPUWindows->Lookup(aDevice)) {
+    const uint64_t windowId = entry.Data();
+    entry.Remove();
+    nsImageLoadingContent::UnregisterWebGPUWindow(windowId);
+  }
+}
+
+void ScheduleUnloadReclaim() {
+  if (!NS_IsMainThread() ||
+      AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdown)) {
+    return;
+  }
+  if (!sUnloadReclaimShutdownHooked) {
+    sUnloadReclaimShutdownHooked = true;
+    RunOnShutdown([] {
+      sUnloadReclaimPending = false;
+      if (sUnloadReclaimTimer) {
+        sUnloadReclaimTimer->Cancel();
+        sUnloadReclaimTimer = nullptr;
+      }
+    });
+  }
+  if (sUnloadReclaimTimer) {
+    sUnloadReclaimTimer->Cancel();
+    sUnloadReclaimTimer = nullptr;
+  }
+  nsCOMPtr<nsITimer> timer;
+  if (NS_SUCCEEDED(NS_NewTimerWithFuncCallback(
+          getter_AddRefs(timer),
+          [](nsITimer*, void*) {
+            sUnloadReclaimTimer = nullptr;
+            sUnloadReclaimPending = false;
+            nsJSContext::LowMemoryGC();
+          },
+          nullptr, 2500, nsITimer::TYPE_ONE_SHOT_LOW_PRIORITY,
+          "webgpu::Device::UnloadReclaim"_ns))) {
+    sUnloadReclaimTimer = timer;
+  }
+}
+
+}
+
+Device::Device(Adapter* const aParent, const nsAString& aLabel,
                RefPtr<dom::Promise> aLostPromise)
     : DOMEventTargetHelper(aParent->GetParentObject()),
-      ObjectBase(aParent->GetChild(), aDeviceId, ffi::wgpu_client_drop_device),
-      mFeatures(std::move(aFeatures)),
-      mLimits(std::move(aLimits)),
-      mAdapterInfo(std::move(aAdapterInfo)),
+      ObjectBase(aParent->GetChild()),
+      mAdapter(aParent),
+      mAdapterInfo(aParent->Info()),
       mSupportSharedTextureInSwapChain(
           aParent->SupportSharedTextureInSwapChain()),
-      mLost(false),
-      mLostPromise(std::move(aLostPromise)),
-      mQueue(new class Queue(this, aQueueId)) {
-  GetChild()->RegisterDevice(this);
+      mLostPromise(std::move(aLostPromise)) {
+  SetLabel(aLabel);
   KeepAliveIfHasListenersFor(nsGkAtoms::onuncapturederror);
+  if (nsPIDOMWindowInner* window = GetOwnerWindow()) {
+    if (dom::Document* doc = window->GetExtantDoc()) {
+      doc->DisallowBFCaching();
+      TrackDeviceWebGPUWindow(this, doc->InnerWindowID());
+    }
+  }
 }
 
-Device::~Device() { GetChild()->UnregisterDevice(GetId()); }
+Device::~Device() {
+  Destroy();
+}
+
+void Device::DisconnectFromOwner() {
+  if (getenv("VGE_DAWN_MEM_LOG")) {
+    fprintf(stderr, "VGE_DEVICE_DISCONNECT this=%p destroyed=%d handle=%p\n",
+            static_cast<void*>(this), int(mDestroyed), GetHandle<void*>());
+    fflush(stderr);
+  }
+  Destroy();
+  if (WebGPUChild* child = GetChild()) {
+    child->DawnFlush();
+  }
+  DOMEventTargetHelper::DisconnectFromOwner();
+  ScheduleUnloadReclaim();
+}
+
+void Device::SetDescriptorCallbacks(WGPUDeviceDescriptor& aDesc) {
+  auto onError = [weak = WeakPtr<Device>(this)](WGPUDevice const*,
+                                                 WGPUErrorType aType,
+                                                 WGPUStringView aMessage) {
+    if (RefPtr<Device> device = weak.get()) {
+      device->OnUncapturedError(aType, ToCString(aMessage));
+    }
+  };
+  using ErrorFunction = decltype(onError);
+  auto* errorFunction = new ErrorFunction(std::move(onError));
+  aDesc.uncapturedErrorCallbackInfo =
+      vge::webgpu::RepeatingCallback<WGPUUncapturedErrorCallbackInfo>(
+          errorFunction);
+  aDesc.deviceLostCallbackInfo =
+      vge::webgpu::OnceCallback<WGPUDeviceLostCallbackInfo>(
+          [weak = WeakPtr<Device>(this),
+           owned = std::unique_ptr<ErrorFunction>(errorFunction)](
+              WGPUDevice const*, WGPUDeviceLostReason aReason,
+              WGPUStringView aMessage) {
+            if (RefPtr<Device> device = weak.get()) {
+              device->OnLost(aReason, ToCString(aMessage));
+            }
+          });
+}
+
+void Device::Initialize(WGPUDevice aHandle, const nsAString& aQueueLabel) {
+  SetHandle(aHandle, wgpuDeviceRelease);
+
+  mFeatures = new SupportedFeatures(mAdapter);
+  for (const auto feature :
+       dom::MakeWebIDLEnumeratedRange<dom::GPUFeatureName>()) {
+    if (feature != dom::GPUFeatureName::Core_features_and_limits &&
+        !wgpuDeviceHasFeature(aHandle, vge::webgpu::ToDawn(feature))) {
+      continue;
+    }
+    IgnoredErrorResult rv;
+    mFeatures->Add(feature, rv);
+  }
+
+  WGPULimits limits = WGPU_LIMITS_INIT;
+  wgpuDeviceGetLimits(aHandle, &limits);
+  mLimits = new SupportedLimits(mAdapter, limits);
+
+  mQueue = new class Queue(this, wgpuDeviceGetQueue(aHandle));
+  mQueue->SetLabel(aQueueLabel);
+}
+
+void Device::OnUncapturedError(uint32_t aType, const nsACString& aMessage) {
+  if (mLost) {
+    return;
+  }
+
+  dom::GPUUncapturedErrorEventInit init;
+  switch (static_cast<WGPUErrorType>(aType)) {
+    case WGPUErrorType_Validation:
+      init.mError = new ValidationError(GetParentObject(), aMessage);
+      break;
+    case WGPUErrorType_OutOfMemory:
+      init.mError = new OutOfMemoryError(GetParentObject(), aMessage);
+      break;
+    case WGPUErrorType_Internal:
+      init.mError = new InternalError(GetParentObject(), aMessage);
+      break;
+    default:
+      return;
+  }
+
+  if (CheckNewWarning(aMessage)) {
+    WebGPUChild::JsWarning(GetRelevantGlobal(), aMessage);
+  }
+
+  RefPtr<dom::GPUUncapturedErrorEvent> event =
+      dom::GPUUncapturedErrorEvent::Constructor(this, u"uncapturederror"_ns,
+                                                init);
+  DispatchEvent(*event);
+}
+
+void Device::OnLost(uint32_t aReason, const nsACString& aMessage) {
+  const dom::GPUDeviceLostReason reason =
+      static_cast<WGPUDeviceLostReason>(aReason) ==
+              WGPUDeviceLostReason_Destroyed
+          ? dom::GPUDeviceLostReason::Destroyed
+          : dom::GPUDeviceLostReason::Unknown;
+  ResolveLost(reason, NS_ConvertUTF8toUTF16(aMessage));
+}
+
+void Device::InjectValidationError(const char* aMessage) {
+  wgpuDeviceInjectError(GetHandle<WGPUDevice>(), WGPUErrorType_Validation,
+                        vge::webgpu::ToStringView(aMessage, strlen(aMessage)));
+}
 
 void Device::TrackBuffer(Buffer* aBuffer) { mTrackedBuffers.Insert(aBuffer); }
 
@@ -102,7 +463,7 @@ void Device::ResolveLost(dom::GPUDeviceLostReason aReason,
 
 already_AddRefed<Buffer> Device::CreateBuffer(
     const dom::GPUBufferDescriptor& aDesc, ErrorResult& aRv) {
-  return Buffer::Create(this, GetId(), aDesc, aRv);
+  return Buffer::Create(this, aDesc, aRv);
 }
 
 /* static */ dom::GPUTextureDescriptor Device::SwapChainTextureDescriptor(
@@ -122,33 +483,12 @@ already_AddRefed<Buffer> Device::CreateBuffer(
   return desc;
 }
 
-already_AddRefed<Texture> Device::CreateTextureForSwapChain(
-    const dom::GPUCanvasConfiguration* const aConfig,
-    const gfx::IntSize& aCanvasSize, layers::RemoteTextureOwnerId aOwnerId) {
-  MOZ_ASSERT(aConfig);
-  return CreateTexture(SwapChainTextureDescriptor(*aConfig, aCanvasSize),
-                       Some(aOwnerId));
-}
-
 already_AddRefed<Texture> Device::CreateTexture(
     const dom::GPUTextureDescriptor& aDesc) {
-  return CreateTexture(aDesc, /* aOwnerId */ Nothing());
-}
-
-already_AddRefed<Texture> Device::CreateTexture(
-    const dom::GPUTextureDescriptor& aDesc,
-    Maybe<layers::RemoteTextureOwnerId> aOwnerId) {
   ConvertTextureDescriptor desc(aDesc);
-
-  Maybe<ffi::WGPUSwapChainId> ownerId;
-  if (aOwnerId.isSome()) {
-    ownerId = Some(ffi::WGPUSwapChainId{aOwnerId->mId});
-  }
-
-  RawId id = ffi::wgpu_client_create_texture(GetClient(), GetId(), desc.Get(),
-                                             ownerId.ptrOr(nullptr));
-
-  RefPtr<Texture> texture = new Texture(this, id, aDesc);
+  RefPtr<Texture> texture = new Texture(
+      this, wgpuDeviceCreateTexture(GetHandle<WGPUDevice>(), desc.Get()),
+      aDesc);
   texture->SetLabel(aDesc.mLabel);
   return texture.forget();
 }
@@ -162,13 +502,12 @@ already_AddRefed<ExternalTexture> Device::ImportExternalTexture(
 
   RefPtr<ExternalTexture> externalTexture =
       mExternalTextureCache.GetOrCreate(this, aDesc, aRv);
+  if (!externalTexture) {
+    return nullptr;
+  }
 
   switch (aDesc.mSource.GetType()) {
     case dom::OwningHTMLVideoElementOrVideoFrame::Type::eHTMLVideoElement: {
-      // Add the texture to the list of textures to be expired in the next
-      // automatic expiry task, scheduling the task if required.
-      // Using RunInStableState ensures it runs after any microtasks that may
-      // be scheduled during the current task.
       if (mExternalTexturesToExpire.IsEmpty()) {
         nsContentUtils::RunInStableState(
             NewRunnableMethod("webgpu::Device::ExpireExternalTextures", this,
@@ -177,8 +516,6 @@ already_AddRefed<ExternalTexture> Device::ImportExternalTexture(
       mExternalTexturesToExpire.AppendElement(externalTexture);
     } break;
     case dom::OwningHTMLVideoElementOrVideoFrame::Type::eVideoFrame: {
-      // Ensure the VideoFrame knows about the external texture, so that it can
-      // expire it when the VideoFrame is closed.
       const auto& videoFrame = aDesc.mSource.GetAsVideoFrame();
       videoFrame->TrackWebGPUExternalTexture(externalTexture.get());
     } break;
@@ -188,9 +525,6 @@ already_AddRefed<ExternalTexture> Device::ImportExternalTexture(
 }
 
 void Device::ExpireExternalTextures() {
-  MOZ_ASSERT(!mExternalTexturesToExpire.IsEmpty(),
-             "Task should not have been scheduled if there are no external "
-             "textures to expire");
   for (const auto& weakExternalTexture : mExternalTexturesToExpire) {
     if (auto* externalTexture = weakExternalTexture.get()) {
       externalTexture->Expire();
@@ -201,364 +535,311 @@ void Device::ExpireExternalTextures() {
 
 already_AddRefed<Sampler> Device::CreateSampler(
     const dom::GPUSamplerDescriptor& aDesc) {
-  ffi::WGPUFfiSamplerDescriptor desc = {};
-  webgpu::StringHelper label(aDesc.mLabel);
-
+  DawnString label(aDesc.mLabel);
+  WGPUSamplerDescriptor desc = WGPU_SAMPLER_DESCRIPTOR_INIT;
   desc.label = label.Get();
-  desc.address_modes[0] = ffi::WGPUAddressMode(aDesc.mAddressModeU);
-  desc.address_modes[1] = ffi::WGPUAddressMode(aDesc.mAddressModeV);
-  desc.address_modes[2] = ffi::WGPUAddressMode(aDesc.mAddressModeW);
-  desc.mag_filter = ffi::WGPUFilterMode(aDesc.mMagFilter);
-  desc.min_filter = ffi::WGPUFilterMode(aDesc.mMinFilter);
-  desc.mipmap_filter = ffi::WGPUMipmapFilterMode(aDesc.mMipmapFilter);
-  desc.lod_min_clamp = aDesc.mLodMinClamp;
-  desc.lod_max_clamp = aDesc.mLodMaxClamp;
-  desc.max_anisotropy = aDesc.mMaxAnisotropy;
-
-  ffi::WGPUCompareFunction comparison;
+  desc.addressModeU = vge::webgpu::ToDawn(aDesc.mAddressModeU);
+  desc.addressModeV = vge::webgpu::ToDawn(aDesc.mAddressModeV);
+  desc.addressModeW = vge::webgpu::ToDawn(aDesc.mAddressModeW);
+  desc.magFilter = vge::webgpu::ToDawn(aDesc.mMagFilter);
+  desc.minFilter = vge::webgpu::ToDawn(aDesc.mMinFilter);
+  desc.mipmapFilter = vge::webgpu::ToDawn(aDesc.mMipmapFilter);
+  desc.lodMinClamp = aDesc.mLodMinClamp;
+  desc.lodMaxClamp = aDesc.mLodMaxClamp;
   if (aDesc.mCompare.WasPassed()) {
-    comparison = ConvertCompareFunction(aDesc.mCompare.Value());
-    desc.compare = &comparison;
+    desc.compare = vge::webgpu::ToDawn(aDesc.mCompare.Value());
   }
+  desc.maxAnisotropy = aDesc.mMaxAnisotropy;
 
-  RawId id = ffi::wgpu_client_create_sampler(GetClient(), GetId(), &desc);
-
-  RefPtr<Sampler> sampler = new Sampler(this, id);
+  RefPtr<Sampler> sampler = new Sampler(
+      this, wgpuDeviceCreateSampler(GetHandle<WGPUDevice>(), &desc));
   sampler->SetLabel(aDesc.mLabel);
   return sampler.forget();
 }
 
 already_AddRefed<CommandEncoder> Device::CreateCommandEncoder(
     const dom::GPUCommandEncoderDescriptor& aDesc) {
-  ffi::WGPUFfiCommandEncoderDescriptor desc = {};
-
-  webgpu::StringHelper label(aDesc.mLabel);
+  DawnString label(aDesc.mLabel);
+  WGPUCommandEncoderDescriptor desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
   desc.label = label.Get();
 
-  RawId id =
-      ffi::wgpu_client_create_command_encoder(GetClient(), GetId(), &desc);
-
-  RefPtr<CommandEncoder> encoder = new CommandEncoder(this, id);
+  RefPtr<CommandEncoder> encoder = new CommandEncoder(
+      this, wgpuDeviceCreateCommandEncoder(GetHandle<WGPUDevice>(), &desc));
   encoder->SetLabel(aDesc.mLabel);
   return encoder.forget();
 }
 
 already_AddRefed<RenderBundleEncoder> Device::CreateRenderBundleEncoder(
     const dom::GPURenderBundleEncoderDescriptor& aDesc) {
-  ffi::WGPUFfiRenderBundleEncoderDescriptor desc = {};
-  desc.sample_count = aDesc.mSampleCount;
+  DawnString label(aDesc.mLabel);
+  std::vector<WGPUTextureFormat> colorFormats;
+  for (const auto& format : aDesc.mColorFormats) {
+    colorFormats.push_back(format.IsNull()
+                               ? WGPUTextureFormat_Undefined
+                               : vge::webgpu::ToDawn(format.Value()));
+  }
 
-  webgpu::StringHelper label(aDesc.mLabel);
+  WGPURenderBundleEncoderDescriptor desc =
+      WGPU_RENDER_BUNDLE_ENCODER_DESCRIPTOR_INIT;
   desc.label = label.Get();
-
-  ffi::WGPUTextureFormat depthStencilFormat;
+  desc.colorFormatCount = colorFormats.size();
+  desc.colorFormats = colorFormats.data();
   if (aDesc.mDepthStencilFormat.WasPassed()) {
-    depthStencilFormat =
-        ConvertTextureFormat(aDesc.mDepthStencilFormat.Value());
-    desc.depth_stencil_format = &depthStencilFormat;
+    desc.depthStencilFormat =
+        vge::webgpu::ToDawn(aDesc.mDepthStencilFormat.Value());
   }
+  desc.sampleCount = aDesc.mSampleCount;
+  desc.depthReadOnly = aDesc.mDepthReadOnly;
+  desc.stencilReadOnly = aDesc.mStencilReadOnly;
 
-  std::vector<ffi::WGPUFfiOption_TextureFormat> colorFormats = {};
-  for (const auto i : IntegerRange(aDesc.mColorFormats.Length())) {
-    ffi::WGPUFfiOption_TextureFormat opt = {};
-    if (aDesc.mColorFormats[i].IsNull()) {
-      opt.tag = ffi::WGPUFfiOption_TextureFormat_None_TextureFormat;
-    } else {
-      opt.tag = ffi::WGPUFfiOption_TextureFormat_Some_TextureFormat;
-      opt.some = ConvertTextureFormat(aDesc.mColorFormats[i].Value());
-    }
-    colorFormats.push_back(opt);
-  }
-
-  desc.color_formats = {colorFormats.data(), colorFormats.size()};
-
-  RawId id = ffi::wgpu_client_create_render_bundle_encoder(GetClient(), GetId(),
-                                                           &desc);
-
-  RefPtr<RenderBundleEncoder> encoder = new RenderBundleEncoder(this, id);
+  RefPtr<RenderBundleEncoder> encoder = new RenderBundleEncoder(
+      this,
+      wgpuDeviceCreateRenderBundleEncoder(GetHandle<WGPUDevice>(), &desc));
   encoder->SetLabel(aDesc.mLabel);
   return encoder.forget();
 }
 
 already_AddRefed<QuerySet> Device::CreateQuerySet(
     const dom::GPUQuerySetDescriptor& aDesc, ErrorResult& aRv) {
-  ffi::WGPURawQuerySetDescriptor desc = {};
+  if (aDesc.mType == dom::GPUQueryType::Timestamp &&
+      !mFeatures->Features().count(dom::GPUFeatureName::Timestamp_query)) {
+    aRv.ThrowTypeError(
+        "requested query set of type `timestamp`, but the "
+        "`timestamp-query` feature is not enabled on the device");
+    return nullptr;
+  }
 
-  webgpu::StringHelper label(aDesc.mLabel);
+  DawnString label(aDesc.mLabel);
+  WGPUQuerySetDescriptor desc = WGPU_QUERY_SET_DESCRIPTOR_INIT;
   desc.label = label.Get();
-  ffi::WGPURawQueryType type;
-  switch (aDesc.mType) {
-    case dom::GPUQueryType::Occlusion:
-      type = ffi::WGPURawQueryType_Occlusion;
-      break;
-    case dom::GPUQueryType::Timestamp:
-      type = ffi::WGPURawQueryType_Timestamp;
-      if (!mFeatures->Features().count(dom::GPUFeatureName::Timestamp_query)) {
-        aRv.ThrowTypeError(
-            "requested query set of type `timestamp`, but the "
-            "`timestamp-query` feature is not enabled on the device");
-        return nullptr;
-      }
-      break;
-  };
-  desc.ty = type;
+  desc.type = vge::webgpu::ToDawn(aDesc.mType);
   desc.count = aDesc.mCount;
 
-  RawId id = ffi::wgpu_client_create_query_set(GetClient(), GetId(), &desc);
-
-  RefPtr<QuerySet> querySet = new QuerySet(this, aDesc, id);
+  RefPtr<QuerySet> querySet = new QuerySet(
+      this, aDesc, wgpuDeviceCreateQuerySet(GetHandle<WGPUDevice>(), &desc));
   querySet->SetLabel(aDesc.mLabel);
   return querySet.forget();
 }
 
+already_AddRefed<Blas> Device::CreateBlas(const dom::GPUBlasDescriptor& aDesc) {
+  DawnString label(aDesc.mLabel);
+  std::vector<WGPUBlasTriangleGeometrySizeDescriptor> geoms;
+  geoms.reserve(aDesc.mGeometries.Length());
+  for (const auto& g : aDesc.mGeometries) {
+    WGPUBlasTriangleGeometrySizeDescriptor out =
+        WGPU_BLAS_TRIANGLE_GEOMETRY_SIZE_DESCRIPTOR_INIT;
+    out.vertexFormat = vge::webgpu::ToDawn(g.mVertexFormat);
+    out.maxVertexCount = g.mMaxVertexCount;
+    out.maxPrimitiveCount = g.mMaxPrimitiveCount;
+    if (g.mIndexFormat.WasPassed()) {
+      out.indexFormat = vge::webgpu::ToDawn(g.mIndexFormat.Value());
+    }
+    out.flags = g.mFlags;
+    geoms.push_back(out);
+  }
+  WGPUBlasDescriptor desc = WGPU_BLAS_DESCRIPTOR_INIT;
+  desc.label = label.Get();
+  desc.flags = aDesc.mFlags;
+  desc.geometryCount = geoms.size();
+  desc.geometries = geoms.data();
+
+  RefPtr<Blas> blas =
+      new Blas(this, wgpuDeviceCreateBlas(GetHandle<WGPUDevice>(), &desc));
+  blas->SetLabel(aDesc.mLabel);
+  return blas.forget();
+}
+
+already_AddRefed<Tlas> Device::CreateTlas(const dom::GPUTlasDescriptor& aDesc) {
+  DawnString label(aDesc.mLabel);
+  WGPUTlasDescriptor desc = WGPU_TLAS_DESCRIPTOR_INIT;
+  desc.label = label.Get();
+  desc.flags = aDesc.mFlags;
+  desc.maxInstances = aDesc.mMaxInstances;
+
+  RefPtr<Tlas> tlas =
+      new Tlas(this, wgpuDeviceCreateTlas(GetHandle<WGPUDevice>(), &desc));
+  tlas->SetLabel(aDesc.mLabel);
+  return tlas.forget();
+}
+
+already_AddRefed<NeuralRenderer> Device::CreateNeuralRenderer(
+    const dom::GPUNeuralRendererDescriptor& aDesc) {
+  DawnString label(aDesc.mLabel);
+  WGPUNeuralRendererDescriptor desc = WGPU_NEURAL_RENDERER_DESCRIPTOR_INIT;
+  desc.label = label.Get();
+  desc.width = aDesc.mWidth;
+  desc.height = aDesc.mHeight;
+  desc.colorFormat = vge::webgpu::ToDawn(aDesc.mColorFormat);
+  desc.outputFormat = vge::webgpu::ToDawn(aDesc.mOutputFormat);
+  if (aDesc.mMotionFormat.WasPassed()) {
+    desc.motionFormat = vge::webgpu::ToDawn(aDesc.mMotionFormat.Value());
+  }
+  desc.preset = aDesc.mPreset;
+  desc.modelPath = WGPU_STRING_VIEW_INIT;
+
+  RefPtr<NeuralRenderer> nr = new NeuralRenderer(
+      this, wgpuDeviceCreateNeuralRenderer(GetHandle<WGPUDevice>(), &desc));
+  nr->SetLabel(aDesc.mLabel);
+  return nr.forget();
+}
+
 already_AddRefed<BindGroupLayout> Device::CreateBindGroupLayout(
     const dom::GPUBindGroupLayoutDescriptor& aDesc) {
-  struct OptionalData {
-    ffi::WGPUTextureViewDimension dim;
-    ffi::WGPURawTextureSampleType type;
-    ffi::WGPUTextureFormat format;
-  };
-  nsTArray<OptionalData> optional(aDesc.mEntries.Length());
+  DawnString label(aDesc.mLabel);
+  std::vector<WGPUBindGroupLayoutEntry> entries;
+  std::vector<std::unique_ptr<WGPUExternalTextureBindingLayout>>
+      externalTextureLayouts;
+  std::vector<std::unique_ptr<WGPUAccelerationStructureBindingLayout>>
+      accelerationStructureLayouts;
+  entries.reserve(aDesc.mEntries.Length());
   for (const auto& entry : aDesc.mEntries) {
-    OptionalData data = {};
+    WGPUBindGroupLayoutEntry out = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    out.binding = entry.mBinding;
+    out.visibility = entry.mVisibility;
+    if (entry.mBuffer.WasPassed()) {
+      const auto& buffer = entry.mBuffer.Value();
+      out.buffer.type = vge::webgpu::ToDawn(buffer.mType);
+      out.buffer.hasDynamicOffset = buffer.mHasDynamicOffset;
+      out.buffer.minBindingSize = buffer.mMinBindingSize;
+    }
+    if (entry.mSampler.WasPassed()) {
+      out.sampler.type = vge::webgpu::ToDawn(entry.mSampler.Value().mType);
+    }
     if (entry.mTexture.WasPassed()) {
       const auto& texture = entry.mTexture.Value();
-      data.dim = ffi::WGPUTextureViewDimension(texture.mViewDimension);
-      switch (texture.mSampleType) {
-        case dom::GPUTextureSampleType::Float:
-          data.type = ffi::WGPURawTextureSampleType_Float;
-          break;
-        case dom::GPUTextureSampleType::Unfilterable_float:
-          data.type = ffi::WGPURawTextureSampleType_UnfilterableFloat;
-          break;
-        case dom::GPUTextureSampleType::Uint:
-          data.type = ffi::WGPURawTextureSampleType_Uint;
-          break;
-        case dom::GPUTextureSampleType::Sint:
-          data.type = ffi::WGPURawTextureSampleType_Sint;
-          break;
-        case dom::GPUTextureSampleType::Depth:
-          data.type = ffi::WGPURawTextureSampleType_Depth;
-          break;
-      }
+      out.texture.sampleType = vge::webgpu::ToDawn(texture.mSampleType);
+      out.texture.viewDimension = vge::webgpu::ToDawn(texture.mViewDimension);
+      out.texture.multisampled = texture.mMultisampled;
     }
     if (entry.mStorageTexture.WasPassed()) {
       const auto& texture = entry.mStorageTexture.Value();
-      data.dim = ffi::WGPUTextureViewDimension(texture.mViewDimension);
-      data.format = ConvertTextureFormat(texture.mFormat);
-    }
-    optional.AppendElement(data);
-  }
-
-  nsTArray<ffi::WGPUFfiBindGroupLayoutEntry> entries(aDesc.mEntries.Length());
-  for (size_t i = 0; i < aDesc.mEntries.Length(); ++i) {
-    const auto& entry = aDesc.mEntries[i];
-    ffi::WGPUFfiBindGroupLayoutEntry e = {};
-    e.binding = entry.mBinding;
-    e.visibility = entry.mVisibility;
-
-    size_t numTypesSpecified = 0;
-    auto markTypeFound = [&numTypesSpecified]() { numTypesSpecified += 1; };
-
-    if (entry.mBuffer.WasPassed()) {
-      markTypeFound();
-      switch (entry.mBuffer.Value().mType) {
-        case dom::GPUBufferBindingType::Uniform:
-          e.ty = ffi::WGPURawBindingType_UniformBuffer;
-          break;
-        case dom::GPUBufferBindingType::Storage:
-          e.ty = ffi::WGPURawBindingType_StorageBuffer;
-          break;
-        case dom::GPUBufferBindingType::Read_only_storage:
-          e.ty = ffi::WGPURawBindingType_ReadonlyStorageBuffer;
-          break;
-      }
-      e.has_dynamic_offset = entry.mBuffer.Value().mHasDynamicOffset;
-      e.min_binding_size = entry.mBuffer.Value().mMinBindingSize;
-    }
-    if (entry.mTexture.WasPassed()) {
-      markTypeFound();
-      e.ty = ffi::WGPURawBindingType_SampledTexture;
-      e.view_dimension = &optional[i].dim;
-      e.texture_sample_type = &optional[i].type;
-      e.multisampled = entry.mTexture.Value().mMultisampled;
-    }
-    if (entry.mStorageTexture.WasPassed()) {
-      markTypeFound();
-      switch (entry.mStorageTexture.Value().mAccess) {
-        case dom::GPUStorageTextureAccess::Write_only: {
-          e.ty = ffi::WGPURawBindingType_WriteonlyStorageTexture;
-          break;
-        }
-        case dom::GPUStorageTextureAccess::Read_only: {
-          e.ty = ffi::WGPURawBindingType_ReadonlyStorageTexture;
-          break;
-        }
-        case dom::GPUStorageTextureAccess::Read_write: {
-          e.ty = ffi::WGPURawBindingType_ReadWriteStorageTexture;
-          break;
-        }
-        default: {
-          MOZ_ASSERT_UNREACHABLE();
-        }
-      }
-      e.view_dimension = &optional[i].dim;
-      e.storage_texture_format = &optional[i].format;
-    }
-    if (entry.mSampler.WasPassed()) {
-      markTypeFound();
-      e.ty = ffi::WGPURawBindingType_Sampler;
-      switch (entry.mSampler.Value().mType) {
-        case dom::GPUSamplerBindingType::Filtering:
-          e.sampler_filter = true;
-          break;
-        case dom::GPUSamplerBindingType::Non_filtering:
-          break;
-        case dom::GPUSamplerBindingType::Comparison:
-          e.sampler_compare = true;
-          break;
-      }
+      out.storageTexture.access = vge::webgpu::ToDawn(texture.mAccess);
+      out.storageTexture.format = vge::webgpu::ToDawn(texture.mFormat);
+      out.storageTexture.viewDimension =
+          vge::webgpu::ToDawn(texture.mViewDimension);
     }
     if (entry.mExternalTexture.WasPassed()) {
-      markTypeFound();
-      e.ty = ffi::WGPURawBindingType_ExternalTexture;
+      auto layout = std::make_unique<WGPUExternalTextureBindingLayout>();
+      *layout = WGPU_EXTERNAL_TEXTURE_BINDING_LAYOUT_INIT;
+      out.nextInChain = &layout->chain;
+      externalTextureLayouts.push_back(std::move(layout));
     }
-
-    switch (numTypesSpecified) {
-      case 1:
-        // This is what we want. 👍
-        break;
-
-      case 0:
-        e.ty = ffi::WGPURawBindingType_Error;
-        e.error_case = ffi::WGPUBindingTypeError_NoneSpecified;
-        break;
-
-      default:
-        e.ty = ffi::WGPURawBindingType_Error;
-        e.error_case = ffi::WGPUBindingTypeError_MultipleSpecified;
-        break;
+    if (entry.mAccelerationStructure.WasPassed()) {
+      auto layout =
+          std::make_unique<WGPUAccelerationStructureBindingLayout>();
+      *layout = WGPU_ACCELERATION_STRUCTURE_BINDING_LAYOUT_INIT;
+      out.nextInChain = &layout->chain;
+      accelerationStructureLayouts.push_back(std::move(layout));
     }
-
-    entries.AppendElement(e);
+    entries.push_back(out);
   }
 
-  ffi::WGPUFfiBindGroupLayoutDescriptor desc = {};
-
-  webgpu::StringHelper label(aDesc.mLabel);
+  WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
   desc.label = label.Get();
-  desc.entries = {entries.Elements(), entries.Length()};
+  desc.entryCount = entries.size();
+  desc.entries = entries.data();
 
-  RawId id =
-      ffi::wgpu_client_create_bind_group_layout(GetClient(), GetId(), &desc);
-
-  RefPtr<BindGroupLayout> object = new BindGroupLayout(this, id);
+  RefPtr<BindGroupLayout> object = new BindGroupLayout(
+      this, wgpuDeviceCreateBindGroupLayout(GetHandle<WGPUDevice>(), &desc));
   object->SetLabel(aDesc.mLabel);
   return object.forget();
 }
 
 already_AddRefed<PipelineLayout> Device::CreatePipelineLayout(
     const dom::GPUPipelineLayoutDescriptor& aDesc) {
-  nsTArray<ffi::WGPUBindGroupLayoutId> bindGroupLayouts(
-      aDesc.mBindGroupLayouts.Length());
-
+  DawnString label(aDesc.mLabel);
+  std::vector<WGPUBindGroupLayout> layouts;
+  layouts.reserve(aDesc.mBindGroupLayouts.Length());
   for (const auto& layout : aDesc.mBindGroupLayouts) {
-    bindGroupLayouts.AppendElement(layout ? layout->GetId() : 0);
+    layouts.push_back(layout ? layout->GetHandle<WGPUBindGroupLayout>()
+                             : nullptr);
   }
 
-  ffi::WGPUFfiPipelineLayoutDescriptor desc = {};
-
-  webgpu::StringHelper label(aDesc.mLabel);
+  WGPUPipelineLayoutDescriptor desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
   desc.label = label.Get();
-  desc.bind_group_layouts = {bindGroupLayouts.Elements(),
-                             bindGroupLayouts.Length()};
+  desc.bindGroupLayoutCount = layouts.size();
+  desc.bindGroupLayouts = layouts.data();
 
-  RawId id =
-      ffi::wgpu_client_create_pipeline_layout(GetClient(), GetId(), &desc);
-
-  RefPtr<PipelineLayout> object = new PipelineLayout(this, id);
+  RefPtr<PipelineLayout> object = new PipelineLayout(
+      this, wgpuDeviceCreatePipelineLayout(GetHandle<WGPUDevice>(), &desc));
   object->SetLabel(aDesc.mLabel);
   return object.forget();
 }
 
 already_AddRefed<BindGroup> Device::CreateBindGroup(
     const dom::GPUBindGroupDescriptor& aDesc) {
-  nsTArray<ffi::WGPUFfiBindGroupEntry> entries(aDesc.mEntries.Length());
+  DawnString label(aDesc.mLabel);
+  std::vector<WGPUBindGroupEntry> entries;
+  std::vector<std::unique_ptr<WGPUExternalTextureBindingEntry>>
+      externalTextureEntries;
+  std::vector<std::unique_ptr<WGPUAccelerationStructureBindingEntry>>
+      accelerationStructureEntries;
+  nsTArray<RefPtr<TextureView>> implicitViews;
   CanvasContextArray canvasContexts;
   nsTArray<RefPtr<ExternalTexture>> externalTextures;
+  entries.reserve(aDesc.mEntries.Length());
+
   for (const auto& entry : aDesc.mEntries) {
-    ffi::WGPUFfiBindGroupEntry e = {};
-    e.binding = entry.mBinding;
-    auto setTextureViewBinding =
-        [&e, &canvasContexts](const TextureView& texture_view) {
-          e.texture_view = texture_view.GetId();
-          auto context = texture_view.GetTargetContext();
-          if (context) {
-            canvasContexts.AppendElement(context);
-          }
-        };
-    if (entry.mResource.IsGPUBuffer()) {
-      const auto& buffer = entry.mResource.GetAsGPUBuffer();
-      if (!buffer->GetId()) {
-        NS_WARNING("Buffer has no id -- ignoring.");
-        continue;
+    WGPUBindGroupEntry out = WGPU_BIND_GROUP_ENTRY_INIT;
+    out.binding = entry.mBinding;
+    auto setView = [&](TextureView& aView) {
+      out.textureView = aView.GetHandle<WGPUTextureView>();
+      auto context = aView.GetTargetContext();
+      if (context) {
+        canvasContexts.AppendElement(context);
       }
-      e.buffer = buffer->GetId();
-      e.offset = 0;
-      e.size_passed = false;
-      e.size = 0;
-    } else if (entry.mResource.IsGPUBufferBinding()) {
-      const auto& bufBinding = entry.mResource.GetAsGPUBufferBinding();
-      if (!bufBinding.mBuffer->GetId()) {
-        NS_WARNING("Buffer binding has no id -- ignoring.");
-        continue;
-      }
-      e.buffer = bufBinding.mBuffer->GetId();
-      e.offset = bufBinding.mOffset;
-      e.size_passed = bufBinding.mSize.WasPassed();
-      if (e.size_passed) {
-        e.size = bufBinding.mSize.Value();
-      } else {
-        e.size = 0;
-      }
-    } else if (entry.mResource.IsGPUTexture()) {
-      auto texture = entry.mResource.GetAsGPUTexture();
+    };
+    const auto& resource = entry.mResource;
+    if (resource.IsGPUBuffer()) {
+      out.buffer = resource.GetAsGPUBuffer()->GetHandle<WGPUBuffer>();
+      out.offset = 0;
+      out.size = WGPU_WHOLE_SIZE;
+    } else if (resource.IsGPUBufferBinding()) {
+      const auto& binding = resource.GetAsGPUBufferBinding();
+      out.buffer = binding.mBuffer->GetHandle<WGPUBuffer>();
+      out.offset = binding.mOffset;
+      out.size =
+          binding.mSize.WasPassed() ? binding.mSize.Value() : WGPU_WHOLE_SIZE;
+    } else if (resource.IsGPUTexture()) {
       const dom::GPUTextureViewDescriptor defaultDesc{};
-      RefPtr<TextureView> texture_view = texture->CreateView(defaultDesc);
-      setTextureViewBinding(*texture_view);
-    } else if (entry.mResource.IsGPUTextureView()) {
-      auto texture_view = entry.mResource.GetAsGPUTextureView();
-      setTextureViewBinding(texture_view);
-    } else if (entry.mResource.IsGPUSampler()) {
-      e.sampler = entry.mResource.GetAsGPUSampler()->GetId();
-    } else if (entry.mResource.IsGPUExternalTexture()) {
+      RefPtr<TextureView> view =
+          resource.GetAsGPUTexture()->CreateView(defaultDesc);
+      setView(*view);
+      implicitViews.AppendElement(std::move(view));
+    } else if (resource.IsGPUTextureView()) {
+      setView(*resource.GetAsGPUTextureView());
+    } else if (resource.IsGPUSampler()) {
+      out.sampler = resource.GetAsGPUSampler()->GetHandle<WGPUSampler>();
+    } else if (resource.IsGPUExternalTexture()) {
       const RefPtr<ExternalTexture> externalTexture =
-          entry.mResource.GetAsGPUExternalTexture();
-      e.external_texture = externalTexture->GetId();
+          resource.GetAsGPUExternalTexture();
+      auto chained = std::make_unique<WGPUExternalTextureBindingEntry>();
+      *chained = WGPU_EXTERNAL_TEXTURE_BINDING_ENTRY_INIT;
+      chained->externalTexture =
+          externalTexture->GetHandle<WGPUExternalTexture>();
+      out.nextInChain = &chained->chain;
+      externalTextureEntries.push_back(std::move(chained));
       externalTextures.AppendElement(externalTexture);
-    } else {
-      // Not a buffer, nor a texture view, nor a sampler, nor an external
-      // texture. If we pass this to wgpu_client, it'll panic. Log a warning
-      // instead and ignore this entry.
-      NS_WARNING("Bind group entry has unknown type.");
-      continue;
+    } else if (resource.IsGPUTlas()) {
+      auto chained = std::make_unique<WGPUAccelerationStructureBindingEntry>();
+      *chained = WGPU_ACCELERATION_STRUCTURE_BINDING_ENTRY_INIT;
+      chained->tlas = resource.GetAsGPUTlas()->GetHandle<WGPUTlas>();
+      out.nextInChain = &chained->chain;
+      accelerationStructureEntries.push_back(std::move(chained));
     }
-    entries.AppendElement(e);
+    entries.push_back(out);
   }
 
-  ffi::WGPUFfiBindGroupDescriptor desc = {};
-
-  webgpu::StringHelper label(aDesc.mLabel);
+  WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
   desc.label = label.Get();
-  desc.layout = aDesc.mLayout->GetId();
-  desc.entries = {entries.Elements(), entries.Length()};
+  desc.layout = aDesc.mLayout->GetHandle<WGPUBindGroupLayout>();
+  desc.entryCount = entries.size();
+  desc.entries = entries.data();
 
-  RawId id = ffi::wgpu_client_create_bind_group(GetClient(), GetId(), &desc);
-
-  RefPtr<BindGroup> object = new BindGroup(this, id, std::move(canvasContexts),
-                                           std::move(externalTextures));
+  RefPtr<BindGroup> object = new BindGroup(
+      this, wgpuDeviceCreateBindGroup(GetHandle<WGPUDevice>(), &desc),
+      std::move(canvasContexts), std::move(externalTextures));
   object->SetLabel(aDesc.mLabel);
-
   return object.forget();
 }
 
@@ -602,9 +883,6 @@ void reportCompilationMessagesToConsole(
     }
   };
 
-  // We haven't actually inspected a message for severity, but
-  // it doesn't actually matter, since we don't do anything at
-  // this level.
   auto highestSeveritySeen = WebGPUCompilationMessageType::Info;
   uint64_t errorCount = 0;
   uint64_t warningCount = 0;
@@ -632,7 +910,6 @@ void reportCompilationMessagesToConsole(
   }
   switch (highestSeveritySeen) {
     case WebGPUCompilationMessageType::Info:
-      // shouldn't happen, but :shrug:
       break;
     case WebGPUCompilationMessageType::Warning: {
       nsString msg(
@@ -689,259 +966,94 @@ already_AddRefed<ShaderModule> Device::CreateShaderModule(
     return nullptr;
   }
 
-  webgpu::StringHelper label(aDesc.mLabel);
+  DawnString label(aDesc.mLabel);
+  nsAutoCString patchedCode;
+  const char* codePtr = aDesc.mCode.get();
+  size_t codeLen = aDesc.mCode.Length();
+  if (aDesc.mCode.Find("derivative_uniformity") == kNotFound) {
+    patchedCode.AssignLiteral("diagnostic(off, derivative_uniformity);\n");
+    patchedCode.Append(aDesc.mCode);
+    codePtr = patchedCode.get();
+    codeLen = patchedCode.Length();
+  }
+  WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+  wgsl.code = vge::webgpu::ToStringView(codePtr, codeLen);
+  WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+  desc.nextInChain = &wgsl.chain;
+  desc.label = label.Get();
 
-  RawId moduleId = ffi::wgpu_client_create_shader_module(
-      GetClient(), GetId(), label.Get(), &aDesc.mCode);
-
-  RefPtr<ShaderModule> shaderModule = new ShaderModule(this, moduleId, promise);
-
+  WGPUShaderModule handle =
+      wgpuDeviceCreateShaderModule(GetHandle<WGPUDevice>(), &desc);
+  RefPtr<ShaderModule> shaderModule = new ShaderModule(this, handle, promise);
   shaderModule->SetLabel(aDesc.mLabel);
 
-  GetChild()->EnqueueCreateShaderModulePromise(
-      PendingCreateShaderModulePromise{std::move(promise), this, shaderModule});
+  RefPtr<Device> self = this;
+  wgpuShaderModuleGetCompilationInfo(
+      handle,
+      vge::webgpu::OnceCallback<WGPUCompilationInfoCallbackInfo>(
+          [promise, self, shaderModule](WGPUCompilationInfoRequestStatus,
+                                        WGPUCompilationInfo const* aInfo) {
+            nsTArray<WebGPUCompilationMessage> messages;
+            const size_t count = aInfo ? aInfo->messageCount : 0;
+            for (size_t i = 0; i < count; ++i) {
+              const WGPUCompilationMessage& message = aInfo->messages[i];
+              const WGPUDawnCompilationMessageUtf16* utf16 = nullptr;
+              for (const WGPUChainedStruct* chain = message.nextInChain;
+                   chain; chain = chain->next) {
+                if (chain->sType == WGPUSType_DawnCompilationMessageUtf16) {
+                  utf16 = reinterpret_cast<
+                      const WGPUDawnCompilationMessageUtf16*>(chain);
+                }
+              }
+              WebGPUCompilationMessage msg;
+              msg.message = ToString(message.message);
+              msg.lineNum = message.lineNum;
+              msg.linePos = utf16 ? utf16->linePos : message.linePos;
+              msg.offset = utf16 ? utf16->offset : message.offset;
+              msg.length = utf16 ? utf16->length : message.length;
+              switch (message.type) {
+                case WGPUCompilationMessageType_Warning:
+                  msg.messageType = WebGPUCompilationMessageType::Warning;
+                  break;
+                case WGPUCompilationMessageType_Info:
+                  msg.messageType = WebGPUCompilationMessageType::Info;
+                  break;
+                default:
+                  msg.messageType = WebGPUCompilationMessageType::Error;
+                  break;
+              }
+              messages.AppendElement(std::move(msg));
+            }
+            if (!messages.IsEmpty()) {
+              reportCompilationMessagesToConsole(shaderModule,
+                                                 std::cref(messages));
+            }
+            RefPtr<CompilationInfo> info = new CompilationInfo(self);
+            info->SetMessages(messages);
+            promise::MaybeResolve(RefPtr(promise), std::move(info));
+          }));
+  GetChild()->ScheduleDawnFlush();
 
   return shaderModule.forget();
 }
 
-RawId CreateComputePipelineImpl(RawId deviceId, WebGPUChild* aChild,
-                                const dom::GPUComputePipelineDescriptor& aDesc,
-                                bool isAsync) {
-  ffi::WGPUFfiComputePipelineDescriptor desc = {};
-  nsCString entryPoint;
-  nsTArray<nsCString> constantKeys;
-  nsTArray<ffi::WGPUConstantEntry> constants;
-
-  webgpu::StringHelper label(aDesc.mLabel);
-  desc.label = label.Get();
-
-  if (aDesc.mLayout.IsGPUAutoLayoutMode()) {
-    desc.layout = 0;
-  } else if (aDesc.mLayout.IsGPUPipelineLayout()) {
-    desc.layout = aDesc.mLayout.GetAsGPUPipelineLayout()->GetId();
-  } else {
-    MOZ_ASSERT_UNREACHABLE();
-  }
-  desc.stage.module = aDesc.mCompute.mModule->GetId();
-  if (aDesc.mCompute.mEntryPoint.WasPassed()) {
-    CopyUTF16toUTF8(aDesc.mCompute.mEntryPoint.Value(), entryPoint);
-    desc.stage.entry_point = entryPoint.get();
-  } else {
-    desc.stage.entry_point = nullptr;
-  }
-  if (aDesc.mCompute.mConstants.WasPassed()) {
-    const auto& descConstants = aDesc.mCompute.mConstants.Value().Entries();
-    constantKeys.SetCapacity(descConstants.Length());
-    constants.SetCapacity(descConstants.Length());
-    for (const auto& entry : descConstants) {
-      ffi::WGPUConstantEntry constantEntry = {};
-      nsCString* key =
-          constantKeys.AppendElement(NS_ConvertUTF16toUTF8(entry.mKey));
-      constantEntry.key = key->get();
-      constantEntry.value = entry.mValue;
-      constants.AppendElement(constantEntry);
-    }
-    desc.stage.constants = {constants.Elements(), constants.Length()};
-  }
-
-  RawId id = ffi::wgpu_client_create_compute_pipeline(aChild->GetClient(),
-                                                      deviceId, &desc, isAsync);
-
-  return id;
-}
-
-RawId CreateRenderPipelineImpl(RawId deviceId, WebGPUChild* aChild,
-                               const dom::GPURenderPipelineDescriptor& aDesc,
-                               bool isAsync) {
-  // A bunch of stack locals that we can have pointers into
-  nsTArray<ffi::WGPUFfiOption_FfiVertexBufferLayout> vertexBuffers;
-  nsTArray<ffi::WGPUVertexAttribute> vertexAttributes;
-  ffi::WGPUFfiRenderPipelineDescriptor desc = {};
-  nsCString vsEntry, fsEntry;
-  nsTArray<nsCString> vsConstantKeys, fsConstantKeys;
-  nsTArray<ffi::WGPUConstantEntry> vsConstants, fsConstants;
-  ffi::WGPUIndexFormat stripIndexFormat = ffi::WGPUIndexFormat_Uint16;
-  ffi::WGPUFace cullFace = ffi::WGPUFace_Front;
-  ffi::WGPUFfiVertexState vertexState = {};
-  ffi::WGPUFfiFragmentState fragmentState = {};
-  nsTArray<ffi::WGPUFfiOption_ColorTargetState> colorStates;
-
-  webgpu::StringHelper label(aDesc.mLabel);
-  desc.label = label.Get();
-
-  if (aDesc.mLayout.IsGPUAutoLayoutMode()) {
-    desc.layout = 0;
-  } else if (aDesc.mLayout.IsGPUPipelineLayout()) {
-    desc.layout = aDesc.mLayout.GetAsGPUPipelineLayout()->GetId();
-  } else {
-    MOZ_ASSERT_UNREACHABLE();
-  }
-
-  {
-    const auto& stage = aDesc.mVertex;
-    vertexState.stage.module = stage.mModule->GetId();
-    if (stage.mEntryPoint.WasPassed()) {
-      CopyUTF16toUTF8(stage.mEntryPoint.Value(), vsEntry);
-      vertexState.stage.entry_point = vsEntry.get();
-    } else {
-      vertexState.stage.entry_point = nullptr;
-    }
-    if (stage.mConstants.WasPassed()) {
-      const auto& descConstants = stage.mConstants.Value().Entries();
-      vsConstantKeys.SetCapacity(descConstants.Length());
-      vsConstants.SetCapacity(descConstants.Length());
-      for (const auto& entry : descConstants) {
-        ffi::WGPUConstantEntry constantEntry = {};
-        nsCString* key =
-            vsConstantKeys.AppendElement(NS_ConvertUTF16toUTF8(entry.mKey));
-        constantEntry.key = key->get();
-        constantEntry.value = entry.mValue;
-        vsConstants.AppendElement(constantEntry);
-      }
-      vertexState.stage.constants = {vsConstants.Elements(),
-                                     vsConstants.Length()};
-    }
-
-    for (const auto& vertex_desc : stage.mBuffers) {
-      ffi::WGPUFfiOption_FfiVertexBufferLayout opt_vb_desc = {};
-      if (vertex_desc.IsNull()) {
-        opt_vb_desc.tag =
-            ffi::WGPUFfiOption_FfiVertexBufferLayout_None_FfiVertexBufferLayout;
-      } else {
-        ffi::WGPUFfiVertexBufferLayout vb_desc = {};
-        const auto& vd = vertex_desc.Value();
-        vb_desc.array_stride = vd.mArrayStride;
-        vb_desc.step_mode = ffi::WGPUVertexStepMode(vd.mStepMode);
-        // Note: we are setting the length but not the pointer
-        vb_desc.attributes = {nullptr, vd.mAttributes.Length()};
-        for (const auto& vat : vd.mAttributes) {
-          ffi::WGPUVertexAttribute ad = {};
-          ad.offset = vat.mOffset;
-          ad.format = ConvertVertexFormat(vat.mFormat);
-          ad.shader_location = vat.mShaderLocation;
-          vertexAttributes.AppendElement(ad);
-        }
-        opt_vb_desc.tag =
-            ffi::WGPUFfiOption_FfiVertexBufferLayout_Some_FfiVertexBufferLayout;
-        opt_vb_desc.some = vb_desc;
-      }
-      vertexBuffers.AppendElement(opt_vb_desc);
-    }
-    // Now patch up all the pointers to attribute lists.
-    size_t numAttributes = 0;
-    for (auto& vb_desc : vertexBuffers) {
-      if (vb_desc.tag ==
-          ffi::WGPUFfiOption_FfiVertexBufferLayout_Some_FfiVertexBufferLayout) {
-        vb_desc.some.attributes.data =
-            vertexAttributes.Elements() + numAttributes;
-        numAttributes += vb_desc.some.attributes.length;
-      }
-    }
-
-    vertexState.buffers = {vertexBuffers.Elements(), vertexBuffers.Length()};
-    desc.vertex = &vertexState;
-  }
-
-  if (aDesc.mFragment.WasPassed()) {
-    const auto& stage = aDesc.mFragment.Value();
-    fragmentState.stage.module = stage.mModule->GetId();
-    if (stage.mEntryPoint.WasPassed()) {
-      CopyUTF16toUTF8(stage.mEntryPoint.Value(), fsEntry);
-      fragmentState.stage.entry_point = fsEntry.get();
-    } else {
-      fragmentState.stage.entry_point = nullptr;
-    }
-    if (stage.mConstants.WasPassed()) {
-      const auto& descConstants = stage.mConstants.Value().Entries();
-      fsConstantKeys.SetCapacity(descConstants.Length());
-      fsConstants.SetCapacity(descConstants.Length());
-      for (const auto& entry : descConstants) {
-        ffi::WGPUConstantEntry constantEntry = {};
-        nsCString* key =
-            fsConstantKeys.AppendElement(NS_ConvertUTF16toUTF8(entry.mKey));
-        constantEntry.key = key->get();
-        constantEntry.value = entry.mValue;
-        fsConstants.AppendElement(constantEntry);
-      }
-      fragmentState.stage.constants = {fsConstants.Elements(),
-                                       fsConstants.Length()};
-    }
-
-    for (const auto& colorStateOrNull : stage.mTargets) {
-      ffi::WGPUFfiOption_ColorTargetState opt = {};
-      if (colorStateOrNull.IsNull()) {
-        opt.tag = ffi::WGPUFfiOption_ColorTargetState_None_ColorTargetState;
-        colorStates.AppendElement(opt);
-        continue;
-      }
-      const auto& colorState = colorStateOrNull.Value();
-      ffi::WGPUColorTargetState desc = {};
-      desc.format = ConvertTextureFormat(colorState.mFormat);
-      if (colorState.mBlend.WasPassed()) {
-        const auto& blend = colorState.mBlend.Value();
-        desc.blend.tag = ffi::WGPUFfiOption_BlendState_Some_BlendState;
-        desc.blend.some.alpha = ConvertBlendComponent(blend.mAlpha);
-        desc.blend.some.color = ConvertBlendComponent(blend.mColor);
-      } else {
-        desc.blend.tag = ffi::WGPUFfiOption_BlendState_None_BlendState;
-      }
-      desc.write_mask = colorState.mWriteMask;
-      opt.tag = ffi::WGPUFfiOption_ColorTargetState_Some_ColorTargetState;
-      opt.some = desc;
-      colorStates.AppendElement(opt);
-    }
-
-    fragmentState.targets = {colorStates.Elements(), colorStates.Length()};
-    desc.fragment = &fragmentState;
-  }
-
-  {
-    const auto& prim = aDesc.mPrimitive;
-    desc.primitive.topology = ffi::WGPUPrimitiveTopology(prim.mTopology);
-    if (prim.mStripIndexFormat.WasPassed()) {
-      stripIndexFormat = ffi::WGPUIndexFormat(prim.mStripIndexFormat.Value());
-      desc.primitive.strip_index_format = &stripIndexFormat;
-    }
-    desc.primitive.front_face = ffi::WGPUFrontFace(prim.mFrontFace);
-    if (prim.mCullMode != dom::GPUCullMode::None) {
-      cullFace = prim.mCullMode == dom::GPUCullMode::Front ? ffi::WGPUFace_Front
-                                                           : ffi::WGPUFace_Back;
-      desc.primitive.cull_mode = &cullFace;
-    }
-    desc.primitive.unclipped_depth = prim.mUnclippedDepth;
-  }
-  desc.multisample = ConvertMultisampleState(aDesc.mMultisample);
-
-  ffi::WGPUDepthStencilState depthStencilState = {};
-  if (aDesc.mDepthStencil.WasPassed()) {
-    depthStencilState = ConvertDepthStencilState(aDesc.mDepthStencil.Value());
-    desc.depth_stencil = &depthStencilState;
-  }
-
-  RawId id = ffi::wgpu_client_create_render_pipeline(aChild->GetClient(),
-                                                     deviceId, &desc, isAsync);
-
-  return id;
-}
-
 already_AddRefed<ComputePipeline> Device::CreateComputePipeline(
     const dom::GPUComputePipelineDescriptor& aDesc) {
-  RawId pipelineId =
-      CreateComputePipelineImpl(GetId(), GetChild(), aDesc, false);
-
-  RefPtr<ComputePipeline> object = new ComputePipeline(this, pipelineId);
+  ComputePipelineDescriptor desc(aDesc);
+  RefPtr<ComputePipeline> object = new ComputePipeline(
+      this,
+      wgpuDeviceCreateComputePipeline(GetHandle<WGPUDevice>(), desc.Get()));
   object->SetLabel(aDesc.mLabel);
   return object.forget();
 }
 
 already_AddRefed<RenderPipeline> Device::CreateRenderPipeline(
     const dom::GPURenderPipelineDescriptor& aDesc) {
-  RawId pipelineId =
-      CreateRenderPipelineImpl(GetId(), GetChild(), aDesc, false);
-
-  RefPtr<RenderPipeline> object = new RenderPipeline(this, pipelineId);
+  RenderPipelineDescriptor desc(aDesc);
+  RefPtr<RenderPipeline> object = new RenderPipeline(
+      this,
+      wgpuDeviceCreateRenderPipeline(GetHandle<WGPUDevice>(), desc.Get()));
   object->SetLabel(aDesc.mLabel);
-
   return object.forget();
 }
 
@@ -952,12 +1064,29 @@ already_AddRefed<dom::Promise> Device::CreateComputePipelineAsync(
     return nullptr;
   }
 
-  RawId pipelineId =
-      CreateComputePipelineImpl(GetId(), GetChild(), aDesc, true);
-
-  GetChild()->EnqueueCreatePipelinePromise(PendingCreatePipelinePromise{
-      promise, this, false, pipelineId, aDesc.mLabel});
-
+  ComputePipelineDescriptor desc(aDesc);
+  RefPtr<Device> self = this;
+  wgpuDeviceCreateComputePipelineAsync(
+      GetHandle<WGPUDevice>(), desc.Get(),
+      vge::webgpu::OnceCallback<WGPUCreateComputePipelineAsyncCallbackInfo>(
+          [promise, self, label = nsString(aDesc.mLabel)](
+              WGPUCreatePipelineAsyncStatus aStatus,
+              WGPUComputePipeline aPipeline, WGPUStringView aMessage) {
+            if (aStatus == WGPUCreatePipelineAsyncStatus_Success ||
+                aStatus == WGPUCreatePipelineAsyncStatus_CallbackCancelled) {
+              RefPtr<ComputePipeline> object =
+                  new ComputePipeline(self, aPipeline);
+              object->SetLabel(label);
+              promise::MaybeResolve(RefPtr(promise), std::move(object));
+              return;
+            }
+            if (aPipeline) {
+              wgpuComputePipelineRelease(aPipeline);
+            }
+            promise::MaybeRejectWithPipelineError(
+                RefPtr(promise), MakePipelineError(aStatus, aMessage));
+          }));
+  GetChild()->ScheduleDawnFlush();
   return promise.forget();
 }
 
@@ -968,42 +1097,30 @@ already_AddRefed<dom::Promise> Device::CreateRenderPipelineAsync(
     return nullptr;
   }
 
-  RawId pipelineId = CreateRenderPipelineImpl(GetId(), GetChild(), aDesc, true);
-
-  GetChild()->EnqueueCreatePipelinePromise(PendingCreatePipelinePromise{
-      promise, this, true, pipelineId, aDesc.mLabel});
-
+  RenderPipelineDescriptor desc(aDesc);
+  RefPtr<Device> self = this;
+  wgpuDeviceCreateRenderPipelineAsync(
+      GetHandle<WGPUDevice>(), desc.Get(),
+      vge::webgpu::OnceCallback<WGPUCreateRenderPipelineAsyncCallbackInfo>(
+          [promise, self, label = nsString(aDesc.mLabel)](
+              WGPUCreatePipelineAsyncStatus aStatus,
+              WGPURenderPipeline aPipeline, WGPUStringView aMessage) {
+            if (aStatus == WGPUCreatePipelineAsyncStatus_Success ||
+                aStatus == WGPUCreatePipelineAsyncStatus_CallbackCancelled) {
+              RefPtr<RenderPipeline> object =
+                  new RenderPipeline(self, aPipeline);
+              object->SetLabel(label);
+              promise::MaybeResolve(RefPtr(promise), std::move(object));
+              return;
+            }
+            if (aPipeline) {
+              wgpuRenderPipelineRelease(aPipeline);
+            }
+            promise::MaybeRejectWithPipelineError(
+                RefPtr(promise), MakePipelineError(aStatus, aMessage));
+          }));
+  GetChild()->ScheduleDawnFlush();
   return promise.forget();
-}
-
-already_AddRefed<Texture> Device::InitSwapChain(
-    const dom::GPUCanvasConfiguration* const aConfig,
-    const layers::RemoteTextureOwnerId aOwnerId,
-    bool aUseSharedTextureInSwapChain, gfx::SurfaceFormat aFormat,
-    gfx::IntSize aCanvasSize) {
-  MOZ_ASSERT(aConfig);
-
-  // Check that aCanvasSize and aFormat will generate a texture stride
-  // within limits.
-  const auto bufferStrideWithMask = BufferStrideWithMask(aCanvasSize, aFormat);
-  if (!bufferStrideWithMask.isValid()) {
-    return nullptr;
-  }
-
-  const layers::RGBDescriptor rgbDesc(aCanvasSize, aFormat,
-                                      gfx::ColorSpace2::SRGB,
-                                      gfx::TransferFunction::SRGB);
-
-  auto textureDesc = SwapChainTextureDescriptor(*aConfig, aCanvasSize);
-  ConvertTextureDescriptor ffiDesc(textureDesc);
-
-  ffi::wgpu_client_create_swap_chain(
-      GetClient(), GetId(), mQueue->GetId(), ffiDesc.Get(),
-      (int8_t)rgbDesc.format(), aOwnerId.mId, aUseSharedTextureInSwapChain);
-
-  // TODO: `mColorSpace`: <https://bugzilla.mozilla.org/show_bug.cgi?id=1846608>
-  // TODO: `mAlphaMode`: <https://bugzilla.mozilla.org/show_bug.cgi?id=1846605>
-  return CreateTexture(textureDesc, Some(aOwnerId));
 }
 
 bool Device::CheckNewWarning(const nsACString& aMessage) {
@@ -1011,40 +1128,33 @@ bool Device::CheckNewWarning(const nsACString& aMessage) {
 }
 
 void Device::Destroy() {
-  // Unmap all buffers from this device, as specified by
-  // https://gpuweb.github.io/gpuweb/#dom-gpudevice-destroy.
-  dom::AutoJSAPI jsapi;
-  if (jsapi.Init(GetRelevantGlobal())) {
-    IgnoredErrorResult rv;
-    for (const auto& buffer : mTrackedBuffers) {
-      buffer->Unmap(jsapi.cx(), rv);
-    }
-
-    mTrackedBuffers.Clear();
+  UntrackDeviceWebGPUWindow(this);
+  if (mDestroyed) {
+    return;
   }
+  mDestroyed = true;
+  if (GetRelevantGlobal()) {
+    dom::AutoJSAPI jsapi;
+    if (jsapi.Init(GetRelevantGlobal())) {
+      IgnoredErrorResult rv;
+      for (const auto& buffer : mTrackedBuffers) {
+        buffer->Unmap(jsapi.cx(), rv);
+      }
+    }
+  }
+  mTrackedBuffers.Clear();
 
-  ffi::wgpu_client_destroy_device(GetClient(), GetId());
-
-  if (!mLost) {
-    mLost = true;
-    GetChild()->RegisterDeviceLostPromise(GetId(), mLostPromise);
+  if (WGPUDevice handle = GetHandle<WGPUDevice>()) {
+    wgpuDeviceDestroy(handle);
+    if (WebGPUChild* child = GetChild(); child && child->CanSend()) {
+      child->DawnFlush();
+    }
   }
 }
 
 void Device::PushErrorScope(const dom::GPUErrorFilter& aFilter) {
-  ffi::WGPUFfiErrorFilter filter;
-  switch (aFilter) {
-    case dom::GPUErrorFilter::Validation:
-      filter = ffi::WGPUFfiErrorFilter_Validation;
-      break;
-    case dom::GPUErrorFilter::Out_of_memory:
-      filter = ffi::WGPUFfiErrorFilter_OutOfMemory;
-      break;
-    case dom::GPUErrorFilter::Internal:
-      filter = ffi::WGPUFfiErrorFilter_Internal;
-      break;
-  }
-  ffi::wgpu_client_push_error_scope(GetClient(), GetId(), filter);
+  wgpuDevicePushErrorScope(GetHandle<WGPUDevice>(),
+                           vge::webgpu::ToDawn(aFilter));
 }
 
 already_AddRefed<dom::Promise> Device::PopErrorScope(ErrorResult& aRv) {
@@ -1053,10 +1163,41 @@ already_AddRefed<dom::Promise> Device::PopErrorScope(ErrorResult& aRv) {
     return nullptr;
   }
 
-  ffi::wgpu_client_pop_error_scope(GetClient(), GetId());
-
-  GetChild()->EnqueuePopErrorScopePromise(
-      PendingPopErrorScopePromise{promise, this});
+  RefPtr<Device> self = this;
+  wgpuDevicePopErrorScope(
+      GetHandle<WGPUDevice>(),
+      vge::webgpu::OnceCallback<WGPUPopErrorScopeCallbackInfo>(
+          [promise, self](WGPUPopErrorScopeStatus aStatus, WGPUErrorType aType,
+                          WGPUStringView aMessage) {
+            if (aStatus == WGPUPopErrorScopeStatus_CallbackCancelled) {
+              promise::MaybeResolveWithNull(RefPtr(promise));
+              return;
+            }
+            nsCString message = ToCString(aMessage);
+            if (aStatus == WGPUPopErrorScopeStatus_Error) {
+              promise::MaybeRejectWithOperationError(RefPtr(promise),
+                                                     std::move(message));
+              return;
+            }
+            RefPtr<Error> error;
+            switch (aType) {
+              case WGPUErrorType_Validation:
+                error = new ValidationError(self->GetParentObject(), message);
+                break;
+              case WGPUErrorType_OutOfMemory:
+                error = new OutOfMemoryError(self->GetParentObject(), message);
+                break;
+              case WGPUErrorType_Internal:
+              case WGPUErrorType_Unknown:
+                error = new InternalError(self->GetParentObject(), message);
+                break;
+              default:
+                promise::MaybeResolveWithNull(RefPtr(promise));
+                return;
+            }
+            promise::MaybeResolve(RefPtr(promise), std::move(error));
+          }));
+  GetChild()->ScheduleDawnFlush();
 
   return promise.forget();
 }

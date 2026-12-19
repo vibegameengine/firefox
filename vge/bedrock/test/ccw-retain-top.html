@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<script>
+const frame = document.createElement("iframe");
+const otherPort = String(Number(location.port) + 1);
+frame.src = `http://localhost:${otherPort}/ccw-retain-frame.html`;
+function report(name, action) {
+  try {
+    console.log(`ccwretain ${name} ${action()}`);
+  } catch (e) {
+    console.log(`ccwretain ${name} threw ${e.name}`);
+  }
+}
+function churn() {
+  const junk = [];
+  for (let i = 0; i < 200000; i++) {
+    junk.push({ i, s: "x" + i });
+  }
+  return junk.length;
+}
+frame.onload = () => {
+  const win = frame.contentWindow;
+  const loc = win.location;
+  report("before-href", () => loc.href);
+  frame.remove();
+  for (let round = 0; round < 3; round++) {
+    churn();
+    if (typeof gc === "function") {
+      gc();
+    }
+  }
+  report("closed", () => String(win.closed));
+  report("typeof-loc", () => typeof loc);
+  report("loc-href", () => loc.href);
+  report("loc-string", () => String(loc));
+  report("win-location-same", () => String(win.location === loc));
+  report("win-frames", () => String(win.frames === win));
+  console.log("ccwretain done");
+  setTimeout(() => window.close(), 100);
+};
+document.body.appendChild(frame);
+</script>

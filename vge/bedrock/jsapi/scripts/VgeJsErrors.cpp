@@ -53,7 +53,7 @@ ErrorInfo* FindErrorInfo(JSContext* aCx, v8::Local<v8::Object> aError) {
       !stored->IsExternal()) {
     return nullptr;
   }
-  return static_cast<ErrorInfo*>(stored.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  return static_cast<ErrorInfo*>(stored.As<v8::External>()->Value(kErrorInfoExtTag));
 }
 
 void SetReportStrings(ErrorInfo* aInfo) {
@@ -74,7 +74,7 @@ ErrorInfo* AttachErrorInfo(JSContext* aCx, v8::Local<v8::Object> aError,
   aInfo->weak.SetWeak(aInfo, ErrorInfoDied, v8::WeakCallbackType::kParameter);
   aError
       ->SetPrivate(aCx->v8Context(), ErrorInfoKey(aCx->isolate),
-                   v8::External::New(aCx->isolate, aInfo, v8::kExternalPointerTypeTagDefault))
+                   v8::External::New(aCx->isolate, aInfo, kErrorInfoExtTag))
       .Check();
   return aInfo;
 }
@@ -675,7 +675,7 @@ void SetPendingValue(JSContext* aCx, JS::HandleValue aValue, JSObject* aStack,
                      bool aStackKnown) {
   ScriptsContext& state = ContextState(aCx);
   v8::HandleScope scope(aCx->isolate);
-  state.pendingKeep.Reset(aCx->isolate, ToV8(aCx, aValue));
+  state.pendingKeep.Reset(aCx->isolate, OwnV8Value(aCx, aValue));
   aCx->pendingException = aValue;
   aCx->exceptionPending = true;
   aCx->throwingOutOfMemory = false;
@@ -1317,20 +1317,20 @@ bool JS::ErrorReportBuilder::populateUncaughtExceptionReportUTF8VA(
   ownedReport.isWarning_ = false;
   ownedReport.errorNumber = JSMSG_UNCAUGHT_EXCEPTION;
   JS::Rooted<JSObject*> frame(cx);
-  if (stack) {
-    frame = js::GetFirstSubsumedSavedFrame(
-        cx, cx->realm() ? cx->realm()->principals : nullptr, stack,
-        JS::SavedFrameSelfHosted::Exclude);
+  JSPrincipals* principals = cx->realm() ? cx->realm()->principals : nullptr;
+  if (stack && principals) {
+    frame = js::GetFirstSubsumedSavedFrame(cx, principals, stack,
+                                           JS::SavedFrameSelfHosted::Exclude);
   }
   if (frame) {
     JS::Rooted<JSString*> source(cx);
     uint32_t line = 0;
     uint32_t sourceId = 0;
     JS::TaggedColumnNumberOneOrigin column;
-    JS::GetSavedFrameSource(cx, nullptr, frame, &source);
-    JS::GetSavedFrameLine(cx, nullptr, frame, &line);
-    JS::GetSavedFrameSourceId(cx, nullptr, frame, &sourceId);
-    JS::GetSavedFrameColumn(cx, nullptr, frame, &column);
+    JS::GetSavedFrameSource(cx, principals, frame, &source);
+    JS::GetSavedFrameLine(cx, principals, frame, &line);
+    JS::GetSavedFrameSourceId(cx, principals, frame, &sourceId);
+    JS::GetSavedFrameColumn(cx, principals, frame, &column);
     std::string file =
         source ? Utf8Of(cx->isolate, ToV8(cx, source.get())) : std::string();
     filename.reset(static_cast<char*>(js_malloc(file.size() + 1)));

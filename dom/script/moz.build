@@ -11,6 +11,7 @@ EXPORTS += [
 ]
 
 EXPORTS.mozilla.dom += [
+    "AutoDirectEntryScript.h",
     "AutoEntryScript.h",
     "ModuleLoader.h",
     "ScriptCompression.h",
@@ -26,6 +27,7 @@ EXPORTS.mozilla.dom += [
 ]
 
 UNIFIED_SOURCES += [
+    "AutoDirectEntryScript.cpp",
     "AutoEntryScript.cpp",
     "ModuleLoader.cpp",
     "nsIScriptElement.cpp",
