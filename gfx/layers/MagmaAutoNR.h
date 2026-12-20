@@ -282,6 +282,9 @@ class MagmaAutoNR {
     if (doReset) {
       flags |= kMagmaNRFlagReset;
     }
+    if (aBackendKind == 1u) {
+      flags |= kMagmaNRFlagFlipY;
+    }
 
     MagmaNRD3D11EvalDesc eval = {};
     eval.srcTexture = srcTex.get();

@@ -9,27 +9,57 @@ layout(set = 0, binding = 1) uniform sampler2D prevColor;
 layout(std140, set = 0, binding = 4) uniform Params { NrParams params; };
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D motionOut;
 
-float sampleLuma(sampler2D tex, vec2 uv) {
-  vec3 c = textureLod(tex, clamp(uv, vec2(0.001), vec2(0.999)), 0.0).rgb;
+float sampleLumaPoint(sampler2D tex, vec2 uv, bool flipY) {
+  vec2 suv = clamp(uv, vec2(0.001), vec2(0.999));
+  if (flipY) suv.y = 1.0 - suv.y;
+  vec3 c = textureLod(tex, suv, 0.0).rgb;
   return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
-float crossSad(vec2 baseUv, vec2 candUv, vec2 stepUv) {
-  float e = abs(sampleLuma(currColor, baseUv) - sampleLuma(prevColor, candUv));
-  e += abs(sampleLuma(currColor, baseUv + vec2(stepUv.x, 0.0)) - sampleLuma(prevColor, candUv + vec2(stepUv.x, 0.0)));
-  e += abs(sampleLuma(currColor, baseUv - vec2(stepUv.x, 0.0)) - sampleLuma(prevColor, candUv - vec2(stepUv.x, 0.0)));
-  e += abs(sampleLuma(currColor, baseUv + vec2(0.0, stepUv.y)) - sampleLuma(prevColor, candUv + vec2(0.0, stepUv.y)));
-  e += abs(sampleLuma(currColor, baseUv - vec2(0.0, stepUv.y)) - sampleLuma(prevColor, candUv - vec2(0.0, stepUv.y)));
-  return e * 0.2;
+float sampleLumaSmooth(sampler2D tex, vec2 uv, vec2 pxStep, bool flipY) {
+  vec2 h = pxStep * 0.5;
+  float l = sampleLumaPoint(tex, uv + vec2(-h.x, -h.y), flipY);
+  l += sampleLumaPoint(tex, uv + vec2(h.x, -h.y), flipY);
+  l += sampleLumaPoint(tex, uv + vec2(-h.x, h.y), flipY);
+  l += sampleLumaPoint(tex, uv + vec2(h.x, h.y), flipY);
+  return l * 0.25;
 }
 
-void tryCand(vec2 baseUv, vec2 stepUv, vec2 off, inout vec2 bestOff, inout float bestSad) {
-  vec2 candUv = baseUv + off * stepUv;
+float patchSad(vec2 baseUv, vec2 candUv, vec2 pxStep, bool flipY) {
+  vec2 s = pxStep * 2.0;
+  float e = abs(sampleLumaSmooth(currColor, baseUv, pxStep, flipY) - sampleLumaSmooth(prevColor, candUv, pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv + vec2(s.x, 0.0), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv + vec2(s.x, 0.0), pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv - vec2(s.x, 0.0), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv - vec2(s.x, 0.0), pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv + vec2(0.0, s.y), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv + vec2(0.0, s.y), pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv - vec2(0.0, s.y), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv - vec2(0.0, s.y), pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv + vec2(s.x, s.y), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv + vec2(s.x, s.y), pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv + vec2(-s.x, s.y), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv + vec2(-s.x, s.y), pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv + vec2(s.x, -s.y), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv + vec2(s.x, -s.y), pxStep, flipY));
+  e += abs(sampleLumaSmooth(currColor, baseUv + vec2(-s.x, -s.y), pxStep, flipY) - sampleLumaSmooth(prevColor, candUv + vec2(-s.x, -s.y), pxStep, flipY));
+  return e * (1.0 / 9.0);
+}
+
+void tryCand(vec2 baseUv, vec2 pxStep, vec2 off, bool flipY, inout vec2 bestOff, inout float bestSad) {
+  vec2 candUv = baseUv + off * pxStep;
   if (candUv.x < 0.001 || candUv.x > 0.999 || candUv.y < 0.001 || candUv.y > 0.999) return;
-  float sad = crossSad(baseUv, candUv, stepUv) + 0.0015 * length(off);
+  float sad = patchSad(baseUv, candUv, pxStep, flipY) + 0.0008 * length(off);
   if (sad < bestSad) {
     bestSad = sad;
     bestOff = off;
+  }
+}
+
+void searchRadius(vec2 baseUv, vec2 pxStep, float r, bool flipY, bool diag, inout vec2 bestOff, inout float bestSad) {
+  vec2 c = bestOff;
+  tryCand(baseUv, pxStep, c + vec2(r, 0.0), flipY, bestOff, bestSad);
+  tryCand(baseUv, pxStep, c + vec2(-r, 0.0), flipY, bestOff, bestSad);
+  tryCand(baseUv, pxStep, c + vec2(0.0, r), flipY, bestOff, bestSad);
+  tryCand(baseUv, pxStep, c + vec2(0.0, -r), flipY, bestOff, bestSad);
+  if (diag) {
+    tryCand(baseUv, pxStep, c + vec2(r, r), flipY, bestOff, bestSad);
+    tryCand(baseUv, pxStep, c + vec2(-r, r), flipY, bestOff, bestSad);
+    tryCand(baseUv, pxStep, c + vec2(r, -r), flipY, bestOff, bestSad);
+    tryCand(baseUv, pxStep, c + vec2(-r, -r), flipY, bestOff, bestSad);
   }
 }
 
@@ -42,38 +72,24 @@ void main() {
     return;
   }
 
-  vec2 stepUv = 1.0 / vec2(outSize);
-  vec2 baseUv = (vec2(id) + 0.5) * stepUv;
+  bool flipY = (params.pad0 & 16u) != 0u;
+  vec2 pxStep = 1.0 / vec2(params.sourceWidth, params.sourceHeight);
+  vec2 baseUv = (vec2(id) + 0.5) / vec2(outSize);
 
-  float bestSad = crossSad(baseUv, baseUv, stepUv);
+  float bestSad = patchSad(baseUv, baseUv, pxStep, flipY);
   vec2 bestOff = vec2(0.0);
 
-  if (bestSad > 0.012) {
-    vec2 center = bestOff;
-    tryCand(baseUv, stepUv, center + vec2( 2.0,  0.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2(-2.0,  0.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 0.0,  2.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 0.0, -2.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 3.0,  3.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2(-3.0,  3.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 3.0, -3.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2(-3.0, -3.0), bestOff, bestSad);
-
-    center = bestOff;
-    tryCand(baseUv, stepUv, center + vec2( 1.0,  0.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2(-1.0,  0.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 0.0,  1.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 0.0, -1.0), bestOff, bestSad);
-
-    center = bestOff;
-    tryCand(baseUv, stepUv, center + vec2( 0.5,  0.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2(-0.5,  0.0), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 0.0,  0.5), bestOff, bestSad);
-    tryCand(baseUv, stepUv, center + vec2( 0.0, -0.5), bestOff, bestSad);
+  if (bestSad > 0.004) {
+    searchRadius(baseUv, pxStep, 8.0, flipY, true, bestOff, bestSad);
+    searchRadius(baseUv, pxStep, 4.0, flipY, true, bestOff, bestSad);
+    searchRadius(baseUv, pxStep, 2.0, flipY, true, bestOff, bestSad);
+    searchRadius(baseUv, pxStep, 1.0, flipY, false, bestOff, bestSad);
+    searchRadius(baseUv, pxStep, 0.5, flipY, false, bestOff, bestSad);
+    searchRadius(baseUv, pxStep, 0.25, flipY, false, bestOff, bestSad);
   }
 
-  vec2 bestDelta = bestOff * stepUv;
-  float confidence = bestSad < 0.065 ? 1.0 : 0.0;
+  vec2 bestDelta = bestOff * pxStep;
+  float confidence = 1.0 - smoothstep(0.03, 0.10, bestSad);
   vec2 prevUv = baseUv + bestDelta;
   if (prevUv.x < 0.002 || prevUv.x > 0.998 || prevUv.y < 0.002 || prevUv.y > 0.998) {
     confidence = 0.0;

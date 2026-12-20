@@ -20,6 +20,7 @@ static const uint32_t kMagmaNRFlagInputSrgb = 1u << 6;
 static const uint32_t kMagmaNRFlagAutoOpticalFlow = 1u << 7;
 static const uint32_t kMagmaNRFlagSplitView = 1u << 8;
 static const uint32_t kMagmaNRFlagOutputBgra = 1u << 9;
+static const uint32_t kMagmaNRFlagFlipY = 1u << 10;
 
 typedef struct MagmaNRSessionDesc {
   uint32_t width;

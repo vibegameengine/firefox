@@ -138,21 +138,88 @@ vec4 sampleHeadBilinear(vec2 uv) {
   return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
 }
 
+float acesFit(float value) {
+  return (value * (value + 0.0245786) - 0.000090537) / (value * (0.983729 * value + 0.4329510) + 0.238081);
+}
+
+vec3 webgiDisplay(vec3 scene) {
+  vec3 color = row3(vec3(0.59719, 0.35458, 0.04823), vec3(0.07600, 0.90834, 0.01566), vec3(0.02840, 0.13383, 0.83777), scene / 0.6);
+  color = vec3(acesFit(color.r), acesFit(color.g), acesFit(color.b));
+  color = clamp(row3(vec3(1.60475, -0.53108, -0.07367), vec3(-0.10208, 1.10813, -0.00605), vec3(-0.00327, -0.07276, 1.07602), color),
+                vec3(0.0), vec3(1.0));
+  return vec3(srgbEncode(color.r), srgbEncode(color.g), srgbEncode(color.b));
+}
+
+float invAcesFit(float y) {
+  float yc = clamp(y, 0.0, 0.995);
+  float a = 1.0 - 0.983729 * yc;
+  float b = 0.0245786 - 0.4329510 * yc;
+  float c = -0.000090537 - 0.238081 * yc;
+  float disc = max(b * b - 4.0 * a * c, 0.0);
+  return max((-b + sqrt(disc)) / (2.0 * a), 0.0);
+}
+
+vec3 invWebgiDisplay(vec3 srgb) {
+  vec3 lin = vec3(srgbDecode(srgb.r), srgbDecode(srgb.g), srgbDecode(srgb.b));
+  vec3 c = row3(vec3(0.64303825, 0.31118675, 0.04577546),
+                vec3(0.05926869, 0.93143649, 0.00929492),
+                vec3(0.00596190, 0.06392902, 0.93011838), lin);
+  c = vec3(invAcesFit(c.r), invAcesFit(c.g), invAcesFit(c.b));
+  return max(row3(vec3(1.76474097, -0.67577768, -0.08896329),
+                  vec3(-0.14702785, 1.16025151, -0.01322366),
+                  vec3(-0.03633683, -0.16243644, 1.19877327), c) * 0.6, vec3(0.0));
+}
+
+vec3 sampleHistoryBilinearMotion(sampler2D previousTex, sampler2D motTex, vec2 uv, vec2 valid, out float confidence) {
+  vec3 mot = textureLod(motTex, uv, 0.0).rgb;
+  confidence = clamp(mot.z, 0.0, 1.0);
+  vec2 position = (uv + mot.xy) * valid;
+  vec2 base = floor(position - 0.5) + 0.5;
+  vec2 f = clamp(position - base, vec2(0.0), vec2(1.0));
+  vec2 square = f * f;
+  vec2 cube = f * square;
+  vec2 w0 = fma(f + cube, vec2(-0.5), square);
+  vec2 w1 = (cube * 1.5 - square * 2.5) + 1.0;
+  vec2 w3 = (cube - square) * 0.5;
+  vec2 w2 = ((1.0 - w0) - w1) - w3;
+  vec2 middle = w1 + w2;
+  vec2 low = clamp(base - 1.0, vec2(0.5), valid - 0.5) / valid;
+  vec2 center = clamp(base + w2 / middle, vec2(0.5), valid - 0.5) / valid;
+  vec2 high = clamp(base + 2.0, vec2(0.5), valid - 0.5) / valid;
+  vec3 left = textureLod(previousTex, vec2(low.x, center.y), 0.0).rgb;
+  vec3 top = textureLod(previousTex, vec2(center.x, low.y), 0.0).rgb;
+  vec3 mid = textureLod(previousTex, center, 0.0).rgb;
+  vec3 bottom = textureLod(previousTex, vec2(center.x, high.y), 0.0).rgb;
+  vec3 right = textureLod(previousTex, vec2(high.x, center.y), 0.0).rgb;
+  float a = w0.x * middle.y;
+  float b = w0.y * middle.x;
+  float c = middle.x * middle.y;
+  float d = w3.y * middle.x;
+  float e = w3.x * middle.y;
+  vec3 value = fma(left, vec3(a), top * b);
+  value = fma(mid, vec3(c), value);
+  value = fma(bottom, vec3(d), value);
+  value = fma(right, vec3(e), value);
+  return value * (1.0 / (e + (d + (c + (a + b)))));
+}
+
 void main() {
   uvec2 id = gl_GlobalInvocationID.xy;
   if (id.x >= params.sourceWidth || id.y >= params.sourceHeight) return;
-  vec4 raw = texelFetch(sceneColor, ivec2(id), 0);
+  bool flipY = (params.pad0 & 16u) != 0u;
+  ivec2 texCoord = flipY ? ivec2(int(id.x), int(params.sourceHeight) - 1 - int(id.y)) : ivec2(id);
+  vec4 raw = texelFetch(sceneColor, texCoord, 0);
   vec3 rawRgb = vec3(finiteNonnegative(raw.r), finiteNonnegative(raw.g), finiteNonnegative(raw.b));
   bool inSrgb = (params.pad0 & 2u) != 0u;
   bool outSrgb = (params.pad0 & 1u) != 0u;
-  vec3 scene = inSrgb ? vec3(srgbDecode(rawRgb.r), srgbDecode(rawRgb.g), srgbDecode(rawRgb.b)) : rawRgb;
+  vec3 scene = inSrgb ? invWebgiDisplay(rawRgb) : rawRgb;
   float paper = max(params.paperWhite, 0.05);
   vec3 original = scene / paper;
   vec3 proxyCode = vec3(proxyComponent(scene.r, paper), proxyComponent(scene.g, paper), proxyComponent(scene.b, paper));
   vec3 passthroughRgb = inSrgb ? rawRgb : (outSrgb ? vec3(srgbEncode(scene.r), srgbEncode(scene.g), srgbEncode(scene.b)) : scene);
   if (params.nrEnabled == 0u) {
     imageStore(historyNext, ivec2(id), vec4(proxyCode, 1.0));
-    storeOut(ivec2(id), passthroughRgb, raw.a);
+    storeOut(texCoord, passthroughRgb, raw.a);
     return;
   }
   vec3 proxyLinear = vec3(srgbDecode(proxyCode.r), srgbDecode(proxyCode.g), srgbDecode(proxyCode.b));
@@ -165,11 +232,13 @@ void main() {
   }
   vec3 h = h4.rgb;
   vec3 neural = clamp(fma(h, vec3(0.03125), fma(proxyCode, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
-  vec2 outValid = vec2(params.sourceWidth, params.sourceHeight);
-  if (params.historyValid != 0u && hasHistory(motionTex, vec2(id), outValid)) {
+  if (params.historyValid != 0u) {
+    vec2 outValid = vec2(params.sourceWidth, params.sourceHeight);
+    vec2 outUv = (vec2(id) + 0.5) / outValid;
+    float conf = 0.0;
+    vec3 hist = sampleHistoryBilinearMotion(historyPrev, motionTex, outUv, outValid, conf);
     float scale = clamp(params.blendScale, 0.0, 1.0);
-    float weight = clamp((1.0 / (1.0 + exp2(h4.a * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0);
-    vec3 hist = historySample(historyPrev, motionTex, vec2(id), outValid);
+    float weight = clamp((1.0 / (1.0 + exp2(h4.a * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0) * conf;
     neural = fma(vec3(weight), hist - neural, neural);
   }
   vec3 history = vec3(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b));
@@ -177,11 +246,11 @@ void main() {
   if ((params.pad0 & 4u) != 0u) {
     uint splitPx = uint(clamp(params.pad1, 0.0, 1.0) * float(params.sourceWidth));
     if (id.x < splitPx) {
-      storeOut(ivec2(id), passthroughRgb, raw.a);
+      storeOut(texCoord, passthroughRgb, raw.a);
       return;
     }
     if (id.x == splitPx || id.x == splitPx + 1u) {
-      storeOut(ivec2(id), vec3(0.68, 0.56, 1.0), 1.0);
+      storeOut(texCoord, vec3(0.68, 0.56, 1.0), 1.0);
       return;
     }
   }
@@ -198,6 +267,6 @@ void main() {
   float ratio = originalY == 0.0 ? 1.0 : clamp(upgradedY / originalY, 0.0, 4.0);
   vec3 luminanceOnly = original * ratio;
   vec3 result = (luminanceOnly + (upgraded - luminanceOnly) * params.colorStrength) * paper;
-  vec3 outRgb = outSrgb ? vec3(srgbEncode(result.r), srgbEncode(result.g), srgbEncode(result.b)) : result;
-  storeOut(ivec2(id), outRgb, raw.a);
+  vec3 outRgb = (outSrgb && inSrgb) ? webgiDisplay(result) : (outSrgb ? vec3(srgbEncode(result.r), srgbEncode(result.g), srgbEncode(result.b)) : result);
+  storeOut(texCoord, outRgb, raw.a);
 }

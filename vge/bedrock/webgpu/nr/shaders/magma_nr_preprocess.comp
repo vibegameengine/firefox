@@ -33,6 +33,61 @@ vec3 gaussian3(uint x, uint y, uint seed) {
   return vec3(roundF16(radius0 * cos(u1 * tau)), roundF16(radius0 * sin(u1 * tau)), roundF16(radius1 * cos(u3 * tau)));
 }
 
+vec3 row3(vec3 a, vec3 b, vec3 c, vec3 v) { return vec3(dot(a, v), dot(b, v), dot(c, v)); }
+
+float invAcesFit(float y) {
+  float yc = clamp(y, 0.0, 0.995);
+  float a = 1.0 - 0.983729 * yc;
+  float b = 0.0245786 - 0.4329510 * yc;
+  float c = -0.000090537 - 0.238081 * yc;
+  float disc = max(b * b - 4.0 * a * c, 0.0);
+  return max((-b + sqrt(disc)) / (2.0 * a), 0.0);
+}
+
+vec3 invWebgiDisplay(vec3 srgb) {
+  vec3 lin = vec3(srgbDecode(srgb.r), srgbDecode(srgb.g), srgbDecode(srgb.b));
+  vec3 c = row3(vec3(0.64303825, 0.31118675, 0.04577546),
+                vec3(0.05926869, 0.93143649, 0.00929492),
+                vec3(0.00596190, 0.06392902, 0.93011838), lin);
+  c = vec3(invAcesFit(c.r), invAcesFit(c.g), invAcesFit(c.b));
+  return max(row3(vec3(1.76474097, -0.67577768, -0.08896329),
+                  vec3(-0.14702785, 1.16025151, -0.01322366),
+                  vec3(-0.03633683, -0.16243644, 1.19877327), c) * 0.6, vec3(0.0));
+}
+
+vec3 sampleHistoryBilinearMotion(sampler2D previousTex, sampler2D motTex, vec2 uv, vec2 valid, out float confidence) {
+  vec3 mot = textureLod(motTex, uv, 0.0).rgb;
+  confidence = clamp(mot.z, 0.0, 1.0);
+  vec2 position = (uv + mot.xy) * valid;
+  vec2 base = floor(position - 0.5) + 0.5;
+  vec2 f = clamp(position - base, vec2(0.0), vec2(1.0));
+  vec2 square = f * f;
+  vec2 cube = f * square;
+  vec2 w0 = fma(f + cube, vec2(-0.5), square);
+  vec2 w1 = (cube * 1.5 - square * 2.5) + 1.0;
+  vec2 w3 = (cube - square) * 0.5;
+  vec2 w2 = ((1.0 - w0) - w1) - w3;
+  vec2 middle = w1 + w2;
+  vec2 low = clamp(base - 1.0, vec2(0.5), valid - 0.5) / valid;
+  vec2 center = clamp(base + w2 / middle, vec2(0.5), valid - 0.5) / valid;
+  vec2 high = clamp(base + 2.0, vec2(0.5), valid - 0.5) / valid;
+  vec3 left = textureLod(previousTex, vec2(low.x, center.y), 0.0).rgb;
+  vec3 top = textureLod(previousTex, vec2(center.x, low.y), 0.0).rgb;
+  vec3 mid = textureLod(previousTex, center, 0.0).rgb;
+  vec3 bottom = textureLod(previousTex, vec2(center.x, high.y), 0.0).rgb;
+  vec3 right = textureLod(previousTex, vec2(high.x, center.y), 0.0).rgb;
+  float a = w0.x * middle.y;
+  float b = w0.y * middle.x;
+  float c = middle.x * middle.y;
+  float d = w3.y * middle.x;
+  float e = w3.x * middle.y;
+  vec3 value = fma(left, vec3(a), top * b);
+  value = fma(mid, vec3(c), value);
+  value = fma(bottom, vec3(d), value);
+  value = fma(right, vec3(e), value);
+  return value * (1.0 / (e + (d + (c + (a + b)))));
+}
+
 void main() {
   uvec2 id = gl_GlobalInvocationID.xy;
   if (id.x >= params.fullWidth || id.y >= params.fullHeight) return;
@@ -40,16 +95,19 @@ void main() {
   int reflectedY = id.y < params.validHeight ? int(id.y) : 2 * int(params.validHeight) - int(id.y) - 2;
   int clampedX = clamp(reflectedX, 0, int(params.validWidth) - 1);
   int clampedY = clamp(reflectedY, 0, int(params.validHeight) - 1);
+  bool flipY = (params.pad0 & 16u) != 0u;
   vec4 raw;
   if (params.validWidth == params.sourceWidth && params.validHeight == params.sourceHeight) {
-    raw = texelFetch(sceneColor, ivec2(clampedX, clampedY), 0);
+    int texY = flipY ? (int(params.sourceHeight) - 1 - clampedY) : clampedY;
+    raw = texelFetch(sceneColor, ivec2(clampedX, texY), 0);
   } else {
     vec2 uv = (vec2(clampedX, clampedY) + 0.5) / vec2(params.validWidth, params.validHeight);
+    if (flipY) uv.y = 1.0 - uv.y;
     raw = textureLod(sceneColor, uv, 0.0);
   }
   vec3 scene = vec3(finiteNonnegative(raw.r), finiteNonnegative(raw.g), finiteNonnegative(raw.b));
   if ((params.pad0 & 2u) != 0u) {
-    scene = vec3(srgbDecode(scene.r), srgbDecode(scene.g), srgbDecode(scene.b));
+    scene = invWebgiDisplay(scene);
   }
   vec3 proxy = vec3(proxyComponent(scene.r, params.paperWhite), proxyComponent(scene.g, params.paperWhite),
                     proxyComponent(scene.b, params.paperWhite));
@@ -60,10 +118,17 @@ void main() {
   uint base = (id.y * params.fullWidth + id.x) * 4u;
   features[base + 0u] = vec4(noise, 1.0);
   vec3 history = centered;
-  if (params.historyValid != 0u && hasHistory(motionTex, vec2(clampedX, clampedY), vec2(params.validWidth, params.validHeight))) {
-    vec3 h = historySample(historyPrev, motionTex, vec2(clampedX, clampedY), vec2(params.validWidth, params.validHeight));
-    history = vec3(roundF16(roundF16(roundF16(h.r) - 0.5) * 0.125), roundF16(roundF16(roundF16(h.g) - 0.5) * 0.125),
-                   roundF16(roundF16(roundF16(h.b) - 0.5) * 0.125));
+  if (params.historyValid != 0u) {
+    vec2 histValid = vec2(params.sourceWidth, params.sourceHeight);
+    vec2 histUv = (vec2(clampedX, clampedY) + 0.5) / vec2(params.validWidth, params.validHeight);
+    float conf = 0.0;
+    vec3 h = sampleHistoryBilinearMotion(historyPrev, motionTex, histUv, histValid, conf);
+    if (conf > 0.02) {
+      vec3 hc = vec3(roundF16(roundF16(roundF16(h.r) - 0.5) * 0.125),
+                     roundF16(roundF16(roundF16(h.g) - 0.5) * 0.125),
+                     roundF16(roundF16(roundF16(h.b) - 0.5) * 0.125));
+      history = mix(centered, hc, conf);
+    }
   }
   features[base + 1u] = vec4(centered, history.r);
   features[base + 2u] = vec4(history.g, history.b, params.style / 128.0, roundF16(params.localTone));
